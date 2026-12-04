@@ -40,7 +40,12 @@ type line struct {
 
 type chanState struct {
 	name, topic, role string
-	lastID, lastRead  int64
+	kind              string // "" = channel, "dm" = direct messages (ChanInfo.kind)
+	peer              string // dm: the other person's username
+	lastID, lastRead  int64  // newest id the hub says the channel has; our read marker
+	got               int64  // newest id this client has received from the hub this run
+	resume            int64  // `since` of the last sub; 0 = this device had nothing yet
+	belled            bool   // a replayed mention has already rung since that sub
 	unread            int
 	readonly          bool
 	expire            int64 // seconds; >0 = self-destruct channel
@@ -55,6 +60,37 @@ type chanState struct {
 	online            []string // who is here now (from who/join/part); nil until known
 	members           int
 	authors           map[string]bool // everyone seen posting here (for @name completion)
+
+	// local archive (archive_client.go)
+	archLoaded bool  // archived history has been put in front of lines this run
+	archLast   int64 // newest id in this device's archive; the hub replays after it
+	archOldest int64 // oldest archived id shown; scrolling back loads before it
+	archMore   bool  // the archive may hold messages older than archOldest
+	keep       int   // lines to keep when more than maxLines were loaded from the archive
+
+	uid    string         // ChanInfo.uid: which channel of this name this is
+	held   map[int64]bool // e2e: ids received but not readable yet (see hold)
+	synced bool           // the hub's replay for the last sub has finished
+}
+
+// label is how a channel is shown: "#name", or "@peer" for a DM.
+func (ch *chanState) label() string {
+	if ch.kind == kindDM && ch.peer != "" {
+		return "@" + ch.peer
+	}
+	return "#" + ch.name
+}
+
+// dmPeer is the other person in a DM named "@a+b", from me's point of view.
+func dmPeer(name, me string) string {
+	a, b, ok := strings.Cut(strings.TrimPrefix(name, "@"), "+")
+	if !ok {
+		return strings.TrimPrefix(name, "@")
+	}
+	if strings.EqualFold(a, me) {
+		return b
+	}
+	return a
 }
 
 func (ch *chanState) rendered() []string {
@@ -72,6 +108,7 @@ func (ch *chanState) forget(ids []int64) int {
 	gone := map[int64]bool{}
 	for _, id := range ids {
 		gone[id] = true
+		delete(ch.held, id)
 		delete(ch.texts, id)
 		delete(ch.files, id)
 		if p, ok := ch.saved[id]; ok {
@@ -81,6 +118,13 @@ func (ch *chanState) forget(ids []int64) int {
 			delete(ch.saved, id)
 		}
 	}
+	pending := ch.pendingEnc[:0]
+	for _, m := range ch.pendingEnc {
+		if !gone[m.ID] {
+			pending = append(pending, m)
+		}
+	}
+	ch.pendingEnc = pending
 	n := 0
 	kept := ch.lines[:0]
 	for _, l := range ch.lines {
@@ -152,6 +196,8 @@ type client struct {
 	chans     []*chanState
 	active    *chanState
 	me, role  string
+	hubCaps   []string // capabilities the hub announced in ok (v3); nil for older hubs
+	hubNoType bool     // the hub's typing setting is off (ok.typing_off, `policy` frames)
 	maxMsg    atomic.Int64
 	quotaLeft int64
 
@@ -162,12 +208,30 @@ type client struct {
 	rid       int
 	waiting   map[string]func(Msg)
 
+	afterExport func() // /me delete: what to do once the export is saved (account_client.go)
+
 	clipMu           sync.Mutex
 	clipLast, clipIn string
 	clipOn           atomic.Bool
 
-	unfocused  atomic.Bool // the terminal window is in the background (app TUI focus reports)
-	lastNotify time.Time   // desktop notification rate limit (event goroutine only)
+	unfocused atomic.Bool // the terminal window is in the background (app TUI focus reports)
+
+	// typing indicators (typing.go); touched only from the UI goroutine
+	typingSent map[string]time.Time            // channel → when we last sent a typing frame for it
+	typingSeen map[string]map[string]time.Time // channel → user → when their indicator expires
+	now        func() time.Time                // clock; nil = time.Now (tests inject one)
+	lastNotify time.Time                       // desktop notification rate limit (event goroutine only)
+
+	// profile sync (prefs.go); touched only from the UI goroutine
+	prefsReady bool                // the hub's copy of the profile arrived on this connection
+	prefsEdits []prefEdit          // account changes made before it arrived
+	resParts   map[string]*partBuf // replies arriving in parts, by request id
+	pushIn     partBuf             // a prefs push arriving in parts
+
+	// local archive (archive_client.go); touched only from the UI goroutine except archShown
+	archs      map[string]*archStore // by hub id
+	archWarned bool
+	archShown  atomic.Bool // started from the archive: the offline status says so
 }
 
 type clientFlags struct {
@@ -182,7 +246,7 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	hub := fs.String("hub", "", "hub host[:port] or tls://host[:port]  (default: saved config, else LAN discovery)")
 	device := fs.String("name", "", "label for this device, e.g. mac, win-work (default: saved, else hostname)")
 	user := fs.String("user", "", "account name — asks for the password once and saves a session")
-	invite := fs.String("invite", "", "invite code — creates a new account (with -user NAME)")
+	invite := fs.String("invite", "", "invite code or bch://join link — creates a new account (with -user NAME)")
 	token := fs.String("token", envOr("BCH_TOKEN", ""), "legacy shared token: join as a guest")
 	auto := fs.Int("auto", 0, "auto-download files up to N MB (default 50)")
 	fp := fs.String("fingerprint", "", "pin the hub's certificate fingerprint (printed by `serve -tls`)")
@@ -195,6 +259,25 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	cfg := loadConfig(*dir)
 	if *hub != "" {
 		cfg.Hub = *hub
+	}
+	if isJoinLink(*invite) {
+		l, err := parseJoinLink(*invite)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		hadSession := cfg.Session != ""
+		if !applyJoinLink(&cfg, l) {
+			fmt.Fprintf(os.Stderr, "no address in the invite link answered yet; trying %s\n", cfg.Hub)
+		}
+		*invite = l.Code
+		if hadSession && cfg.Session != "" {
+			// Already signed in to this hub: the code is for /join, not for a new account.
+			*invite = ""
+			secretsMu.Lock()
+			addStartupNote("you already have an account on this hub; type  /join " + l.Code + "  to use the invite")
+			secretsMu.Unlock()
+		}
 	}
 	if *device != "" {
 		cfg.Name = *device
@@ -293,7 +376,7 @@ func (c *client) bootstrapAuth(f clientFlags) {
 			os.Exit(1)
 		}
 		c.update(func(cf *Config) { cf.User, cf.Session, cf.Token = ok.User, ok.Session, "" })
-		fmt.Fprintf(os.Stderr, "logged in as %s (session saved in %s)\n", ok.User, filepath.Join(c.dir, "config.json"))
+		fmt.Fprintf(os.Stderr, "logged in as %s (session saved, sealed in %s)\n", ok.User, secretsPath(c.dir))
 	}
 	switch {
 	case f.invite != "":
@@ -301,7 +384,7 @@ func (c *client) bootstrapAuth(f clientFlags) {
 		if user == "" {
 			user = promptLine("choose a username: ")
 		}
-		pw := promptSecret("choose a password (8+ characters): ")
+		pw := promptSecret("choose a password (10+ characters): ")
 		if pw != promptSecret("repeat it: ") {
 			fmt.Fprintln(os.Stderr, "passwords don't match")
 			os.Exit(1)
@@ -326,7 +409,7 @@ func (c *client) loginOnce(a Auth) (Msg, error) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	writeJSON(conn, Msg{T: "hello", V: protoVersion, Device: c.snapshot().Name, Auth: &a, Pub: c.snapshot().E2EPub})
+	writeJSON(conn, Msg{T: "hello", V: protoVersion, Device: c.snapshot().Name, Auth: &a, Pub: c.snapshot().E2EPub, Caps: clientCaps})
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	for sc.Scan() {
@@ -396,9 +479,9 @@ func (c *client) connectLoop() {
 		var hello Msg
 		switch {
 		case cfg.Session != "":
-			hello = Msg{T: "hello", V: protoVersion, Device: cfg.Name, Auth: &Auth{Session: cfg.Session}, Pub: cfg.E2EPub}
+			hello = Msg{T: "hello", V: protoVersion, Device: cfg.Name, Auth: &Auth{Session: cfg.Session}, Pub: cfg.E2EPub, Caps: clientCaps}
 		case cfg.Token != "":
-			hello = Msg{T: "hello", V: protoVersion, Name: cfg.Name, Device: cfg.Name, Token: cfg.Token, Since: c.legacySince.Load(), Pub: cfg.E2EPub}
+			hello = Msg{T: "hello", V: protoVersion, Name: cfg.Name, Device: cfg.Name, Token: cfg.Token, Since: c.legacySince.Load(), Pub: cfg.E2EPub, Caps: clientCaps}
 		default:
 			c.status("no credentials — /login NAME")
 			c.authWait.Store(true)
@@ -413,7 +496,11 @@ func (c *client) connectLoop() {
 				time.Sleep(30 * time.Second)
 				continue
 			}
-			c.events <- Msg{T: "_status", Text: fmt.Sprintf("offline — retrying %s (%v)", c.tcpAddr, shortErr(err))}
+			what := "offline —"
+			if c.archShown.Load() {
+				what = "offline — showing archive ·"
+			}
+			c.events <- Msg{T: "_status", Text: fmt.Sprintf("%s retrying %s (%v)", what, c.tcpAddr, shortErr(err))}
 			time.Sleep(backoff)
 			if backoff < 10*time.Second {
 				backoff *= 2
@@ -791,8 +878,12 @@ func runClient(args []string) {
 	}
 	c.active = c.ensureChan("…")
 	c.sys(fmt.Sprintf("%s %s · hub %s · you are %s · inbox %s", appName, version, cfg.Hub, bold(who), filepath.Join(c.dir, "inbox")))
+	for _, n := range takeStartupNotes() {
+		c.sys(n)
+	}
 	c.sys("type to chat · drag a file here + Enter to send · /1 /2 … or /c NAME to switch channels · /help for everything")
 	c.ui.setStatus(fmt.Sprintf("connecting to %s…", c.tcpAddr))
+	c.startFromArchive()
 
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -806,6 +897,7 @@ func runClient(args []string) {
 			c.handleEvent(m)
 		case <-tick.C:
 			c.flushReads()
+			c.showTyping() // expire indicators; draws only if the text changed
 		case line, ok := <-input:
 			if !ok {
 				return
@@ -824,14 +916,25 @@ func runClient(args []string) {
 
 // ---- channel state ----------------------------------------------------------
 
+// chanByName finds a channel by its name, or a DM by "@peer" as well as its pair name.
 func (c *client) chanByName(name string) *chanState {
 	for _, ch := range c.chans {
 		if strings.EqualFold(ch.name, name) {
 			return ch
 		}
 	}
+	if strings.HasPrefix(name, "@") {
+		for _, ch := range c.chans {
+			if ch.kind == kindDM && strings.EqualFold(ch.label(), name) {
+				return ch
+			}
+		}
+	}
 	return nil
 }
+
+// hubHas reports whether the connected hub announced capability cap.
+func (c *client) hubHas(cap string) bool { return hasCap(c.hubCaps, cap) }
 
 func (c *client) ensureChan(name string) *chanState {
 	if ch := c.chanByName(name); ch != nil {
@@ -864,8 +967,8 @@ func (c *client) addLineID(ch *chanState, id, ts int64, text string) {
 		return
 	}
 	ch.lines = append(ch.lines, line{id: id, ts: ts, text: text})
-	if len(ch.lines) > maxLines {
-		ch.lines = ch.lines[len(ch.lines)-maxLines:]
+	if limit := max(maxLines, ch.keep); len(ch.lines) > limit {
+		ch.lines = ch.lines[len(ch.lines)-limit:]
 	}
 	if ch == c.active {
 		c.ui.print(text)
@@ -881,6 +984,7 @@ func (c *client) switchTo(ch *chanState) {
 	c.ui.redraw(ch.rendered())
 	c.drawBar()
 	c.drawStatus()
+	c.showTyping()
 	if !c.legacy {
 		c.update(func(cf *Config) { cf.Active = ch.name })
 	}
@@ -916,9 +1020,9 @@ func (c *client) drawBar() {
 	}
 	var b strings.Builder
 	for i, ch := range c.chans {
-		label := " #" + ch.name
+		label := " " + ch.label()
 		if i < 9 {
-			label = fmt.Sprintf(" %d:#%s", i+1, ch.name)
+			label = fmt.Sprintf(" %d:%s", i+1, ch.label())
 		}
 		if ch.unread > 0 {
 			label += fmt.Sprintf("(%d)", ch.unread)
@@ -947,8 +1051,8 @@ func (c *client) drawStatus() {
 	}
 	s := fmt.Sprintf("connected · %s@%s", who, cfg.Hub)
 	if c.active != nil && !c.legacy {
-		s += " · #" + c.active.name
-		if c.active.role != "" {
+		s += " · " + c.active.label()
+		if c.active.role != "" && c.active.kind != kindDM {
 			s += " (" + c.active.role + ")"
 		}
 		if c.active.expire > 0 {
@@ -996,6 +1100,8 @@ func (c *client) handleEvent(m Msg) {
 		} else {
 			c.sys(m.Text)
 		}
+	case "_exported": // /me export finished downloading
+		c.onExported(m)
 	case "_saved": // a download finished
 		ch := c.chanFor(m.Ch)
 		ch.saved[m.ID] = m.Text
@@ -1017,21 +1123,29 @@ func (c *client) handleEvent(m Msg) {
 			c.markRead(ch)
 			c.flushReads()
 		}
+		ch.synced = true
+		c.saveHeld(ch)
 		c.drawBar()
 	case "deleted":
 		ch := c.chanFor(m.Ch)
+		c.archTomb(ch, []int64{m.ID})
 		if ch.forget([]int64{m.ID}) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
 		}
+		c.saveHeld(ch)
 		if !m.Hist {
 			c.sysIn(ch, fmt.Sprintf("#%d deleted by %s", m.ID, m.By))
 		}
 	case "purged":
 		ch := c.chanFor(m.Ch)
+		c.archTomb(ch, m.IDs)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
 		}
-		c.sysIn(ch, fmt.Sprintf("%d messages purged by %s", len(m.IDs), m.By))
+		c.saveHeld(ch)
+		if !m.Hist { // hist: catching up on deletions made while we were away
+			c.sysIn(ch, fmt.Sprintf("%d messages purged by %s", len(m.IDs), m.By))
+		}
 	case "expired": // self-destruct: vanish silently
 		ch := c.chanFor(m.Ch)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
@@ -1041,6 +1155,7 @@ func (c *client) handleEvent(m Msg) {
 		for _, ci := range m.Channels {
 			ch := c.chanFor(ci.Name)
 			ch.topic, ch.readonly, ch.expire = ci.Topic, ci.Readonly, ci.Expire
+			c.archDropIfExpiring(ch) // self-destruct channels are never archived
 			what := "expire=" + fmtExpire(ci.Expire)
 			if ci.Readonly {
 				what += " read-only"
@@ -1089,11 +1204,19 @@ func (c *client) handleEvent(m Msg) {
 			c.sysIn(ch, fmt.Sprintf("%s was %s by %s", m.From, what, m.By))
 		}
 	case "removed":
-		c.dropChan(c.chanFor(m.Ch), fmt.Sprintf("#%s: %s", m.Ch, m.Text))
+		ch := c.chanFor(m.Ch)
+		if m.Text == textChanDeleted { // the name can be used again: keep nothing under it
+			c.archDrop(ch)
+		}
+		c.dropChan(ch, fmt.Sprintf("#%s: %s", m.Ch, m.Text))
 	case "invited":
 		for _, ci := range m.Channels {
 			ch := c.applyInfo(ci)
-			c.write(Msg{T: "sub", Ch: ch.name, Since: ch.lastID})
+			c.subscribe(ch)
+			if ch.kind == kindDM {
+				c.sys(fmt.Sprintf("direct messages with %s — /c %s to open them", ch.peer, ch.label()))
+				continue
+			}
 			if m.By != "" {
 				c.sysIn(ch, "you were added to #"+ch.name+" by "+m.By)
 			}
@@ -1141,6 +1264,16 @@ func (c *client) handleEvent(m Msg) {
 		c.onKeyReq(m)
 	case "keyshare":
 		c.onKeyShare(m)
+	case "typing":
+		c.onTyping(m)
+	case "policy": // a hub setting that overrides this person's own changed
+		c.hubNoType = m.TypingOff
+		if c.hubNoType {
+			c.typingSeen = nil
+			c.showTyping()
+		}
+	case "prefs":
+		c.onPrefsPush(m)
 	case "who":
 		ch := c.chanFor(m.Ch)
 		ch.online = append([]string{}, m.Users...)
@@ -1151,6 +1284,25 @@ func (c *client) handleEvent(m Msg) {
 		}
 		c.sysIn(ch, "online: "+strings.Join(m.Users, ", "))
 	case "res", "err":
+		if m.T == "res" && m.Args["parts"] != "" { // a long reply in parts: deliver it whole
+			if c.resParts == nil {
+				c.resParts = map[string]*partBuf{}
+			}
+			p := c.resParts[m.RID]
+			if p == nil {
+				p = &partBuf{}
+				c.resParts[m.RID] = p
+			}
+			text, done, bad := p.add(m.Text, m.Args)
+			if !done && !bad {
+				return
+			}
+			delete(c.resParts, m.RID)
+			m.Text, m.Args = text, nil
+			if bad {
+				m.OK, m.Code, m.Text = false, codeBadArg, "reply arrived out of order"
+			}
+		}
 		if cb := c.waiting[m.RID]; cb != nil {
 			delete(c.waiting, m.RID)
 			cb(m)
@@ -1179,7 +1331,12 @@ func (c *client) printRes(m Msg) {
 
 func (c *client) applyInfo(ci ChanInfo) *chanState {
 	ch := c.ensureChan(ci.Name)
+	c.checkIdentity(ch, ci.UID)
 	ch.topic, ch.role, ch.readonly, ch.expire = ci.Topic, ci.Role, ci.Readonly, ci.Expire
+	ch.kind = ci.Kind
+	if ch.kind == kindDM {
+		ch.peer = dmPeer(ci.Name, c.me)
+	}
 	ch.e2e = ci.E2E
 	if ci.Members > 0 {
 		ch.members = ci.Members
@@ -1200,10 +1357,13 @@ func (c *client) applyInfo(ci ChanInfo) *chanState {
 func (c *client) onOK(m Msg) {
 	c.legacy = m.V == 0
 	c.me, c.role = m.User, m.Role
+	c.hubCaps = m.Caps
+	c.hubNoType = m.TypingOff
 	if m.Limits != nil {
 		c.maxMsg.Store(int64(m.Limits.MaxMsg))
 		c.quotaLeft = m.Limits.QuotaLeft
 	}
+	c.fetchPrefs()
 	placeholder := c.chanByName("…")
 	if c.legacy {
 		main := c.ensureChan("main")
@@ -1226,10 +1386,13 @@ func (c *client) onOK(m Msg) {
 	var keep []*chanState
 	var startup []line
 	for _, ch := range c.chans {
-		if seen[ch.name] {
-			keep = append(keep, ch)
-		} else if ch.name == "…" {
+		if ch.name == "…" {
 			startup = ch.lines
+		}
+	}
+	for _, ci := range m.Channels { // hub order, also for channels first opened from the archive
+		if ch := c.chanByName(ci.Name); ch != nil {
+			keep = append(keep, ch)
 		}
 	}
 	c.chans = keep
@@ -1255,7 +1418,7 @@ func (c *client) onOK(m Msg) {
 		c.update(func(cf *Config) { cf.Active = name })
 	}
 	for _, ch := range c.chans {
-		c.write(Msg{T: "sub", Ch: ch.name, Since: ch.lastID})
+		c.subscribe(ch)
 	}
 	c.ui.redraw(c.active.rendered())
 	c.drawBar()
@@ -1289,15 +1452,19 @@ func (c *client) dropChan(ch *chanState, why string) {
 
 func (c *client) onMsg(m Msg) {
 	ch := c.chanFor(m.Ch)
+	if !m.Hist {
+		c.typingDone(ch, m.From)
+	}
 	if m.ID > ch.lastID {
 		ch.lastID = m.ID
 	}
+	ch.got = max(ch.got, m.ID)
 	if c.legacy && m.ID > c.legacySince.Load() {
 		c.legacySince.Store(m.ID)
 	}
-	if ch.e2e {
+	if ch.e2e && !c.shown(ch, m.ID) {
 		if _, ok := c.chanKey(ch.name, m.Epoch); !ok {
-			ch.pendingEnc = append(ch.pendingEnc, m)
+			c.holdPending(ch, m)
 			if len(ch.pendingEnc) == 1 {
 				c.sysIn(ch, "🔒 waiting for the channel key — /e2e status")
 			}
@@ -1312,16 +1479,21 @@ func (c *client) onMsg(m Msg) {
 // we can already read, and again from onKeyShare for whatever an e2e channel had to
 // hold back in ch.pendingEnc until its key arrived.
 func (c *client) renderMsg(ch *chanState, m Msg) {
+	if c.shown(ch, m.ID) { // already on screen: loaded from the archive, or replayed twice
+		c.release(ch, m.ID)
+		return
+	}
 	text, displayName := m.Text, m.Name
 	if ch.e2e {
 		key, ok := c.chanKey(ch.name, m.Epoch)
 		if !ok {
-			ch.pendingEnc = append(ch.pendingEnc, m) // e.g. a rotation moved on before this arrived
+			c.holdPending(ch, m) // e.g. a rotation moved on before this arrived
 			return
 		}
 		if m.T == "msg" {
 			pt, err := decryptText(key, ch.name, m.Epoch, m.Text)
 			if err != nil {
+				c.hold(ch, m.ID)
 				c.sysIn(ch, fmt.Sprintf("🔒 #%d could not be decrypted (wrong key?)", m.ID))
 				return
 			}
@@ -1330,6 +1502,8 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 			displayName = dn
 		}
 	}
+	c.archiveMsg(ch, m, text, displayName)
+	c.release(ch, m.ID)
 	mine := c.isMe(m.From)
 	mention := !mine && c.me != "" && strings.Contains(strings.ToLower(text), "@"+strings.ToLower(c.me))
 	if m.From != "" {
@@ -1358,7 +1532,10 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 		if c.snapshot().Notify != "off" && (mention || !mine) {
 			c.ui.bell()
 		}
-	} else if mention {
+	} else if mention && ch.resume > 0 && !ch.belled && c.snapshot().Notify != "off" {
+		// missed while away: ring once per replay. A device with nothing yet is loading
+		// history, not catching up, and stays quiet.
+		ch.belled = true
 		c.ui.bell()
 	}
 	if m.T != "file" || m.Hist {
@@ -1381,6 +1558,18 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 	} else {
 		c.sysIn(ch, fmt.Sprintf("file not auto-downloaded — /get %d (or /watch %s)", m.ID, ch.name))
 	}
+}
+
+// shown reports whether message id is already in the channel's scrollback state.
+func (c *client) shown(ch *chanState, id int64) bool {
+	if id <= 0 {
+		return false
+	}
+	if _, ok := ch.texts[id]; ok {
+		return true
+	}
+	_, ok := ch.files[id]
+	return ok
 }
 
 func containsFold(list []string, s string) bool {
@@ -1490,9 +1679,9 @@ func runSend(args []string) {
 	c.conn = conn
 	cfg = c.snapshot()
 	if cfg.Session != "" {
-		c.write(Msg{T: "hello", V: protoVersion, Device: cfg.Name, Auth: &Auth{Session: cfg.Session}, Pub: cfg.E2EPub})
+		c.write(Msg{T: "hello", V: protoVersion, Device: cfg.Name, Auth: &Auth{Session: cfg.Session}, Pub: cfg.E2EPub, Caps: clientCaps})
 	} else {
-		c.write(Msg{T: "hello", V: protoVersion, Name: cfg.Name, Device: cfg.Name, Token: cfg.Token, Since: 1 << 62, Pub: cfg.E2EPub})
+		c.write(Msg{T: "hello", V: protoVersion, Name: cfg.Name, Device: cfg.Name, Token: cfg.Token, Since: 1 << 62, Pub: cfg.E2EPub, Caps: clientCaps})
 	}
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	sc := bufio.NewScanner(conn)

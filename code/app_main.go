@@ -88,7 +88,7 @@ func (a *app) drawTitle(cv *canvas, crumb string) {
 	cv.fill(0, 0, a.w, 1, a.stBase())
 	x := 1
 	if a.mode == scrMain && a.sideWidth() == 0 && a.c != nil && a.c.active != nil {
-		x += a.button(cv, x, 0, "≡ #"+a.c.active.name, style{fg: a.th.ink, bg: a.th.bg, bold: true}, func() { a.ov = ovChannels; a.psel = a.activeIndex() })
+		x += a.button(cv, x, 0, "≡ "+a.c.active.label(), style{fg: a.th.ink, bg: a.th.bg, bold: true}, func() { a.ov = ovChannels; a.psel = a.activeIndex() })
 	} else {
 		x += cv.text(x, 0, a.w, "BACKCHANNEL", style{fg: a.th.ink, bg: a.th.bg, bold: true})
 		x += cv.text(x, 0, a.w, " / BCH", a.stMuted())
@@ -217,7 +217,11 @@ func (a *app) drawMain(cv *canvas) [2]int {
 	if a.w >= 70 {
 		hw = cv.textR(a.w-1, statusY, a.w/2, hint, style{fg: a.th.muted, bg: stl.bg, rev: stl.rev})
 	}
-	cv.text(1, statusY, a.w-hw-3, clip(a.status, a.w-hw-3), style{fg: a.th.copy, bg: stl.bg, rev: stl.rev})
+	st := a.status
+	if a.typing != "" {
+		st += " · " + a.typing
+	}
+	cv.text(1, statusY, a.w-hw-3, clip(st, a.w-hw-3), style{fg: a.th.copy, bg: stl.bg, rev: stl.rev})
 
 	var cur [2]int
 	if a.findOn {
@@ -275,9 +279,9 @@ func (a *app) drawSidebar(cv *canvas, x, y, w, h int) {
 		if ch.e2e {
 			right -= cv.textR(right, row, 4, "e2e", style{fg: a.th.muted, bg: st.bg, rev: st.rev}) + 1
 		}
-		label := "#" + ch.name
+		label := ch.label()
 		if i < 9 {
-			label = strconv.Itoa(i+1) + " #" + ch.name
+			label = strconv.Itoa(i+1) + " " + ch.label()
 		}
 		cv.text(x+2, row, right-x-2, clip(label, right-x-2), st)
 		a.onHit(x, row, w, 1, func() { c.switchTo(ch) })
@@ -390,8 +394,8 @@ func (a *app) drawMessages(cv *canvas, x, y, w, h int) {
 	c := a.c
 	ch := c.active
 	if ch != nil && ch.name != "…" {
-		cv.text(x, y, w, "#"+ch.name, style{fg: a.th.ink, bg: a.th.bg, bold: true})
-		nx := x + strWidth(ch.name) + 1
+		cv.text(x, y, w, ch.label(), style{fg: a.th.ink, bg: a.th.bg, bold: true})
+		nx := x + strWidth(ch.label())
 		var flags []string
 		if ch.e2e {
 			flags = append(flags, "e2e")
@@ -491,7 +495,7 @@ func (a *app) drawInput(cv *canvas, y int) [2]int {
 	if len(text) == 0 && !a.hidden && a.c != nil {
 		ph := "message"
 		if ch := a.c.active; ch != nil && ch.name != "…" {
-			ph += " #" + ch.name
+			ph += " " + ch.label()
 		}
 		ph += " — / for commands, drag a file in to send it"
 		cv.text(x, y, avail, clip(ph, avail), a.stMuted())
@@ -689,6 +693,7 @@ func (a *app) mainKey(ev event) {
 	c := a.c
 	if ev.kind == evPaste {
 		a.in.insert(strings.ReplaceAll(ev.text, "\r\n", "\n"))
+		a.typedKey()
 		return
 	}
 	sug := a.suggestions()
@@ -699,6 +704,7 @@ func (a *app) mainKey(ev event) {
 	switch {
 	case ev.key == keyEnter && ev.alt:
 		a.in.insert("\n")
+		a.typedKey()
 	case ev.key == keyEnter:
 		if len(sug) > 0 && a.sugSel < len(sug) {
 			a.pickSuggestion(sug[a.sugSel], true)
@@ -773,9 +779,20 @@ func (a *app) mainKey(ev event) {
 		a.openFind("")
 	default:
 		a.in.key(ev)
+		if a.in.String() != before {
+			a.typedKey()
+		}
 	}
 	if a.in.String() != before {
 		a.sugSel = 0
+	}
+}
+
+// typedKey tells the client that a keystroke or paste changed the input line. This is
+// the only place a typing frame can start from; nothing on a timer sends one.
+func (a *app) typedKey() {
+	if !a.hidden {
+		a.c.typed(a.in.String())
 	}
 }
 
@@ -789,7 +806,7 @@ func (a *app) pickerEntries() []paletteItem {
 			continue
 		}
 		ch := ch
-		label := "#" + ch.name
+		label := ch.label()
 		hint := ""
 		if ch.unread > 0 {
 			hint = fmt.Sprintf("%d unread", ch.unread)
@@ -798,7 +815,7 @@ func (a *app) pickerEntries() []paletteItem {
 			hint = strings.TrimSpace(hint + " e2e")
 		}
 		if i < 9 {
-			label = fmt.Sprintf("%d  #%s", i+1, ch.name)
+			label = fmt.Sprintf("%d  %s", i+1, ch.label())
 		}
 		items = append(items, paletteItem{label: label, hint: hint, run: func() { c.switchTo(ch) }})
 	}
@@ -862,7 +879,11 @@ func (a *app) paletteItems() []paletteItem {
 			continue
 		}
 		ch := ch
-		items = append(items, paletteItem{label: "Go to #" + ch.name, hint: "channel", run: func() { c.switchTo(ch) }})
+		hint := "channel"
+		if ch.kind == kindDM {
+			hint = "direct messages"
+		}
+		items = append(items, paletteItem{label: "Go to " + ch.label(), hint: hint, run: func() { c.switchTo(ch) }})
 	}
 	items = append(items,
 		paletteItem{label: "Manage channels, people, invites, devices", hint: "F2", run: func() { a.openManage(0) }},

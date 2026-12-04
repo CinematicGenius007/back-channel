@@ -22,7 +22,8 @@ hub ─┬─ users        owner (exactly one) · admins · users · (guests: no
   about a channel you're not in gives exactly the same answer as asking about one that
   doesn't exist. Invite codes are the only way in (or a mod adding you by name).
 - **Server admins outrank everyone inside every channel.** Channel staff cannot kick,
-  ban or mute them. Only the server owner can act on a server admin.
+  ban or mute them. Only the server owner can act on a server admin. Direct messages are
+  the exception: admins and the owner cannot see them at all (§4.2).
 - **The server owner cannot be banned, demoted or locked out** except by itself.
   `bch serve -reset-owner` prints a new owner password if it is lost.
 - **Limits are per account**, not per IP, so an office behind one NAT doesn't share a
@@ -74,6 +75,9 @@ Channel roles: **owner** › **admin** › **mod** › **member** › **readonly
 below server owner can act on a server admin. This is what prevents mod-vs-mod wars. It is
 implemented in exactly one place (`perms.go`) and tested cell by cell.
 
+None of this applies inside a direct message: there, both people are plain members and
+nobody else has any rank (§4.2).
+
 ## 4. Channels
 
 ```
@@ -102,6 +106,43 @@ post; everyone else reads.
 /settings msg_rate=1                   messages/second per member here (mods get 3×)
 ```
 
+### 4.2 Direct messages
+
+```
+/dm NAME          open (or create) direct messages with NAME
+/dm link          make a one-time link for someone you share no channel with
+/dm LINK          redeem a link someone sent you (the code alone works too)
+/leave            leave a DM; /dm NAME puts you back, the hub's history intact
+```
+A DM is a channel with exactly two members, shown as `@NAME` in the client and stored as
+`@alice+bob`. It is end-to-end encrypted unless created with `/dm NAME e2e=off`.
+
+**Who can reach whom.** You can open a DM with someone you share a channel with (a DM
+doesn't count), or with someone who redeemed your DM link or whose link you redeemed. A
+link works once and expires after 24 hours. There is no setting that opens DMs to
+everyone on the hub. Asking for anyone else, or using a bad, used or expired link, gives
+the same `no such user` reply as a name that doesn't exist, so DMs can't be used to list
+accounts. Guests can't use DMs.
+
+**Admins cannot see DMs.** The server owner and admins get `no such channel` for a DM,
+the same as for one that doesn't exist. They can't join, read, list, moderate or delete
+one, or download a file that was only posted in one. `/admin stats` shows how many DMs
+exist; the audit log records `dm created` with no names (§11).
+
+**No moderation.** Both people are plain members. Nobody can kick, ban, mute, change a
+topic or setting, invite, purge, rotate the key of, or delete a DM. Hub-wide tools still
+apply to the account: `/admin ban NAME` stops that person everywhere, DMs included, and
+automatic flood muting works in DMs as in channels. If someone in a DM is a problem, the
+other person leaves it.
+
+**The key can't be rotated.** `/e2e rotate` needs channel admin, which nobody holds in a
+DM. If a device that had the key is lost, `/logout all` keeps it off the hub, but the DM
+keeps its key. `/e2e reshare` from a device that holds the key hands it to the other side
+again. If no device of either person has it, the DM's messages can't be read, and the DM
+can't be recreated while both accounts exist.
+
+DMs don't count towards `max_channels`, and can't be the `default_channel`.
+
 ## 5. Getting people in
 
 Three **registration modes** (`/admin set registration MODE`):
@@ -121,9 +162,19 @@ Three **registration modes** (`/admin set registration MODE`):
 /invites                      list open codes for this channel
 /revoke CODE                  mods: own codes; admins: any
 ```
-Hand the person the hub address and the code. They run either
-`bch -hub HOST -invite CODE -user THEIRNAME` (new account; they pick the password) or, if
-they already have an account, `/join CODE` inside the app. A code grants a role no higher
+The reply includes an invite link, `bch://join?c=CODE&fp=FINGERPRINT&a=HOST:PORT&a=…`.
+Send the person the link. It carries the code, the hub's addresses and, on a TLS hub, the
+certificate fingerprint. A new person runs `bch join '<link>'` (or pastes it into setup)
+and picks a username and password. Someone who already has an account types `/join
+<link>` or `/join CODE` inside the app. The older form still works:
+`bch -hub HOST -invite CODE -user THEIRNAME`.
+
+The addresses in the link are the hub's LAN addresses, unless you have set
+`public_addr` (§12) or started the hub with `-public-addr`. Then that address goes
+first. The client tries every address, starting one every 250 ms, and uses the first
+that connects. Set `public_addr` whenever anyone joins from outside your network: the
+reply to `/invite` reminds you while it is unset. Treat a link like a password until it
+is used up or expires. A code grants a role no higher
 than one below yours. Invite creation is rate-limited (`invite_rate`, 10/hour/user) so a
 compromised mod account can't spray codes.
 
@@ -138,7 +189,22 @@ rooms with `/add NAME` (mod+) from inside those rooms.
 ```
 The new user lands in the default channel. Tell them to `/passwd` on first login.
 
-### 5.3 Guests (legacy shared token)
+### 5.3 Password rules
+
+Every new password, whether set at sign-up, by `/passwd`, by `/admin useradd` or by `/admin
+mod pass=`, must:
+
+- be at least 10 characters long
+- not be on the built-in list of the 4,000 most common passwords (from SecLists; the
+  check ignores case)
+- not contain the username, if the username is 3 or more characters
+- not be one character repeated
+
+Passwords set before these rules existed keep working. When someone signs in with a
+password hashed with fewer PBKDF2 iterations than the hub uses now, the hub rehashes it at
+the current count.
+
+### 5.4 Guests (legacy shared token)
 
 `/admin set guest_access on` (a token is generated; `/admin set legacy_token new` rotates
 it). Guests connect with `-token X`, live in the default channel only, can't run commands,
@@ -200,6 +266,10 @@ Values: `10m`, `2h`, `7d`, `1w`, `off` (minimum 1 minute). What happens:
   channel with old history removes that history on the next sweep — it says so in the
   reply. `retention_days=N` is accepted as an alias for `expire=Nd`.
 
+Self-destruct channels are not written to any device's archive, so a client that was
+disconnected or restarted does not show the messages sent meanwhile (README.md, "What
+comes back from the hub").
+
 What it is not: end-to-end encryption or a guarantee against screenshots. It is
 housekeeping that doesn't depend on anyone remembering to do it.
 
@@ -220,8 +290,9 @@ yet, the channel just stays locked for that device until someone is — nothing 
 insecurely cached in the meantime.
 
 Kicking or banning someone from an e2e channel automatically triggers a key rotation from
-whichever device performed it, if that device holds the key; otherwise `bch` tells you so
-you can run `/e2e rotate` from one that does. Rotation is forward-only: it stops a former
+whichever device performed it, if that device holds the key; otherwise `bch` tells you that
+a channel admin should run `/e2e rotate`. Rotating needs channel admin: after a mod's
+kick or ban the hub refuses the rotation, and an admin has to run `/e2e rotate`. Rotation is forward-only: it stops a former
 member from reading anything new, but cannot retroactively protect what they already saw.
 
 This is real protection against the hub operator, and against anyone who gets into the
@@ -239,6 +310,7 @@ user via `/admin mod NAME KEY=VALUE`.
 |---|---|---|
 | `msg_rate` / `msg_burst` | 5/s, burst 20 (mods 3×) | scroll flooding; repeated hits → auto-mute |
 | `max_msg_kb` | 64 | giant pastes; also caps clipboard sync |
+| profile upload ceiling | 16 MB in 4096 parts (fixed) | filling the hub's memory with a synced profile; the stored profile also counts toward `quota_mb`, and each save takes a `msg_rate` token |
 | `upload_rate` | 30/min per user | "send 1000 files" scripts |
 | `max_file_mb` | 2048 | one upload filling the disk |
 | `quota_mb` | 5120 per user (0 = unlimited) | one person filling the disk over time; charged once per unique file, refunded on delete |
@@ -246,7 +318,7 @@ user via `/admin mod NAME KEY=VALUE`.
 | upload speed floor | 256 KB/s (fixed) | slowloris uploads |
 | dedup | always | the same file 1000 times = one copy, then `upload_rate` |
 | `invite_rate` | 10/hour per user | invite spraying |
-| `login_rate` | 5 failed/min per username | password guessing from many IPs |
+| `login_rate` | 5 failed/min per username, 20 failed/min per IP address | guessing one account's password from many IPs; one IP trying a few passwords against many names |
 | `conn_rate` | 20/min per IP | connection storms, brute force |
 | `sessions_max` / `conns_per_user` | 10 saved / 5 simultaneous | runaway devices |
 | `max_users` / `max_channels` | 500 / 200 | hard ceilings |
@@ -267,10 +339,79 @@ Clients store a session token, not the password. Each user can see and cut their
 /sessions revoke ID           log out one device
 /logout                       this device
 /logout all                   every device
-/passwd                       change password
+/passwd                       change password; signs out your other devices
+/passwd keep                  change password; keep the other devices signed in
 ```
+`/passwd` ends every other session of the account, because the usual reason to change a
+password is that someone else may know it. The other devices see `session revoked:
+password changed` and ask for the new password. The audit log records it as `passwd`.
+
 Admins: `/admin mod NAME pass=NEW` resets a password and revokes all their sessions;
 `/admin ban` cuts live connections immediately.
+
+### 10.1 Account export, delete and restore
+
+Anyone with an account can see and take their data:
+```
+/me                           account, server role, devices, storage, channels, and how this device connects
+/me export                    download a zip of your account
+/me delete                    delete your account from this hub
+```
+`/me export` saves to `~/backchannel/exports/<hub>-<user>-<yyyymmdd>.zip`. The hub builds
+the zip, then hands the client a token that downloads it once, by that account only,
+within 10 minutes. The zip holds:
+- `account.json`: name, password hash, server role, creation date, quota and rate
+  settings, profile, channel memberships with roles, DMs and DM link contacts.
+- `messages.jsonl`: the person's own messages and file posts that the hub still keeps
+  (the last `-history` per channel), with their original times.
+- `files/` and `files.json`: every file they uploaded or posted.
+- `signature`: the hub's HMAC over all of the above, so a later restore can tell whether
+  the file was changed. The key is `export_key` in `state.json`.
+
+Messages from channels the person has since left are included.
+
+It never holds a session, invite code, DM link or device key. The password hash is in it,
+so treat the file like a password: the client writes it readable by the owner only.
+
+**E2E.** Messages from encrypted channels and DMs are exported as the ciphertext the hub
+stores. Nobody can read them from the zip alone. Reading them needs a device that still
+has that channel's key.
+
+`/me delete` asks the person to type their account name, then offers an export first
+(`Y` by default). Deleting:
+- signs out every device of the account;
+- removes its sessions, device keys, invites, DM links, DMs and memberships;
+- removes every message they sent, in every channel, and the files nobody else posted.
+
+Each channel they owned goes to the highest-ranked remaining member; on a tie, the member
+who joined first. A channel with no one else in it is deleted; the default channel is
+kept. The last server owner cannot delete their account. Make someone else owner first
+with `/admin mod NAME role=owner`. Once deleted, the name can be used again.
+
+**Restore** (server admins): `/admin restore FILE`, or Manage → Server → Restore an
+account. It uploads an export and recreates the account.
+
+A person holds their own export and can edit it. The hub therefore trusts only a zip it
+signed itself and that has not changed. Anything else (edited, unsigned, or from another
+hub, including one rebuilt without its old `state.json`) is reported as **NOT VERIFIED**
+and restores as a plain `user` with `member` roles only, no quota or rate settings, no
+DMs or DM link contacts, and messages dated at the time of the restore.
+
+A verified zip is a record of the day it was made: it brings back the memberships and
+roles of that day, even ones removed since. For a verified zip:
+- The account keeps the same name and password. The name must be free.
+- Channels are rejoined only if they still exist.
+- Messages come back with their original times; files come back through the normal dedup
+  and quota checks.
+- Restore never grants more than the admin doing it holds:
+  - A channel role at or above the admin's own rank in that channel becomes `member`.
+  - `owner` becomes `member` when the channel already has an owner.
+  - Only the server owner can restore a server `admin`; anyone else comes back as `user`.
+- The reply lists what came back and what was skipped. Sessions and device keys do not
+  come back: the person signs in again on each device.
+- Restored messages have new ids, so devices receive them with their next subscribe, the
+  newest 400 per channel. That includes a newly signed-in device of the restored account.
+- The zip may be up to 4 × `max_file_mb`.
 
 ## 11. Audit log and stats
 
@@ -282,6 +423,8 @@ Admins: `/admin mod NAME pass=NEW` resets a password and revokes all their sessi
 Recorded: create/delete channel, topic, invite/revoke, join/signup/add, kick/ban/unban,
 mute/unmute/automute, role changes, transfers, del (others' messages), purge, settings,
 useradd/userban/usermod, server settings, prune, failed logins. Members cannot read it.
+Anything that happens in a DM is recorded as actor `system` with the detail `dm created`
+or `in a dm`, and no user or channel name.
 On disk: `hub/audit.jsonl`, one JSON object per line, never rewritten.
 
 ## 12. Server settings reference (`/admin set`, owner only)
@@ -294,6 +437,8 @@ On disk: `hub/audit.jsonl`, one JSON object per line, never rewritten.
 | `guest_access` | on/off | accept `-token` / v1 clients |
 | `legacy_token` | text or `new` | the guest token |
 | `max_users`, `max_channels` | numbers | ceilings |
+| `public_addr` | `HOST` or `HOST:PORT`, `-` to clear | the address people outside your network use; goes first in invite links. Same as `bch serve -public-addr` |
+| `typing` | on/off (default on) | relay typing indicators. `off` drops every `typing` frame at the hub. Each person can also turn them off for their own device with `/typing off`. The hub sees who is typing where, in e2e channels and DMs too, though never what. Clients are told when it is off, and `/typing` says so |
 | all limit keys from §9 | | server defaults |
 
 `/admin set` with no arguments prints everything.
@@ -328,10 +473,11 @@ reconnect to the new address; sessions stay valid because they live in `state.js
 
 ```
 ~/backchannel/hub/
-  state.json        users (hashed passwords), channels, memberships, bans, invites, sessions (hashed), settings
+  state.json        export signing key, users (hashed passwords), channels and DMs, memberships, bans, invites, DM links (hashed), sessions (hashed), settings
   messages.jsonl    messages and file announcements; compacted automatically
   audit.jsonl       append-only audit trail
   files/            <id>_<name> + <id>.sha256 sidecars
+  exports/          account exports waiting for download (10 minutes at most); emptied at start
   cert.pem key.pem  TLS identity (-tls/-public) — losing these changes the fingerprint every client pinned
 ```
 Back up the directory as a whole. `state.json` is rewritten atomically (temp file +
@@ -348,4 +494,8 @@ rename), so a copy is always a consistent snapshot. The hub also saves on Ctrl-C
   oversight; choosing who gets that role is what actually limits this, which is also why
   only the owner can appoint one.
 - Mods can probe whether a username exists via `/add NAME`. Members cannot.
+- Admins can't see DMs through `bch`, but whoever runs the hub can read the files on its
+  disk. A DM made with `e2e=off` is stored in plain text in `messages.jsonl` like any
+  ordinary channel, and the member list in `state.json` says who talks to whom in every
+  DM, encrypted or not.
 - Self-destruct is housekeeping, not a security boundary (§7).

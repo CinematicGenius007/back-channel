@@ -11,8 +11,8 @@ Windows work PC first, a small trusted group second. One static Go binary, **std
 (no `net/http`, no third-party modules), ~6 MB, idles at a few MB RSS with zero CPU. Runs
 on macOS, Windows and Linux. No cloud, no browser.
 
-Repo layout. Git has one commit on `main` (the Phase 2 work); **no remote is configured**
-— nothing has been pushed anywhere, and there was nothing to push to when last asked.
+Repo layout. `main` tracks `origin` (`git@github.com:CinematicGenius007/back-channel.git`).
+Commit and push only when the owner asks.
 
 ```
 code/            the Go module `backchannel` (package main, flat, `go build -o bch .`, Go 1.24+)
@@ -26,6 +26,13 @@ CLIPBOARD.md     clipboard sync: behaviour, guarantees, platform notes
 ENCRYPTION.md    end-to-end encrypted channels: design, key exchange, threat model
 WINDOWS-SETUP.md Windows client install
 PHASE2-DESIGN.md the design spec; §15 = what the built code does differently and why
+PLAN.md          Phase 5 onwards: decisions, architecture, phases (5.0 and 5.2 built)
+ROADMAP.md       shipped / next / planned; mirrored by the `roadmap` array in site/src/pages/index.astro
+CONTRIBUTING.md  checks, docs rules, the release process
+docs/prompts/    LLM setup prompts: install-macos, install-windows, run-a-hub, join-from-invite
+.goreleaser.yaml release build: six targets, archives, checksums, Homebrew cask, Scoop manifest
+.github/workflows/release.yml  runs GoReleaser on a v* tag
+site/            the public site (Astro)
 ```
 
 Owner: Ayush (GitHub `CinematicGenius007`). Builds/deploys themselves; wants **code +
@@ -62,8 +69,41 @@ ENCRYPTION.md; deviations from the original PHASE2-DESIGN.md §11 sketch are app
 its §15 table. This phase also did a documentation pass across every doc in the repo for
 tone and precision, and deleted a stale `builds/` directory of pre-Phase-2 binaries.
 
+**Phase 5.0 (2026-12-04, version 2.1.0-dev): foundations, built.** Client secrets
+(session, guest token, device private key, channel keys) are sealed in `secrets.bin`
+under one wrap key held in the OS store (keychain via `/usr/bin/security`, DPAPI via
+`crypt32.dll` into `secrets.key`, `secret-tool`, or a 0600 `secrets.key` fallback);
+`config.json` is written atomically and holds only `secrets`/`secrets_id`; old configs
+migrate on load; `bch secrets status|migrate`. Password rules (10+, embedded
+4,000-entry common list, no username, not one repeated char), per-IP failed-login limit
+(4× the per-username one), PBKDF2 hash upgrade on login. `/passwd` revokes the account's
+other sessions unless `keep`. `bch://join?c=&fp=&a=` links from `/invite` (`res.link`),
+`public_addr` setting / `-public-addr` flag, `bch join LINK`, links accepted by setup and
+`/join`, addresses raced 250 ms apart. `version` is a var set by ldflags. GoReleaser +
+release workflow + `docs/prompts/`. Not yet done: running DPAPI/`secret-tool` on their
+platforms. **Publishing (tap/bucket repos, tokens, first tag, clean-machine installs) is
+deliberately the last phase, 5.7**: don't tag or publish before the other phases land. PLAN.md §3.2, §4.2 and §15 record what differs from the plan.
+
+**Phase 5.2 (2026-12-04): archive, DMs, typing, your data (Go), built.** Protocol v3 with
+`hello`/`ok` caps (`dm`, `typing`, `prefs`, `me`). DMs are channels of `kind` `dm`,
+`@a+b`, e2e by default, with one-time `bch://dm` links. Typing indicators. Profile sync
+with device overrides, and `bch config export|import`. `/me`, signed account export,
+delete, `/admin restore`. Encrypted local archive, offline start, `/find all`,
+`/archive`, `/export`. Archives and e2e keys are bound to a channel `uid`. PLAN.md §15
+("5.2 built differences") records what differs from the plan, including the profile
+ceiling. The client subscribes from the newest id it has received or archived (0 when it has
+neither), so a new device gets the hub's replay.
+
 ## Working rules for this repo
 
+- **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
+  are saved by `saveSecrets` into `secrets.bin`. A new secret field goes in `secretBlob`
+  (`secrets.go`) and `TestConfigJSONHoldsNoSecrets`. Never fall back to writing a secret in
+  plain JSON when the OS store fails: the file store with its start-up warning is the
+  fallback. Tests run with `BCH_SECRETS=file` (set in `TestMain`) so they never touch the
+  real keychain; `extraKeyStores` takes an in-memory store.
+- **New passwords go through `passwordProblem`** (`passwords.go`) wherever they are set:
+  sign-up, `passwd`, `useradd`, `usermod pass=`, and the setup form.
 - **Stay stdlib-only.** Adding a module dependency is a design change; ask first. E2E
   crypto stayed inside this rule: `crypto/ecdh` (X25519, Go 1.20+) and `crypto/aes` +
   `crypto/cipher` (AES-256-GCM) cover it without `golang.org/x/crypto`.
@@ -99,6 +139,12 @@ tone and precision, and deleted a stale `builds/` directory of pre-Phase-2 binar
   it names; `keyreq` broadcasts to a channel's other current subscribers. The hub is a
   dumb relay for all three — it decides only *whether* to relay (membership), never what
   the payload means.
+- **`typing` frames are never persisted or replayed**, and are never sent from a timer:
+  only key handling sends them, so an idle client sends nothing.
+- **DM rank comes first in `rankIn`.** Its two members are `member`; everyone else, server
+  owner and admins included, is `rankNone`. Any code that walks `st.Channels` without
+  `chanFor`/`rankIn` must skip DMs, and DM audit entries carry no names. Refusals to open
+  or redeem a DM are the same bytes as "no such user".
 - **E2E identity is per device, not per account.** A private key never needs to leave the
   machine that generated it; a second device for the same person gets its own identity
   and asks for whatever channel keys it needs, the same as any other new device would.
@@ -143,6 +189,14 @@ tone and precision, and deleted a stale `builds/` directory of pre-Phase-2 binar
 | `discovery.go` | UDP LAN discovery, local IPs |
 | `tls.go` | self-signed cert + fingerprint pinning (for the transport; unrelated to e2e channel crypto) |
 | `http_min.go` | minimal HTTP/1.1 parser/writer |
+| `secrets.go`, `secrets_darwin.go`, `secrets_windows.go`, `secrets_unix.go` | sealed `secrets.bin`, the `keyStore` backends (keychain, DPAPI, secret-tool, file), legacy migration, `writeFileAtomic`, start-up notes, `bch secrets` |
+| `passwords.go`, `common-passwords.txt` | new-password rules and the embedded common-password list; `hashIterOf` for the login-time upgrade |
+| `dm.go` | DMs and DM links, hub side (`canDM` and the DM rule in `rankIn` are in `perms.go`) |
+| `typing.go` | typing relay (hub), sending and expiry (client), `/typing` |
+| `prefs.go` | profile sync, both sides: splitting, limits, device overrides, legacy migration, `bch config` |
+| `account.go`, `account_client.go` | `/me`, signed export, delete, `/restore` (hub); `/me` flows and `/admin restore` upload (client) |
+| `archive.go`, `archive_client.go` | encrypted record files and index; what is archived, `sub` position and held e2e messages, offline start, `/archive`, `/export`, `/find all` |
+| `joinlink.go` | `bch://join` and `bch://dm` links: encode, parse, `pickAddr` address race, `applyJoinLink`, the hub's `inviteAddrs` |
 | `e2e.go` | the crypto primitives: X25519 device keys, AES-256-GCM seal/open, key wrap/unwrap, fingerprints — stateless, hub- and client-agnostic |
 | `e2e_client.go` | client-side orchestration: device key persistence, `chanKey`/`storeChanKey`, `maybeRequestKey`, `onKeyReq`/`onKeyShare`, encrypt-for-send, rotate/reshare, `/e2e` and `/verify` command bodies |
 | `client.go` | flags/config, pre-TUI login, connect loop, events, per-channel state (`chanState` carries `e2e`/`epoch`/`pendingEnc` alongside the self-destruct `expire`), `renderMsg` (decrypts when needed, used both live and to flush held-back e2e messages) |
@@ -158,7 +212,55 @@ tone and precision, and deleted a stale `builds/` directory of pre-Phase-2 binar
 
 ## Ideas the owner has floated but that are not built
 
-Nothing is currently pending. (Phase 4, the app TUI, is built: see the "Two TUIs" rule
-above. It was designed on a Claude Design canvas first; the website-theme TUI board there
-is the reference for its look.) If a new idea comes up mid-session, add it here with
-enough context to resume cold, the way this file's Phase 3 entry does.
+(Phase 4, the app TUI, is built: see the "Two TUIs" rule above. It was designed on a
+Claude Design canvas first; the website-theme TUI board there is the reference for its
+look.) If a new idea comes up mid-session, add it here with enough context to resume
+cold, the way this file's Phase 3 entry does.
+
+**Peer storage: a hub that stores nothing** (in ROADMAP.md under Planned, and in the
+site's `roadmap` array). The owner wants a mode where the hub never keeps user content:
+- Files stay on the sender's device and on each receiver's device, and move directly
+  between devices or as a stream relayed through the hub that is never written to its
+  disk.
+- Messages are delivered live and kept only in each device's local archive.
+
+Open questions to settle before building:
+- **Scope.** Is it hub-wide, per channel, or both?
+- **NAT traversal.** Direct transfers need it, and it has to stay stdlib-only. The
+  hub-streamed relay is the fallback.
+- **Offline catch-up.** How does an offline device catch up? One option is another member
+  replaying from their archive; in an e2e channel that can't be forged, but it needs a
+  rule for gaps.
+- **Files that change hands.** What happens when the only device holding a file goes
+  away?
+
+It depends on a client-side message archive, which does not exist today: clients hold
+history in memory only.
+
+**Phase 5 onwards is planned in PLAN.md** (written 2026-12-04; 5.0 and 5.2 built, the rest not).
+Read it before starting any of it. Decisions the owner made that the plan rests on:
+- **Hybrid.** The hub and the TUI stay Go, stdlib only, in `code/`. New graphical clients
+  are Rust: `bch-core` plus a Tauri 2 desktop app in `client/`, with crates allowed there
+  only and each listed in `client/DEPENDENCIES.md`. The Go TUI is kept at parity, not
+  ported.
+- **Zero cost.** No signing, notarization or developer accounts. Distribution is a project
+  Homebrew tap (casks via GoReleaser `homebrew_casks`, quarantine removed in `postflight`)
+  and a Scoop bucket. Laptops first; Android optional; iOS out.
+- **Connectivity.** LAN, then hub-side port mapping (NAT-PMP/PCP/UPnP) and IPv6, then a
+  Cloudflare Worker + Durable Object relay the hub owner deploys to their own free
+  account. Pinned TLS runs inside the relay. Tailscale is an extension, not built in
+  (`tsnet` rejected).
+- **Extensions** in three tiers: data packs, bots over the protocol, and local process
+  extensions over stdio JSON with declared capabilities, installed from git at a pinned
+  commit. No code ever runs inside the hub process. WASM rejected because the Go TUI
+  could not host it.
+- **Secrets** move to the OS store (Keychain via `security`, DPAPI via `crypt32.dll`,
+  `secret-tool`; `keyring` 3.6.x in Rust). `config.json` is to hold no token or key.
+- **No message edits.** Replies optional and last. DMs and typing indicators are in.
+- **PLAN.md §16 answers (2026-12-04):** leaving a hub offers export (enough to restore
+  the account later) or permanent delete; DMs reach people who share a channel or who
+  connected once through a link sent some other way, never anyone on the hub; one
+  Cloudflare account may serve several hubs if each hub's data and secrets are isolated;
+  DMs default to peer storage once it exists; the account profile has no size cap.
+The Paper file "client app" (Application page) has the desktop screens; the walkthrough
+artifact is `Upn6NqRdKJnqcUraJeyK2P`. Open questions are PLAN.md §16.

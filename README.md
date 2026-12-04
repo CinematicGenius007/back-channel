@@ -39,6 +39,7 @@ and optional end-to-end encryption.
 | [ENCRYPTION.md](ENCRYPTION.md) | end-to-end encrypted channels: how the key exchange works, what it protects and what it doesn't |
 | [PROTOCOL.md](PROTOCOL.md) | script against the hub (JSON frames, HTTP upload/download, curl) |
 | [WINDOWS-SETUP.md](WINDOWS-SETUP.md) | step-by-step Windows client install |
+| [docs/prompts/](docs/prompts/README.md) | prompts to paste into an AI assistant: install on macOS or Windows, run a hub, join from an invite link |
 | [PHASE2-DESIGN.md](PHASE2-DESIGN.md) | the design spec and the reasoning behind it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | code, tests, docs, and pull-request expectations |
 | [ROADMAP.md](ROADMAP.md) | what is built, what is next, what is not planned |
@@ -126,8 +127,11 @@ sequenceDiagram
     H-->>B: file bytes, saved to inbox/design/
 ```
 
-A reconnecting client sends `sub` with the last message id it saw, and the hub replays
-exactly the gap, including deletions as tombstones.
+A client sends `sub` with the newest message id it has received (this run, or from its
+local archive), and the hub sends what came after it (at most 400 messages) and which
+older messages were deleted. A device with nothing for a channel sends 0 and gets the
+newest 400. See
+[What comes back from the hub](#what-comes-back-from-the-hub).
 
 ### How end-to-end channels exchange a key
 
@@ -180,7 +184,8 @@ ordinary slash command, so the hub checks the same permissions whichever way you
 |---|---|
 | Wire types | `proto.go` |
 | Hub | `hub.go`, `cmds.go`, `files.go`, `perms.go`, `limits.go`, `store.go`, `auth.go`, `tls.go`, `http_min.go`, `discovery.go` |
-| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go` |
+| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go`, `account_client.go`, `archive.go`, `archive_client.go`, `secrets*.go`, `joinlink.go` |
+| Both sides | `dm.go`, `typing.go`, `prefs.go` (profile sync), `account.go` (`/me`, export, delete, restore; hub side) |
 | Encryption primitives | `e2e.go` |
 | App TUI | `app*.go`, `input.go`, `editor.go`, `canvas.go`, `theme.go`, `catalog.go`, `rawterm_*.go` |
 | Classic TUI | `tui.go`, `term_*.go` |
@@ -195,11 +200,12 @@ ordinary slash command, so the hub checks the same permissions whichever way you
 | Channels | Many channels over **one port**; each connection has a subscription set. | A port identifies a process, not a conversation. One process, one TLS identity, one service file. |
 | Chat protocol | Newline-delimited JSON over raw TCP (`:7777`), `TCP_NODELAY`. | Simplest thing that is instant. A message is one `write()`. |
 | Files | Hand-rolled HTTP/1.1 (`PUT /up`, `GET /f/<id>` on `:7778`), streamed to disk, hashed on the way in. | Files move at line speed without blocking chat; `curl` works; skipping `net/http` keeps the binary small. |
-| Accounts | Username + password (PBKDF2-SHA256, 600k rounds). Clients keep a **revocable session token**, never the password. | A stolen laptop leaks one session you can revoke, not the password. |
+| Accounts | Username + password (PBKDF2-SHA256, 600k rounds; 10+ characters, not on a 4,000-entry common-password list). Clients keep a **revocable session token**, never the password. | A stolen laptop leaks one session you can revoke, not the password. |
+| Client secrets | The session token and E2E keys are sealed (AES-256-GCM) in `secrets.bin`; the key that opens it is in the OS store: macOS keychain, Windows DPAPI, Linux Secret Service. `config.json` holds no secret. | A copied `config.json` or a backup of the data folder doesn't carry a working session. |
 | Roles | Server: owner › admin › user › guest. Per channel: owner › admin › mod › member › readonly. One `can()` function decides everything. | Access control scattered through handlers is where chat systems leak. |
 | Secrecy | Channels are unlisted. "No such channel" and "not a member" are the **same bytes**. Invite codes are the only way in. | You cannot confirm a channel exists unless you are in it. |
 | Abuse control | Limits keyed by **account**, at three levels (server → channel → user): message rate, upload rate, storage quota, size caps, auto-mute for flooding. Identical files stored once. | Sending the same file 1000 times costs one copy on disk and then hits the upload rate limit. |
-| History | Append-only `messages.jsonl`, replayed per channel from the last id a client saw. Deletions are tombstones. | Reconnect after Wi-Fi drop shows exactly the gap; offline clients learn about deletions. |
+| History | Hub: append-only `messages.jsonl`, deletions as tombstones. Device: an encrypted archive; the hub replays from the newest id the device has. | After a Wi-Fi drop or a restart a channel gets the gap, up to 400 messages, and learns about deletions; a new device gets the newest 400. |
 | Self-destruct | Per-channel `expire` (10m … weeks). Hub removes messages and their files on a 15 s sweep and tells clients, which also expire locally. | Short-lived rooms without anyone doing housekeeping. |
 | End-to-end encryption | Optional per channel (`e2e=on` at creation). Each device has its own X25519 identity; the channel's AES-256 key is generated client-side, wrapped to a device's public key, and relayed by the hub — which never sees the key or plaintext. | Some rooms shouldn't be readable by the hub operator, at all. See ENCRYPTION.md. |
 | Clipboard sync | `clip` frames relayed only to *your other devices*, never stored or replayed. Opt-in per device. | Clipboards hold passwords. |
@@ -208,9 +214,29 @@ ordinary slash command, so the hub checks the same permissions whichever way you
 | Discovery | UDP broadcast `:7779`. | Zero-config on the same LAN. |
 | UI | Full-screen raw-mode TUI with mouse and touch input, a setup flow, a command list, Manage screens and themes. Falls back to the original line-mode TUI (`-classic`) when the terminal can't do raw mode. | One parser for every OS: Windows 10 1809+ consoles speak the same escape sequences as macOS and Linux terminals. Every screen is a front for an existing slash command, so nothing behaves differently between the two. |
 
-Data layout: `~/backchannel/{config.json, inbox/<channel>/, outbox/, outbox/<channel>/, outbox/sent/}` and on
+Data layout: `~/backchannel/{config.json, secrets.bin, archive/, exports/, inbox/<channel>/, outbox/, outbox/<channel>/, outbox/sent/}`
+(plus `secrets.key` on Windows, or wherever no OS store was available) and on
 the hub machine `~/backchannel/hub/{state.json, messages.jsonl, audit.jsonl, files/, cert.pem, key.pem}`.
 Override with `BCH_DIR` or `-dir`.
+
+## Install
+
+Nothing is published yet: releases through Homebrew and Scoop are the last phase of
+[PLAN.md](PLAN.md). Until then, build from source (next section). Once released:
+
+```sh
+# macOS
+brew install CinematicGenius007/tap/bch
+# Windows
+scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket
+scoop install bch
+```
+Or download an archive from the GitHub releases page and check it against
+`checksums.txt`. The builds are not signed. The Homebrew cask removes the quarantine
+attribute from `bch` so macOS runs it; on Windows, Scoop downloads don't usually trigger
+SmartScreen. [docs/prompts/install-macos.md](docs/prompts/install-macos.md) and
+[install-windows.md](docs/prompts/install-windows.md) cover the first-run prompts if
+they appear.
 
 ## Build
 
@@ -227,12 +253,12 @@ go test ./...            # permissions matrix, secrecy rule, moderation, files, 
 
 **1. Start the hub** on the machine that is always on (your Mac, or a VPS — see PUBLIC-SERVER.md):
 ```sh
-cp dist/bch-darwin-arm64 /usr/local/bin/bch && chmod +x /usr/local/bin/bch
 bch serve
 ```
 ```
-backchannel hub 2.0.0
+backchannel hub 2.1.0
   chat :7777   files :7778   discovery udp :7779   tls: false
+  dir: /Users/you/backchannel/hub
   ★ owner account created —  username: owner   password: k3J9mQvT2xPb7n
     (shown once; change it with /passwd inside the app; recover with `bch serve -reset-owner`)
   guest access: off (accounts only)
@@ -257,17 +283,23 @@ bch -hub 192.168.1.20 -user owner
 ```powershell
 bch -hub 192.168.1.20 -user owner -name work
 ```
-Same account, second device. After the first run just type `bch` — the session is
-remembered in `config.json`. Both devices see the same channels and the same unread counts.
+Same account, second device. After the first run just type `bch`: the session is kept
+in `secrets.bin`, sealed with a key in the OS secret store. Both devices see the same
+channels and the same unread counts. `bch secrets status` shows where the key is.
 
 **4. Bring in another person** (from inside the app, in the channel you want them in):
 ```
 /invite
 — invite code:  k7Qz-9mPd2   (#general · uses: 1 use · expires: 3d · role: member)
-—   new person:      bch -hub <hub address> -invite k7Qz-9mPd2 -user THEIR_NAME
+—   link:            bch://join?c=k7Qz-9mPd2&a=192.168.1.20:7777
+—   new person:      bch join '<link>'   (or paste the link into setup)
 —   existing member: /join k7Qz-9mPd2
 ```
-Send them the hub address and the code. They pick their own username and password.
+Send them the link. It holds the code, the hub's addresses and, on a TLS hub, the
+certificate fingerprint, so they don't type any of it. `bch join` tries each address and
+uses the first that answers; they pick their own username and password (10 or more
+characters, not a common one). For people outside your network, set the address they
+can reach once: `/admin set public_addr hub.example.com`, and it goes first in every link.
 Everything about running a hub for other people — roles, bans, limits, settings — is in
 **ADMIN-GUIDE.md**.
 
@@ -281,7 +313,11 @@ Everything about running a hub for other people — roles, bans, limits, setting
 | Open this channel's inbox folder | `/open` · the folder a saved file is in: `/open 13` |
 | Switch channel | `/1` … `/9`, `/n` / `/p`, `/c design`, or just `/design` |
 | List your channels | `/channels` |
-| Join with an invite code | `/join k7Qz-9mPd2` |
+| Join with an invite code or link | `/join k7Qz-9mPd2` or `/join bch://join?...` |
+| Direct messages | `/dm sam` with someone you share a channel with; otherwise `/dm link` and send them the link, which they redeem with `/dm bch://dm?...`. Encrypted end to end; server admins can't see them (ADMIN-GUIDE.md §4.2) |
+| Change my password | `/passwd` (signs out your other devices; `/passwd keep` doesn't) |
+| Typing indicators | on by default; `/typing off` stops sending and showing them on your devices. Only the full-screen interface sends them |
+| My account, devices and storage | `/me` · download everything: `/me export` · delete it: `/me delete` (ADMIN-GUIDE.md §10.1) |
 | Who is online here | `/who` · all members and roles: `/members` |
 | Clipboard → channel | `/paste` |
 | Message → clipboard | `/copy 12` (or `/copy` for the latest) |
@@ -306,7 +342,7 @@ you want to receive files from in the background, `/watch design`.
 | Switch channel | Alt+1…9, Ctrl-N / Ctrl-P, Ctrl-O for a list | tap it in the channel list, or **≡** on a narrow window |
 | Read back | PgUp / PgDn; End or Esc returns to the latest | wheel or swipe in the messages |
 | Channels, people, invites, devices, files, look | F2 or `/manage` | **⚙ Manage** |
-| Change the theme | `/theme amber` (`/theme` alone lists them) | Manage → Appearance |
+| Change the theme | `/theme amber` (`/theme` alone opens Appearance); `/theme amber device` for this device only | Manage → Appearance |
 | Keys | F1 | **? Help** |
 | New line in a message | Alt+Enter | — |
 | Complete a name or channel | Tab after `@mi`, `/kick s`, `/c de`, `/watch …`; Tab again for the next match | — |
@@ -322,7 +358,8 @@ A message you started typing stays with its channel: switch away and back and it
 in the input. Uploads and downloads show their progress in the status line.
 
 **Notifications.** `/notify on` (the default) rings the terminal bell for a mention or a
-message in another channel. `/notify desktop` adds a system notification for those, and for
+message in another channel (for messages replayed after an absence: one ring per channel,
+for mentions only). `/notify desktop` adds a system notification for those, and for
 any message while the terminal window is in the background (the app asks the terminal for
 focus reports; terminals that don't send them are treated as always focused). It uses
 `osascript` on macOS, `notify-send` on Linux (from libnotify) and a Windows PowerShell toast
@@ -340,6 +377,120 @@ With mouse input on, most terminals select text when you hold **Shift** while dr
 `/mouse off` turns mouse handling off entirely. The original line-mode interface is still
 there: `bch -classic`, `BCH_CLASSIC=1`, or `"ui": "classic"` in `config.json`. It is also
 used automatically when stdin isn't a terminal or the console can't do raw mode.
+
+### Settings that follow you
+
+`/theme`, `/mouse`, `/notify`, `/typing` and `/watch` save to your account. The hub keeps
+them as your profile and sends a change to your other devices that are online; the others
+pick it up when they next connect. Manage → Appearance changes the same settings.
+
+Add `device` at the end to set something for this device only: `/theme telex device`,
+`/notify off device`, `/watch #ops device`. A device setting wins over the account's.
+`/theme reset device` drops it, so this device follows the account again; `/theme reset`
+clears the account's value. The same `reset` works for the other four. Manage → Appearance
+lists which settings this device overrides. To watch a channel called `device` or `reset`,
+write it with `#`.
+
+The setting stays on the device when there is no account to save it to: while offline, as
+a guest, or on a hub older than 2.1. The confirmation line says where each change went.
+
+The first time an upgraded device connects, the settings it already had move to your
+account if the account has no value for them yet. If the account already has a different
+value, the device keeps its own as a device setting.
+
+**Export and import.** `bch config export` prints your settings as JSON: the account profile
+(as last received) and this device's settings. `-profile` or `-device` limits it to one of
+the two; `-o FILE` writes a file. `bch config import FILE` applies the device part at once
+and uploads the profile part the next time the app connects. Neither ever contains your
+session, guest token or keys; those stay in `secrets.bin`.
+
+### Your data
+
+`/me` shows your account, server role, the devices that have signed in and when they
+were last seen, storage used against your quota, your channels with your role in each,
+and how this device reaches the hub: address, TLS and pinned fingerprint, LAN or direct.
+
+`/me export` downloads a zip with your account (including its password hash), your
+messages and your files to `~/backchannel/exports/`. Messages from encrypted channels
+stay encrypted in it. A server admin can bring the account back from that file with
+`/admin restore FILE`. The hub signs each export: the same hub restores roles and DMs
+from an unchanged file, while an edited file or another hub's gets plain membership only
+and no DMs.
+
+`/me delete` deletes your account and everything you posted from the hub, after you type
+your account name and choose whether to export first. Channels you own pass to the next
+most senior member. Details: ADMIN-GUIDE.md §10.1.
+
+### Archive and offline mode
+
+Each device keeps its own archive of every message and file notice it has shown, in
+`~/backchannel/archive/<hub>/<channel>/`, one file per month. `<hub>` is the first 16 hex
+digits of the hub's pinned certificate fingerprint, or `addr-` and 12 hex digits of a hash
+of its address for a hub without TLS. Records are encrypted with AES-256-GCM under a
+32-byte archive key that is kept in `secrets.bin` with the other client secrets, so the
+files are unreadable without this device's secret store. Files themselves are not
+archived; the archive holds the file notice, and `/get` still downloads from the hub.
+
+At start the app puts the last 500 archived messages of each channel in front of the
+scrollback and asks the hub only for newer ones. In the full-screen interface, scrolling
+up past them loads the previous 500; the classic interface shows the last 500.
+
+#### What comes back from the hub
+
+For each channel the app asks the hub only for messages newer than the newest one this
+device has: received since the app started, or in its archive. This has consequences:
+
+- The hub sends at most the newest 400 of them. If more arrived while you were away, the
+  ones before those 400 are never fetched by this device.
+- A device with nothing for a channel gets the newest 400 the hub keeps: a new install, a
+  restored account, a channel you have just joined, and, after a restart, one set to
+  `keep=off` or a self-destruct channel (only messages not yet expired).
+- Replayed history is not counted again or notified. Unread counts come from your
+  account's read position on the hub. A mention you missed rings the bell once per
+  channel; a device loading a channel for the first time stays quiet.
+- Replayed messages older than the channel's retention are shown but not archived.
+- Only deletions of messages the hub still keeps (the last `-history`, 2000 per channel)
+  are reported to a returning device. An older message deleted while you were away stays
+  in your archive.
+- A message from an encrypted channel that arrived before its key is asked for again
+  after a restart (`pending_enc` in `config.json` records where), but not once it is more
+  than 400 messages back.
+
+**Offline.** If the hub can't be reached, the app still opens with your archived channels
+and says `offline — showing archive` in the status line. You can read, scroll, `/find`,
+`/find all` and `/export`. Sending is refused with a note; nothing is queued. The app keeps
+retrying, and when the hub answers it goes live without a restart and shows only what
+arrived meanwhile.
+
+**What is archived.** Messages and file notices with an id, live or replayed. Not
+clipboard sync, typing indicators, key exchange frames, presence or the app's own notes.
+Messages in an end-to-end channel are archived once they are decrypted, so a message
+waiting for its key is archived when the key arrives. Self-destruct channels are never
+archived, and a channel's archive is deleted when it becomes one, or when the channel is
+deleted (also noticed later, if the name is used again: each archive is bound to the
+hub's `uid` for the channel). A channel deleted while this device was offline, and not
+created again, stays in the archive. `/del` and `/purge` remove messages from the archive
+too, within the limit above: they are hidden at once and removed from the files at the
+next sweep.
+
+**Retention.** `/archive keep=forever|90d|30d|off [channel]` sets how long this channel is
+kept; without a channel it applies to the open one. The value is saved to your account
+like the other settings (add `device` for this device only). `90d` and `30d` delete whole
+month files older than that and hide older messages in the month that remains. `off` stops
+archiving the channel and deletes its archive on this device. Old messages are swept when
+the app starts and when the setting changes, never on a timer. `/archive` shows where the
+archive is, how much each channel holds and its retention.
+
+**Search and export.** `/find TEXT` (Ctrl-F) finds in the open channel. `/find all TEXT`
+searches every archived channel of this hub, case-insensitive, newest first, up to 50
+results with channel, time and sender; it works in both interfaces. `/export [channel]
+[format=md|jsonl]` writes a channel's archive to
+`~/backchannel/exports/<channel>-<yyyymmdd>.md` (or `.jsonl`) and prints the path. An
+export is plain text, including for end-to-end channels.
+
+Two accounts on the same hub signed in from the same data directory share one archive.
+If `secrets.bin` is lost, the archive can't be opened; the app moves it aside to
+`archive-unreadable-<time>` and starts a new one.
 
 ### Clipboard sync
 
@@ -372,8 +523,8 @@ bar shows `🔥 10m` while you are in one. Values: `10m`, `2h`, `7d`, `1w`, `off
 The hub only ever sees ciphertext in a channel created this way — not the messages, not
 the file contents or names, not the key. A newly joined device asks for the key
 automatically and gets it from any other device that's online and already holds it;
-`/e2e status` shows whether yours does. `/e2e rotate` (mod+) issues a new key, which also
-happens automatically after a `/kick` or `/ban` in such a channel. `/verify` lists every
+`/e2e status` shows whether yours does. `/e2e rotate` (channel admin+) issues a new key,
+which also happens automatically after a `/kick` or `/ban` by an admin in such a channel. `/verify` lists every
 device online in the channel with its key fingerprint; once you have compared one with its
 owner, mark it, and it shows as verified on this device from then on. Full design, the key
 exchange, and what this does and doesn't protect against: **ENCRYPTION.md**.
@@ -391,12 +542,14 @@ The first `bch send` on a machine asks for your password once; the session is sa
 ## Public hub (people outside your network)
 
 ```sh
-bch serve -public          # TLS + fingerprint pinning + stricter rate limits
+bch serve -public -public-addr hub.example.com   # TLS + pinning + stricter limits
 #   fingerprint: DC:CB:53:…
 #   (public) bch -hub tls://<YOUR-PUBLIC-IP>:7777 -user NAME -fingerprint DC:CB:53:…
 ```
-Clients connect with `tls://` and ideally `-fingerprint`; without it the first certificate
-seen is pinned and any later change is refused. VPS deployment, systemd unit, firewall,
+Invite links from this hub carry the fingerprint and put `hub.example.com` first, so
+people who join by link are pinned from their first connection. Others connect with
+`tls://` and ideally `-fingerprint`; without it the first certificate seen is pinned and
+any later change is refused. VPS deployment, systemd unit, firewall,
 backups and the threat model are in **PUBLIC-SERVER.md**.
 
 ## Different networks (home ↔ office)
@@ -412,12 +565,15 @@ The hub needs to be reachable from both machines. Pick one:
 3. **SSH tunnel** if the office allows outbound SSH to a home box:
    `ssh -N -L 7777:localhost:7777 -L 7778:localhost:7778 user@home` then `-hub 127.0.0.1`.
 
-The client reconnects automatically with backoff and replays anything it missed, so
-lid-close / VPN flap / office Wi-Fi are all fine.
+The client reconnects automatically with backoff and fetches what it missed in archived
+channels ([limits](#what-comes-back-from-the-hub)), so lid-close, a VPN flap or office
+Wi-Fi need no action.
 
 ## Run it as a service
 
-**macOS hub (launchd):** edit the path in `code/service/com.backchannel.hub.plist`, then
+**macOS hub (launchd):** set the program path in `code/service/com.backchannel.hub.plist`
+to the output of `command -v bch` (`/opt/homebrew/bin/bch` for a Homebrew install on
+Apple silicon), then
 ```sh
 cp code/service/com.backchannel.hub.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.backchannel.hub.plist
@@ -465,8 +621,14 @@ Message latency on a LAN is one TCP round-trip; files move at whatever the link 
   history and presence; it is not hidden by encrypting content.
 - Self-destruct removes messages from the hub and from `bch` clients. It cannot remove
   what someone copied elsewhere or a file they moved out of the inbox.
-- History replays the last 2000 messages per channel (`-history N`). Files without any
-  referencing message are removed by `/admin prune`.
+- Each device's archive holds decrypted copies of end-to-end messages. It is sealed with a
+  key from the OS secret store, which protects it from someone who copies the files but
+  not from someone who can use the device as you. Use `/archive keep=off` for a channel
+  that should not be kept.
+- The hub keeps the last 2000 messages per channel (`-history N`) and replays at most 400
+  per request, so a new device sees at most the newest 400 of each channel
+  ([details](#what-comes-back-from-the-hub)). Files without any referencing message are
+  removed by `/admin prune`.
 
 ## License
 

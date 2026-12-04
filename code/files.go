@@ -5,6 +5,8 @@ package main
 //
 //	PUT /up?ch=design&name=spec.pdf     Authorization: Bearer <session>   (or X-Token for guests)
 //	GET /f/<fid>                        same auth
+//	GET /export/<token>                 same auth; your own export, once (account.go)
+//	POST /restore                       same auth; server admins restore an export (account.go)
 //	GET /                               public one-line status
 //
 // Uploads are checked (membership, size, quota, rate) *before* the body is sent thanks
@@ -111,7 +113,7 @@ func (h *hub) handleHTTP(conn net.Conn) {
 		for _, ms := range h.msgs {
 			n += len(ms)
 		}
-		s := fmt.Sprintf("%s hub %s — %d connections, %d channels, %d messages\n", appName, version, len(h.sessions), len(h.st.Channels), n)
+		s := fmt.Sprintf("%s hub %s — %d connections, %d channels, %d messages\n", appName, version, len(h.sessions), h.channelCount(), n)
 		h.mu.Unlock()
 		writeText(conn, 200, s)
 		return
@@ -128,11 +130,21 @@ func (h *hub) handleHTTP(conn net.Conn) {
 	case req.path == "/up":
 		h.upload(conn, req, s)
 
+	case strings.HasPrefix(req.path, "/export/"):
+		h.serveExport(conn, u, guest, strings.TrimPrefix(req.path, "/export/"))
+
+	case req.path == "/restore":
+		h.restoreHTTP(conn, req, u, guest)
+
 	case strings.HasPrefix(req.path, "/f/"):
 		fid := sanitizeName(strings.TrimPrefix(req.path, "/f/"))
 		h.mu.Lock()
-		allowed := srvRank(u) >= srvAdmin
-		for cid := range h.fileRefs[fid] {
+		// You need to be able to read a channel that references the file. Server admins
+		// read every channel (rankIn) and may also fetch unreferenced files; they have no
+		// rank in a DM, so a file that is only in DMs is for its two members alone.
+		refs := h.fileRefs[fid]
+		allowed := srvRank(u) >= srvAdmin && len(refs) == 0
+		for cid := range refs {
 			if ch := h.st.Channels[cid]; ch != nil && h.rankIn(u, ch) >= rankReadonly {
 				allowed = true
 				break

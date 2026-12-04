@@ -68,9 +68,9 @@ func TestAppSetupAgainstRealHub(t *testing.T) {
 	press(keyTab)
 	typ("carol")
 	press(keyTab)
-	typ("carolpassword")
+	typ("quiet-lantern-42")
 	press(keyTab)
-	typ("carolpassword")
+	typ("quiet-lantern-42")
 	press(keyEnter)
 	if !s.busy {
 		t.Fatalf("sign-up did not start: %q", s.err)

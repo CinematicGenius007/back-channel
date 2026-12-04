@@ -121,6 +121,49 @@ func TestCreatedE2EChannelGetsInitialKey(t *testing.T) {
 	}
 }
 
+// Keys are bound to the channel's uid: a name used again does not meet the old key,
+// and keys saved by name only (older configs) are adopted once.
+func TestChannelKeysBoundToIdentity(t *testing.T) {
+	dir := t.TempDir()
+	c, _ := offlineClient(t, dir)
+	old := bytes.Repeat([]byte{1}, 32)
+	c.storeChanKey("vault", 1, old) // no channel known yet: filed by name, as before
+	info := func(uid string) ChanInfo {
+		return ChanInfo{Name: "vault", E2E: true, Epoch: 1, UID: uid}
+	}
+	c.applyInfo(info("3.100"))
+	if key, ok := c.chanKey("vault", 1); !ok || !bytes.Equal(key, old) {
+		t.Fatal("key saved by name was not adopted")
+	}
+
+	// the name is deleted and used again while this device is away
+	c2, _ := offlineClient(t, dir)
+	c2.applyInfo(info("7.200"))
+	if _, ok := c2.chanKey("vault", 1); ok {
+		t.Fatal("the new channel met the old channel's key")
+	}
+	fresh := bytes.Repeat([]byte{2}, 32)
+	c2.storeChanKey("vault", 1, fresh)
+	if key, _ := c2.chanKey("vault", 1); !bytes.Equal(key, fresh) {
+		t.Fatal("new key not stored")
+	}
+	if got := loadConfig(dir).E2EKeys; got["vault|3.100"]["1"] != encodeKey(old) || got["vault|7.200"]["1"] != encodeKey(fresh) || got["vault"] != nil {
+		t.Fatalf("saved keys: %v", got)
+	}
+
+	// the creator of a new channel is unaffected by a leftover key saved by name
+	c3, _ := offlineClient(t, t.TempDir())
+	c3.storeChanKey("vault", 2, old)
+	c3.initCreatedE2EKeys([]ChanInfo{info("9.300")})
+	c3.applyInfo(info("9.300"))
+	if _, ok := c3.chanKey("vault", 2); ok {
+		t.Fatal("leftover key adopted by a newly created channel")
+	}
+	if _, ok := c3.chanKey("vault", 1); !ok {
+		t.Fatal("created key missing")
+	}
+}
+
 // ---- full hub-relayed flow ----------------------------------------------------------
 //
 // These drive the raw `tc` test connection directly with keyreq/keyshare/msg frames —
@@ -148,11 +191,11 @@ func TestE2EFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "bob", "pass": "bobpassword"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "bob", "pass": "copper-meadow-17"}))
 	bobPriv, _ := genDeviceKey()
 	bobPub := pubFromPriv(bobPriv)
 	bob := th.dial(t)
-	bob.send(Msg{T: "hello", V: 2, Device: "bobpc", Auth: &Auth{User: "bob", Pass: "bobpassword"}, Pub: bobPub})
+	bob.send(Msg{T: "hello", V: 2, Device: "bobpc", Auth: &Auth{User: "bob", Pass: "copper-meadow-17"}, Pub: bobPub})
 	bobOK := bob.recvT("ok")
 	if bobOK.T != "ok" {
 		t.Fatalf("bob login: %+v", bobOK)
@@ -183,9 +226,9 @@ func TestE2EFullFlow(t *testing.T) {
 	}
 
 	// a non-member must never receive a keyshare aimed at bob, even if it asks
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "eve", "pass": "evepassword1"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "eve", "pass": "violet-anchor-58"}))
 	eve := th.dial(t)
-	eve.login("eve", "evepassword1")
+	eve.login("eve", "violet-anchor-58")
 	if m := eve.cmd("e2epeers", "secret", nil); m.OK {
 		t.Fatal("non-member ran e2epeers")
 	}
@@ -242,9 +285,9 @@ func TestE2ERotateOnlyModPlus(t *testing.T) {
 	owner := th.dial(t)
 	owner.login("owner", th.pass)
 	mustOK(t, owner.cmd("create", "", map[string]string{"name": "vault", "e2e": "on"}))
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "carl", "pass": "carlpass11"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "carl", "pass": "silver-orchard-3"}))
 	carl := th.dial(t)
-	carl.login("carl", "carlpass11")
+	carl.login("carl", "silver-orchard-3")
 	mustOK(t, owner.cmd("add", "vault", map[string]string{"user": "carl"}))
 	carl.recvT("invited")
 

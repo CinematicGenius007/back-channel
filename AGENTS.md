@@ -17,11 +17,15 @@ full project context and takes precedence when details are needed.
 2. Do not scatter authorization checks. Use the helpers in `code/perms.go` and update
    its tests for every permission change.
 3. Keep unknown-channel and non-member errors byte-identical.
-4. Never persist or replay `clip`, `keyreq`, or `keyshare` frames.
+4. Never persist or replay `clip`, `keyreq`, `keyshare`, or `typing` frames.
 5. Never hash a password while holding `h.mu`.
 6. Keep protocol changes additive and preserve v1 guest compatibility.
 7. Treat ordinary channels as readable by the hub operator; do not describe transport
    TLS as end-to-end encryption.
+8. Never write a session token, guest token or key to `config.json`. Secret fields are
+   `json:"-"` and go through `secrets.go` into `secrets.bin`.
+9. A DM is visible to its two members only, server owner and admins included. The rule
+   is first in `rankIn`; code that walks channels directly must skip DMs.
 
 ## Workflow
 

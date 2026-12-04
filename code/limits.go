@@ -190,6 +190,7 @@ func (h *hub) janitor() {
 		n++
 		h.mu.Lock()
 		h.expireMessages()
+		h.sweepExports(nowMs())
 		if n%240 == 0 {
 			h.sweep()
 		}
@@ -286,6 +287,7 @@ func (h *hub) sweep() {
 			}
 		}
 	}
+	h.sweepDMLinks(now)
 	for code, inv := range h.st.Invites {
 		if (inv.ExpiresAt > 0 && inv.ExpiresAt < now) || inv.UsesLeft == 0 {
 			delete(h.st.Invites, code)

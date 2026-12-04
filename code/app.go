@@ -28,6 +28,8 @@ type ui interface {
 	print(s string)
 	redraw(lines []string)
 	setStatus(s string)
+	setTyping(s string)                 // typing indicator for the active channel ("" = none); unchanged values are ignored
+	applyLook(theme string, mouse bool) // effective theme and mouse setting after a settings change (prefs.go)
 	setBar(s string)
 	setPrompt(p string)
 	resetInput()
@@ -88,6 +90,7 @@ type app struct {
 	mode    screenMode
 	ov      overlay
 	status  string
+	typing  string // typing indicator shown after the status text
 	prompt  string
 	hidden  bool
 	in      editor
@@ -228,6 +231,25 @@ func (a *app) setStatus(s string) {
 }
 
 func (a *app) setBar(string) { a.dirty = true }
+
+// applyLook follows a settings change: a /theme or /mouse here, or a profile pushed by
+// another device. Unchanged values draw nothing.
+func (a *app) applyLook(theme string, mouse bool) {
+	if themeByID(theme) != a.th {
+		a.setThemeID(theme)
+	}
+	if mouse != a.mouse {
+		a.setMouse(mouse)
+		a.dirty = true
+	}
+}
+
+func (a *app) setTyping(s string) {
+	if s != a.typing {
+		a.typing = s
+		a.dirty = true
+	}
+}
 
 func (a *app) setPrompt(p string) {
 	a.prompt = p
@@ -376,6 +398,13 @@ func (a *app) clampScroll() {
 		a.scroll = 0
 	}
 	if m := a.maxScroll(); a.scroll > m {
+		// Scrolled back past what is loaded: bring in the previous part of the archive.
+		// The view stays put (scroll counts rows from the bottom); the next frame's
+		// clamp sees the new rows.
+		if a.mode == scrMain && a.c != nil && a.c.loadOlder(a.c.active) > 0 {
+			a.dirty = true
+			return
+		}
 		a.scroll = m
 	}
 	if a.scroll == 0 {
@@ -450,7 +479,11 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 	c.active = c.ensureChan("…")
 	c.sys(fmt.Sprintf("%s %s · hub %s · you are %s · inbox %s", appName, version, cfg.Hub, bold(who), filepath.Join(c.dir, "inbox")))
 	c.sys("type to chat · drag a file in to send it · / for commands · Ctrl-K for the command list · F1 for keys")
+	for _, n := range takeStartupNotes() {
+		c.sys(n)
+	}
 	a.setStatus(fmt.Sprintf("connecting to %s…", c.tcpAddr))
+	c.startFromArchive()
 
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -463,7 +496,7 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		case m := <-c.events:
 			c.handleEvent(m)
 		case <-tick.C:
-			c.flushReads()
+			a.tick()
 		case ev := <-a.events:
 			a.handle(ev)
 		}
@@ -471,6 +504,13 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		a.flush()
 	}
 	return true
+}
+
+// tick is the existing 2 s tick: read markers go out, and typing indicators that ran
+// out are dropped. Neither marks the screen dirty unless something visible changed.
+func (a *app) tick() {
+	a.c.flushReads()
+	a.c.showTyping()
 }
 
 // afterTurn keeps presence for the open channel filled in without printing the reply.
@@ -522,14 +562,20 @@ func (a *app) appCommand(line string) bool {
 	case "/manage":
 		a.openManage(0)
 	case "/theme":
-		if len(f) == 1 {
+		name, device := prefArgs(strings.Join(f[1:], " "))
+		if name == "" && !device {
 			a.openManage(sectionIndex("appearance"))
 			return true
 		}
+		if name == "reset" {
+			scope := a.c.setPref("theme", nil, device)
+			a.c.sys("theme: " + a.th.name + " (" + scope + ")")
+			return true
+		}
 		for _, t := range themes {
-			if strings.EqualFold(t.id, f[1]) || strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), f[1]) {
-				a.applyTheme(t.id)
-				a.c.sys("theme: " + t.name)
+			if strings.EqualFold(t.id, name) || strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), name) {
+				scope := a.c.setPref("theme", t.id, device)
+				a.c.sys("theme: " + t.name + " (" + scope + ")")
 				return true
 			}
 		}
@@ -537,16 +583,31 @@ func (a *app) appCommand(line string) bool {
 		for _, t := range themes {
 			ids = append(ids, t.id)
 		}
-		a.c.sys("themes: " + strings.Join(ids, ", "))
+		a.c.sys("themes: " + strings.Join(ids, ", ") + "  (/theme NAME [device] · /theme reset [device])")
 	case "/mouse":
-		on := len(f) < 2 || f[1] != "off"
-		a.applyMouse(on)
-		if on {
-			a.c.sys("mouse and touch on (hold Shift to select text)")
+		arg, device := prefArgs(strings.Join(f[1:], " "))
+		var scope string
+		switch arg {
+		case "reset":
+			scope = a.c.setPref("mouse", nil, device)
+		case "", "on":
+			scope = a.c.setPref("mouse", "on", device)
+		case "off":
+			scope = a.c.setPref("mouse", "off", device)
+		default:
+			a.c.sys("usage: /mouse on|off|reset [device]")
+			return true
+		}
+		a.dirty = true
+		if a.mouse {
+			a.c.sys("mouse and touch on (hold Shift to select text) (" + scope + ")")
 		} else {
-			a.c.sys("mouse and touch off — normal text selection works again")
+			a.c.sys("mouse and touch off — normal text selection works again (" + scope + ")")
 		}
 	case "/find":
+		if len(f) > 1 && strings.EqualFold(f[1], "all") {
+			return false // archive search: handled by the client, the same in both TUIs
+		}
 		a.openFind(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), f[0])))
 	case "/verify":
 		if len(f) > 1 || a.c.active == nil || !a.c.active.e2e {
@@ -565,21 +626,23 @@ func (a *app) appCommand(line string) bool {
 	return true
 }
 
+// applyTheme is /theme ID from Manage and the palette: it sets the account's theme.
 func (a *app) applyTheme(id string) {
 	a.setThemeID(id)
 	if a.c != nil {
-		a.c.update(func(cf *Config) { cf.Theme = id })
+		a.c.setPref("theme", id, false)
 	}
 }
 
+// applyMouse is /mouse on|off from Manage and the palette: it sets the account's value.
 func (a *app) applyMouse(on bool) {
 	a.setMouse(on)
-	v := ""
+	v := "on"
 	if !on {
 		v = "off"
 	}
 	if a.c != nil {
-		a.c.update(func(cf *Config) { cf.Mouse = v })
+		a.c.setPref("mouse", v, false)
 	}
 	a.dirty = true
 }

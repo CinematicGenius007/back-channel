@@ -27,10 +27,12 @@ fingerprints. No domain name or certificate authority is required; a bare IP is 
 Everything — passwords at login, messages, files, clipboard — is encrypted in transit (TLS 1.3 only).
 
 **2. Accounts.** Every person has their own username and password (PBKDF2-SHA256, 600k
-rounds). Clients keep a revocable session token, never the password. Failed logins are
-rate-limited **per username** (5/min); new connections are also rate-limited per source IP,
-so an attacker cannot rapidly walk through one account or open an unlimited number of tries
-from one address. Removing a person is `/admin ban NAME` — nothing else changes.
+rounds). New passwords must be 10+ characters and not on a 4,000-entry common-password
+list (ADMIN-GUIDE.md §5.3). Clients keep a revocable session token, never the password,
+sealed with a key in the OS secret store. Failed logins are rate-limited **per username**
+(5/min) and **per source IP** (20/min), and new connections are rate-limited per source IP,
+so an attacker can neither walk through one account's passwords nor try a few common
+passwords against every name from one address. Removing a person is `/admin ban NAME` — nothing else changes.
 
 **3. Unlisted channels.** You cannot see, join, or confirm the existence of a channel you
 were not invited to. Invite codes have ~60 bits of entropy, limited uses and an expiry.
@@ -53,12 +55,16 @@ sudo mv bch-linux-amd64 /usr/local/bin/bch && sudo chmod +x /usr/local/bin/bch
 sudo useradd -r -m -d /var/lib/backchannel -s /usr/sbin/nologin bch
 
 # first run, interactively, to see the owner password + fingerprint
-sudo -u bch BCH_DIR=/var/lib/backchannel bch serve -public
+sudo -u bch BCH_DIR=/var/lib/backchannel bch serve -public -public-addr hub.example.com
 ```
+`-public-addr` is the address people will use: a DNS name or the VPS's public IP, with
+`:PORT` if it isn't 7777. It is saved, so later starts don't need it. It goes first in
+every invite link (ADMIN-GUIDE.md §5.1). Change it later with `/admin set public_addr`.
 You'll see:
 ```
   tls: true
   fingerprint: DC:CB:53:A5:…:98:57
+  public address (first in invite links): hub.example.com
   ★ owner account created —  username: owner   password: k3J9mQvT2xPb7n
   guest access: off (accounts only)
   (public) bch -hub tls://<YOUR-PUBLIC-IP>:7777 -user NAME -fingerprint DC:CB:…
@@ -132,18 +138,25 @@ sudo -u bch BCH_DIR=/var/lib/backchannel bch serve -reset-owner    # while stopp
 
 ## 3. Distributing access
 
-Give each person three things: **address, fingerprint, and either an invite code or an
-account**. Send them together through something already secure (Signal, in person, a
-password-manager share). Without the fingerprint they can still connect and will pin
-whatever they see first — fine if nobody is attacking that exact moment, but sending it
-removes the guess.
+Each person needs three things: **address, fingerprint, and either an invite code or an
+account**. An invite link carries all three. `/invite` inside a channel prints one
+(ADMIN-GUIDE.md §5.1):
 
-```sh
-# what you send (invite mode — they choose their own password):
-bch -hub tls://203.0.113.10:7777 -invite k7Qz-9mPd2 -user THEIRNAME -fingerprint DC:CB:53:…
 ```
-Invite codes come from `/invite` inside a channel (ADMIN-GUIDE.md §5). Windows users: same
-command, `bch.exe` on PATH (WINDOWS-SETUP.md).
+bch://join?c=k7Qz-9mPd2&fp=DC:CB:53:…&a=hub.example.com:7777
+```
+Send it through something already secure (Signal, in person, a password-manager share).
+They run `bch join '<link>'`, or paste it into setup, and choose their own username and
+password. Because the fingerprint is in the link, their first connection is already
+pinned; nothing is trusted on first use.
+
+The same thing by hand, without a link:
+```sh
+bch -hub tls://hub.example.com:7777 -invite k7Qz-9mPd2 -user THEIRNAME -fingerprint DC:CB:53:…
+```
+Without `-fingerprint` they can still connect and will pin whatever they see first: fine if
+nobody is attacking at that moment, but the fingerprint removes the guess. Windows users:
+same command, `bch.exe` on PATH (WINDOWS-SETUP.md).
 
 ## 4. Limits — what `-public` sets and how to tune
 
@@ -214,8 +227,9 @@ a VPS is better for anything larger.
 |---|---|
 | Eavesdropping on the internet | TLS 1.3 |
 | Certificate swap / MITM | fingerprint pin — client refuses |
-| Password guessing | per-username failed-login limit + per-IP connection limit + 600k-round PBKDF2 |
-| Stolen laptop | session tokens are revocable; passwords are never stored client-side |
+| Password guessing | 10+ characters, common-password list, per-username and per-IP failed-login limits, per-IP connection limit, 600k-round PBKDF2 |
+| Stolen laptop | session tokens are revocable and sealed with a key in the OS secret store; passwords are never stored client-side |
+| Password known to someone else | `/passwd` signs out every other session of the account |
 | Message flood | `msg_rate`, `max_msg_kb`, auto-mute |
 | File flood / disk fill | `upload_rate`, `max_file_mb`, `quota_mb`, dedup, upload speed floor |
 | Slowloris / half-open connections | 10 s hello deadline, 15 s header deadline, keepalive, per-user connection cap |

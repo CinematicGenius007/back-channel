@@ -8,6 +8,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -37,17 +38,28 @@ func (c *client) ensureDeviceKey() {
 	})
 }
 
+// Keys are filed under keySlot(name, uid): the channel's name and ChanInfo.uid, so a
+// name that was deleted and used again (or a DM with a re-registered peer) never meets
+// the old channel's key. The bare name is used when there is no uid: by hubs that send
+// none, and by configs written before keys were bound.
+func keySlot(chName, uid string) string {
+	if uid == "" {
+		return chName
+	}
+	return chName + "|" + uid // "|" is not valid in a channel name
+}
+
+// slotFor is the slot of the channel this client currently knows as chName.
+func (c *client) slotFor(chName string) string {
+	if ch := c.chanByName(chName); ch != nil {
+		return keySlot(chName, ch.uid)
+	}
+	return chName
+}
+
 // chanKey looks up the key this device holds for one channel epoch, if any.
 func (c *client) chanKey(chName string, epoch int) ([]byte, bool) {
-	cfg := c.snapshot()
-	if cfg.E2EKeys == nil {
-		return nil, false
-	}
-	byEpoch, ok := cfg.E2EKeys[chName]
-	if !ok {
-		return nil, false
-	}
-	b64, ok := byEpoch[strconv.Itoa(epoch)]
+	b64, ok := c.snapshot().E2EKeys[c.slotFor(chName)][strconv.Itoa(epoch)]
 	if !ok {
 		return nil, false
 	}
@@ -60,14 +72,48 @@ func (c *client) chanKey(chName string, epoch int) ([]byte, bool) {
 
 // storeChanKey persists a key this device now holds for one channel epoch.
 func (c *client) storeChanKey(chName string, epoch int, key []byte) {
+	c.storeSlotKey(c.slotFor(chName), epoch, key)
+}
+
+// storeSlotKey and adoptChanKeys replace the maps rather than change them in place:
+// snapshots share them, and file transfers read keys from their own goroutines.
+func (c *client) storeSlotKey(slot string, epoch int, key []byte) {
 	c.update(func(cf *Config) {
-		if cf.E2EKeys == nil {
-			cf.E2EKeys = map[string]map[string]string{}
+		keys := maps.Clone(cf.E2EKeys)
+		if keys == nil {
+			keys = map[string]map[string]string{}
 		}
-		if cf.E2EKeys[chName] == nil {
-			cf.E2EKeys[chName] = map[string]string{}
+		eps := maps.Clone(keys[slot])
+		if eps == nil {
+			eps = map[string]string{}
 		}
-		cf.E2EKeys[chName][strconv.Itoa(epoch)] = encodeKey(key)
+		eps[strconv.Itoa(epoch)] = encodeKey(key)
+		keys[slot] = eps
+		cf.E2EKeys = keys
+	})
+}
+
+// adoptChanKeys binds keys filed under a bare name to a channel identity, once: only
+// while nothing is bound for that name yet. prior is the identity this device last saw
+// for the name, if it differs from uid; the unbound keys belong to that one.
+func (c *client) adoptChanKeys(chName, uid, prior string) {
+	keys := c.snapshot().E2EKeys
+	if len(keys[chName]) == 0 {
+		return
+	}
+	for slot := range keys {
+		if strings.HasPrefix(slot, chName+"|") {
+			return
+		}
+	}
+	if prior != "" {
+		uid = prior
+	}
+	c.update(func(cf *Config) {
+		keys := maps.Clone(cf.E2EKeys)
+		keys[keySlot(chName, uid)] = keys[chName]
+		delete(keys, chName)
+		cf.E2EKeys = keys
 	})
 }
 
@@ -81,7 +127,7 @@ func (c *client) initCreatedE2EKeys(channels []ChanInfo) {
 			c.sys("e2e: could not generate the initial channel key: " + err.Error())
 			continue
 		}
-		c.storeChanKey(ci.Name, ci.Epoch, key)
+		c.storeSlotKey(keySlot(ci.Name, ci.UID), ci.Epoch, key)
 	}
 }
 
@@ -177,12 +223,16 @@ func (c *client) encryptForSend(ch *chanState, plaintext string) (ciphertext str
 
 // ---- rotate / reshare --------------------------------------------------------------
 
-// rotateAndReshare bumps a channel's key epoch (the hub enforces that only mod+ may;
-// see actE2ERotate) and, on success, generates the new key locally and hands it to
+// rotateAndReshare bumps a channel's key epoch (the hub allows this to channel admins
+// and above, not mods; see actE2ERotate) and, on success, generates the new key locally and hands it to
 // every peer currently online. Called both by /e2e rotate and automatically after a
 // kick/ban in an e2e channel (see afterModeration).
 func (c *client) rotateAndReshare(chName string) {
 	c.cmdOn(chName, "e2erotate", nil, func(res Msg) {
+		if res.Code == codePerm {
+			c.sys("⚠ #" + chName + ": the key was NOT rotated — that needs channel admin. Ask an admin of this channel to run /e2e rotate")
+			return
+		}
 		if !res.OK {
 			c.sys("e2e rotate: " + res.Text)
 			return
@@ -368,17 +418,17 @@ func (c *client) markVerified(name, fp string, on bool) {
 	})
 }
 
-// afterModeration triggers the recommended key rotation once a kick or ban in an e2e
-// channel succeeds, if this device currently holds that channel's key. If it doesn't,
-// whichever device does still needs to rotate — this is a best-effort nudge, not the
-// only path to a rotation happening.
+// afterModeration tries the recommended key rotation once a kick or ban in an e2e
+// channel succeeds, if this device currently holds that channel's key. The hub refuses
+// it to a mod, who is told to ask an admin. Without the key, the person is only told
+// that a channel admin should rotate.
 func (c *client) afterModeration(chName string) {
 	ch := c.chanByName(chName)
 	if ch == nil || !ch.e2e {
 		return
 	}
 	if _, have := c.chanKey(ch.name, ch.epoch); !have {
-		c.sys("⚠ #" + chName + " is end-to-end encrypted — its key should be rotated (/e2e rotate) by a device that holds it")
+		c.sys("⚠ #" + chName + " is end-to-end encrypted — its key should be rotated: a channel admin runs /e2e rotate")
 		return
 	}
 	c.rotateAndReshare(chName)

@@ -47,6 +47,15 @@ type hub struct {
 	totalBytes int64
 	uploading  map[int64]int // user id → concurrent uploads
 
+	// your data (account.go)
+	exports   map[string]*exportTicket // token → export waiting for its download
+	exporting map[int64]bool           // user id → an export is being built
+
+	// test hooks (nil outside tests), run without h.mu to open a race window
+	afterHash   func() // login: after the password check
+	beforeJoin  func() // handleConn: after authenticate, before the session is added
+	exportBuilt func() // cmdExport: after the zip is written
+
 	// live
 	sessions map[*session]struct{}
 	presence map[int64]map[int64]int // channel id → user id → subscribed sessions
@@ -76,13 +85,17 @@ type session struct {
 	device   string
 	sessHash string
 	subs     map[int64]bool
-	closed   bool // set under h.mu when the session is torn down
+	caps     []string        // capabilities the client listed in hello (v3); nil for v1/v2 clients
+	typed    map[int64]int64 // channel id → when this session's last typing frame was relayed (unix ms)
+	prefsIn  partBuf         // a `prefs set` arriving in parts; touched only by this session's reader
+	closed   bool            // set under h.mu when the session is torn down
 }
 
 func newHub(dir string, keep, port int) *hub {
 	return &hub{dir: dir, keep: keep, tcpPort: port, started: time.Now(),
 		msgs: map[int64][]Msg{}, fileRefs: map[string]map[int64]int{}, used: map[int64]int64{},
 		hashes: map[string]string{}, uploading: map[int64]int{}, sessions: map[*session]struct{}{},
+		exports: map[string]*exportTicket{}, exporting: map[int64]bool{},
 		presence: map[int64]map[int64]int{}, rateHits: map[string][]int64{},
 		msgLim: newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
 		loginLim: newLimiter(0.083, 5), inviteLim: newLimiter(0.003, 10)}
@@ -98,6 +111,7 @@ func runHub(args []string) {
 	resetOwner := fs.Bool("reset-owner", false, "set and print a new password for the owner account, then exit")
 	token := fs.String("token", envOr("BCH_TOKEN", ""), "legacy shared token for guest access (turns guest_access on)")
 	guest := fs.String("guest", "", "guest access: on|off (v1 clients and -token users land in the default channel)")
+	publicAddr := fs.String("public-addr", "", "host[:port] people outside the LAN reach this hub at; put first in invite links")
 	maxMsg := fs.Int("max-msg", 64, "max text message size, KB")
 	maxFile := fs.Int64("max-file", 2048, "max upload size, MB")
 	quota := fs.Int64("quota", 5120, "storage quota per user, MB (0 = unlimited)")
@@ -107,6 +121,7 @@ func runHub(args []string) {
 	fs.Parse(args)
 
 	os.MkdirAll(filepath.Join(*dir, "files"), 0o755)
+	os.RemoveAll(filepath.Join(*dir, "exports")) // export tickets live in memory; their files go with a restart
 	dummyHash = hashPassword("-")
 	h := newHub(*dir, *keep, *port)
 	first, ownerPass := h.loadOrInit()
@@ -148,6 +163,8 @@ func runHub(args []string) {
 			S.LegacyToken, S.GuestAccess = *token, true
 		case "guest":
 			S.GuestAccess = *guest == "on"
+		case "public-addr":
+			S.PublicAddr = strings.TrimSpace(*publicAddr)
 		}
 	})
 	if S.GuestAccess && S.LegacyToken == "" {
@@ -225,6 +242,9 @@ func (h *hub) banner(first bool, ownerPass string, public bool) {
 	if h.fp != "" {
 		fmt.Printf("  fingerprint: %s\n", h.fp)
 	}
+	if S.PublicAddr != "" {
+		fmt.Printf("  public address (first in invite links): %s\n", S.PublicAddr)
+	}
 	if first {
 		fmt.Printf("\n  ★ owner account created —  username: owner   password: %s\n", ownerPass)
 		fmt.Printf("    (shown once; change it with /passwd inside the app; recover with `%s serve -reset-owner`)\n", binName)
@@ -291,6 +311,9 @@ func (s *session) push(m Msg) {
 		s.conn.Close()
 	}
 }
+
+// has reports whether the client listed capability c in its hello.
+func (s *session) has(c string) bool { return hasCap(s.caps, c) }
 
 func (s *session) writer() {
 	for b := range s.out {
@@ -403,9 +426,22 @@ func (h *hub) handleConn(conn net.Conn) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	go s.writer()
 
 	h.mu.Lock()
+	hook := h.beforeJoin
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	h.mu.Lock()
+	// The account can be deleted between authenticate and here; its sessions were
+	// closed then, and this one was not among them yet.
+	if !s.guest && h.st.Users[s.user.ID] != s.user {
+		h.mu.Unlock()
+		writeJSON(conn, Msg{T: "err", Code: codeAuth, Text: "account no longer exists"})
+		return
+	}
+	go s.writer()
 	h.sessions[s] = struct{}{}
 	label := appName + " hub " + version
 	if s.v < 2 {
@@ -417,7 +453,8 @@ func (h *hub) handleConn(conn net.Conn) {
 		}
 	} else {
 		s.push(Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession,
-			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label})
+			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
+			TypingOff: h.st.Settings.NoTyping})
 	}
 	h.mu.Unlock()
 
@@ -447,6 +484,8 @@ func (h *hub) handleConn(conn net.Conn) {
 			h.handleKeyReq(s, m)
 		case "keyshare":
 			h.handleKeyShare(s, m)
+		case "typing":
+			h.handleTyping(s, m)
 		case "who":
 			h.mu.Lock()
 			if ch := h.chanFor(s, m.Ch); ch != nil {
@@ -456,6 +495,19 @@ func (h *hub) handleConn(conn net.Conn) {
 			}
 			h.mu.Unlock()
 		case "cmd":
+			if strings.EqualFold(strings.TrimSpace(m.Name), "prefs") {
+				h.handlePrefs(s, m) // may answer in several frames
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(m.Name), "export") {
+				go func(m Msg) { // building the zip takes a while; keep reading frames meanwhile
+					res := h.cmdExport(s, m)
+					h.mu.Lock()
+					s.push(res)
+					h.mu.Unlock()
+				}(m)
+				continue
+			}
 			s.push(h.handleCmd(s, m))
 		}
 	}
@@ -479,7 +531,7 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 	fail := func(code, text string) (*session, string, *Msg) {
 		return nil, "", &Msg{T: "err", Code: code, Text: text}
 	}
-	s := &session{h: h, conn: conn, out: make(chan []byte, 8192), ip: ip, v: hello.V, device: strings.TrimSpace(hello.Device), subs: map[int64]bool{}}
+	s := &session{h: h, conn: conn, out: make(chan []byte, 8192), ip: ip, v: hello.V, device: strings.TrimSpace(hello.Device), subs: map[int64]bool{}, caps: hello.Caps}
 	if s.device == "" {
 		s.device = strings.TrimSpace(hello.Name)
 	}
@@ -516,8 +568,8 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		if !validName(name, 2, 24, true) {
 			return fail(codeBadArg, "username: 2-24 chars, a-z 0-9 _ . -")
 		}
-		if len(a.Pass) < 8 {
-			return fail(codeBadArg, "password: at least 8 characters")
+		if p := passwordProblem(a.Pass, name); p != "" {
+			return fail(codeBadArg, p)
 		}
 		h.mu.Lock()
 		L := *h.lim()
@@ -573,8 +625,12 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		name := strings.ToLower(strings.TrimSpace(a.User))
 		h.mu.Lock()
 		L := *h.lim()
-		key := "login:" + name
-		if h.loginLim.exhausted(key) {
+		// Failed logins are charged per username and per address: the first stops
+		// guessing one account's password, the second stops one address from trying a
+		// few passwords against many names. An address gets four times a name's budget,
+		// so a household behind one NAT is not locked out by one person's typos.
+		key, ipKey := "login:"+name, "loginip:"+ip
+		if h.loginLim.exhausted(key) || h.loginLim.exhausted(ipKey) {
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many login attempts — wait a minute")
 		}
@@ -583,17 +639,49 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		if u != nil {
 			stored = u.Pass
 		}
-		h.mu.Unlock()
-		ok := checkPassword(stored, a.Pass) && u != nil // constant work for unknown names too
-		h.mu.Lock()
+		hook := h.afterHash
+		var ok bool
+		var upgraded string
+		for {
+			h.mu.Unlock()
+			ok = checkPassword(stored, a.Pass) && u != nil // constant work for unknown names too
+			// Rehash a password stored with fewer iterations than today's, while the
+			// plaintext is at hand. Slow, so before taking the lock.
+			upgraded = ""
+			if ok && hashIterOf(stored) < hashIter {
+				upgraded = hashPassword(a.Pass)
+			}
+			if hook != nil {
+				hook()
+			}
+			h.mu.Lock()
+			if !ok {
+				break
+			}
+			// The password was checked without the lock. It counts only for that account:
+			// not one deleted or re-created meanwhile. If the stored hash changed, check
+			// again against the new one: another login may have just upgraded it (same
+			// password), or the password was changed.
+			cur := h.userByName(name)
+			if cur == nil || cur.ID != u.ID {
+				ok = false
+				break
+			}
+			if cur.Pass == stored {
+				break
+			}
+			stored = cur.Pass
+		}
 		defer h.mu.Unlock()
 		if !ok {
 			h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
+			h.loginLim.allowRate(ipKey, 4*L.LoginRate/60, 4*L.LoginRate, 1)
 			h.audit(nil, "login_fail", name, nil, "from "+ip)
 			return fail(codeAuth, "bad username or password")
 		}
-		if u = h.userByName(name); u == nil {
-			return fail(codeAuth, "bad username or password")
+		if upgraded != "" {
+			u.Pass = upgraded
+			h.markDirty()
 		}
 		if msg := h.userBlocked(u); msg != "" {
 			return fail(codeBanned, msg)
@@ -727,7 +815,7 @@ func (h *hub) consumeInvite(inv *Invite) {
 
 func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
 	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members),
-		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch}
+		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch, Kind: ch.Kind, UID: chanUID(ch)}
 	if m := ch.Members[u.ID]; m != nil {
 		ci.Role = m.Role
 		ci.Unread = h.unreadCount(ch.ID, m.LastRead)
@@ -735,6 +823,16 @@ func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
 		ci.Role = "guest"
 	}
 	return ci
+}
+
+// chanUID identifies a channel beyond its name: ids are never reused, and the creation
+// time tells apart a hub whose state was started over.
+func chanUID(ch *Channel) string {
+	id := fmt.Sprintf("%d.%d", ch.ID, ch.CreatedAt)
+	for _, u := range ch.DMUsers {
+		id += fmt.Sprintf(":%d", u)
+	}
+	return id
 }
 
 // channelsFor lists the channels a user may see: their memberships, or everything for
@@ -771,6 +869,20 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 		}
 		m.Hist, m.CID = true, 0
 		s.push(m)
+	}
+	// Deletions made while the client was away: tombstones keep the original id, so the
+	// replay above never reaches those at or below `since`. Older clients would print a
+	// notice for this frame, so only v3 gets it.
+	if since > 0 && s.v >= 3 {
+		var gone []int64
+		for _, m := range ms {
+			if m.ID <= since && m.T == "deleted" {
+				gone = append(gone, m.ID)
+			}
+		}
+		if len(gone) > 0 {
+			s.push(Msg{T: "purged", Ch: ch.Name, IDs: gone, Hist: true})
+		}
 	}
 	s.push(Msg{T: "synced", Ch: ch.Name, Last: h.lastID(ch.ID)})
 	p := h.presence[ch.ID]
@@ -1067,6 +1179,9 @@ func (h *hub) indexFiles() {
 		}
 		h.used[meta.Owner] += meta.Size
 		h.totalBytes += meta.Size
+	}
+	for id, u := range h.st.Users { // a stored profile counts toward the account's quota
+		h.used[id] += int64(len(u.Prefs))
 	}
 	for cid, ms := range h.msgs {
 		for _, m := range ms {

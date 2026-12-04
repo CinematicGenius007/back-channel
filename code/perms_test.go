@@ -101,3 +101,177 @@ func TestServerRanks(t *testing.T) {
 		t.Error("guest rank wrong")
 	}
 }
+
+// A DM: its two members are plain members and nothing more; everyone else, the server
+// owner and admins included, has no rank in it, so it is invisible to them.
+func TestDMRanks(t *testing.T) {
+	owner := &User{ID: 1, Name: "owner", Role: "owner"}
+	admin := &User{ID: 2, Name: "admin", Role: "admin"}
+	ann := &User{ID: 3, Name: "ann", Role: "user"}
+	ben := &User{ID: 4, Name: "ben", Role: "user"}
+	carl := &User{ID: 5, Name: "carl", Role: "user"}
+	guest := &User{ID: -6, Role: "guest"}
+	dm := &Channel{Kind: kindDM, DMUsers: []int64{3, 4}, Members: map[int64]*Membership{
+		3: {Role: "member"}, 4: {Role: "member"},
+	}}
+	h := &hub{}
+	for _, u := range []*User{ann, ben} {
+		if r := h.rankIn(u, dm); r != rankMember {
+			t.Errorf("rankIn(%s, dm) = %d, want member", u.Name, r)
+		}
+	}
+	for _, u := range []*User{owner, admin, carl, guest} {
+		if r := h.rankIn(u, dm); r != rankNone {
+			t.Errorf("rankIn(%s, dm) = %d, want none", u.Role, r)
+		}
+	}
+	// an admin who is somehow listed as a member still gets only member rank
+	dm.Members[2] = &Membership{Role: "owner"}
+	if r := h.rankIn(admin, dm); r != rankMember {
+		t.Errorf("admin listed in a dm: rank %d, want member", r)
+	}
+	delete(dm.Members, 2)
+	// a DM member can read, send and delete their own messages, and nothing else
+	allowed := map[act]bool{actRead: true, actMembers: true, actSend: true, actDelOwn: true}
+	for _, a := range []act{actRead, actMembers, actSend, actDelOwn, actTopic, actInvite, actAdd, actKick, actBan,
+		actMute, actDelAny, actRevokeAny, actRole, actSettings, actE2ERotate, actPurge, actDelete, actTransfer} {
+		if got := can(h.rankIn(ann, dm), a); got != allowed[a] {
+			t.Errorf("dm member can(act %d) = %v, want %v", a, got, allowed[a])
+		}
+	}
+	if canTarget(h.rankIn(ann, dm), h.rankIn(ben, dm)) {
+		t.Error("one dm member can target the other")
+	}
+}
+
+func TestCanDM(t *testing.T) {
+	ann := &User{ID: 3, Name: "ann", Role: "user"}
+	ben := &User{ID: 4, Name: "ben", Role: "user"}
+	carl := &User{ID: 5, Name: "carl", Role: "user"}
+	dave := &User{ID: 6, Name: "dave", Role: "user"}
+	guest := &User{ID: -7, Role: "guest"}
+	st := newState()
+	st.Channels[1] = &Channel{ID: 1, Name: "general", Default: true, Members: map[int64]*Membership{3: {}, 4: {}}}
+	// ann and carl share only a DM, which doesn't count
+	st.Channels[2] = &Channel{ID: 2, Name: "@ann+carl", Kind: kindDM, DMUsers: []int64{3, 5}, Members: map[int64]*Membership{3: {}, 5: {}}}
+	st.DMPairs[dmPairKey(6, 3)] = 1 // ann and dave met through a DM link
+	h := &hub{st: st}
+	cases := []struct {
+		a, b *User
+		want bool
+	}{
+		{ann, ben, true},   // share #general
+		{ben, ann, true},   // symmetric
+		{ann, carl, false}, // only a DM in common
+		{ann, dave, true},  // DM link
+		{dave, ann, true},  // pair key is order-independent
+		{ben, dave, false}, // nothing in common
+		{ann, ann, false},  // self
+		{ann, guest, false},
+		{guest, ann, false},
+		{ann, nil, false},
+	}
+	for _, c := range cases {
+		an, bn := "<nil>", "<nil>"
+		if c.a != nil {
+			an = c.a.Name
+		}
+		if c.b != nil {
+			bn = c.b.Name
+		}
+		if got := h.canDM(c.a, c.b); got != c.want {
+			t.Errorf("canDM(%s, %s) = %v, want %v", an, bn, got, c.want)
+		}
+	}
+}
+
+func TestAccountDeleteAndRestorePerms(t *testing.T) {
+	owner := &User{ID: 1, Name: "owner", Role: "owner"}
+	admin := &User{ID: 2, Name: "admin", Role: "admin"}
+	user := &User{ID: 3, Name: "ann", Role: "user"}
+	guest := &User{ID: -4, Role: "guest"}
+
+	// deleteaccount: everyone with an account, except the last server owner
+	del := []struct {
+		u      *User
+		owners int
+		want   bool
+	}{
+		{user, 1, true},
+		{admin, 1, true},
+		{owner, 1, false},
+		{owner, 2, true},
+		{guest, 1, false},
+	}
+	for _, c := range del {
+		if got := canDeleteAccount(c.u, c.owners); got != c.want {
+			t.Errorf("canDeleteAccount(%s, owners=%d) = %v, want %v", c.u.Role, c.owners, got, c.want)
+		}
+	}
+
+	// restore into a channel: a verified zip is the hub's own record; otherwise the
+	// admin needs to be able to invite there (never true in a DM)
+	into := []struct {
+		verified bool
+		rank     int
+		want     bool
+	}{
+		{true, rankNone, true},
+		{false, rankNone, false},
+		{false, rankMember, false},
+		{false, rankMod, true},
+		{false, rankSrvAdmin, true},
+	}
+	for _, c := range into {
+		if got := canRestoreInto(c.verified, c.rank); got != c.want {
+			t.Errorf("canRestoreInto(%v, rank %d) = %v, want %v", c.verified, c.rank, got, c.want)
+		}
+	}
+
+	// restore: server admins and the owner only
+	for u, want := range map[*User]bool{owner: true, admin: true, user: false, guest: false} {
+		if got := canRestore(u); got != want {
+			t.Errorf("canRestore(%s) = %v, want %v", u.Role, got, want)
+		}
+	}
+
+	// a restored server role is never above what the restorer could grant
+	srv := []struct {
+		old   string
+		actor *User
+		want  string
+	}{
+		{"owner", owner, "user"},
+		{"admin", owner, "admin"},
+		{"admin", admin, "user"},
+		{"user", admin, "user"},
+	}
+	for _, c := range srv {
+		if got := restoreServerRole(c.old, c.actor); got != c.want {
+			t.Errorf("restoreServerRole(%s by %s) = %s, want %s", c.old, c.actor.Role, got, c.want)
+		}
+	}
+
+	// channel roles: kept below the restorer's rank; owner only into an ownerless channel
+	ch := []struct {
+		old        string
+		actorRank  int
+		ownerTaken bool
+		want       string
+	}{
+		{"member", rankSrvAdmin, true, "member"},
+		{"mod", rankSrvAdmin, true, "mod"},
+		{"admin", rankSrvAdmin, true, "admin"},
+		{"owner", rankSrvAdmin, true, "member"},
+		{"owner", rankSrvAdmin, false, "owner"},
+		{"readonly", rankSrvAdmin, true, "readonly"},
+		{"admin", rankAdmin, false, "member"},
+		{"mod", rankAdmin, false, "mod"},
+		{"bogus", rankSrvOwner, false, "member"},
+	}
+	for _, c := range ch {
+		if got := restoreChanRole(c.old, c.actorRank, c.ownerTaken); got != c.want {
+			t.Errorf("restoreChanRole(%s, rank %d, taken %v) = %s, want %s", c.old, c.actorRank, c.ownerTaken, got, c.want)
+		}
+	}
+}

@@ -30,6 +30,15 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 
 	// Password hashing is slow (~0.3 s) and must never run under the hub lock.
 	var passHash string
+	if name == "useradd" || name == "usermod" {
+		// Answer "not allowed" before judging the password, so a non-admin learns nothing.
+		h.mu.Lock()
+		allowed := !s.guest && canServerAct(s.user)
+		h.mu.Unlock()
+		if !allowed {
+			return fail(codePerm, "server admins only")
+		}
+	}
 	switch name {
 	case "useradd":
 		pw := arg("pass")
@@ -37,14 +46,14 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			pw = randAlnum(12)
 			args["pass"] = pw
 		}
-		if len(pw) < 8 {
-			return fail(codeBadArg, "password: at least 8 characters")
+		if p := passwordProblem(pw, arg("name")); p != "" {
+			return fail(codeBadArg, p)
 		}
 		passHash = hashPassword(pw)
 	case "usermod":
 		if pw := arg("pass"); pw != "" {
-			if len(pw) < 8 {
-				return fail(codeBadArg, "password: at least 8 characters")
+			if p := passwordProblem(pw, arg("user")); p != "" {
+				return fail(codeBadArg, p)
 			}
 			passHash = hashPassword(pw)
 		}
@@ -52,8 +61,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if s.guest {
 			return fail(codeGuest, "guests have no password")
 		}
-		if len(arg("new")) < 8 {
-			return fail(codeBadArg, "new password: at least 8 characters")
+		if p := passwordProblem(arg("new"), s.user.Name); p != "" {
+			return fail(codeBadArg, "new "+p)
 		}
 		h.mu.Lock()
 		stored := s.user.Pass
@@ -72,6 +81,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 	if s.guest {
 		switch name {
 		case "channels":
+		case "dm", "dmlink":
+			return fail(codePerm, "guests can't send direct messages — ask for an account")
 		default:
 			return fail(codeGuest, "guests can't do that — ask for an account")
 		}
@@ -133,7 +144,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if h.chanByName(cn) != nil {
 			return fail(codeExists, "#"+cn+" already exists")
 		}
-		if len(h.st.Channels) >= S.MaxChannels {
+		if h.channelCount() >= S.MaxChannels {
 			return fail(codeLimit, "channel limit reached")
 		}
 		if v := arg("expire"); v != "" {
@@ -220,12 +231,17 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		h.audit(s.user, "invite", "", ch, fmt.Sprintf("code %s role=%s uses=%d hours=%d signup=%v", code, role, uses, hours, signup))
 		h.save()
 		desc := fmt.Sprintf("uses: %s · expires: %s · role: %s", plural(uses, "use", "unlimited"), expiry(hours), role)
-		lines := []string{"invite code:  " + code + "   (#" + ch.Name + " · " + desc + ")"}
+		link := joinLink{Code: code, FP: h.fp, Addrs: h.inviteAddrs()}.String()
+		lines := []string{"invite code:  " + code + "   (#" + ch.Name + " · " + desc + ")",
+			"  link:            " + link}
 		if signup {
-			lines = append(lines, "  new person:      "+binName+" -hub <hub address> -invite "+code+" -user THEIR_NAME")
+			lines = append(lines, "  new person:      "+binName+" join '<link>'   (or paste the link into setup)")
 		}
 		lines = append(lines, "  existing member: /join "+code)
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
+		if S.PublicAddr == "" {
+			lines = append(lines, "  the link holds LAN addresses only; for people elsewhere: /admin set public_addr HOST")
+		}
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines, Link: link}
 
 	case "invites":
 		ch, _, e := chCtx(actInvite)
@@ -659,11 +675,50 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		return Msg{T: "res", RID: m.RID, OK: true, Text: fmt.Sprintf("#%s rotated to epoch %d — share the new key with peers", ch.Name, ch.KeyEpoch),
 			Channels: []ChanInfo{{Name: ch.Name, E2E: true, Epoch: ch.KeyEpoch}}}
 
+	// ---- direct messages ---------------------------------------------------------
+
+	case "dm":
+		return h.cmdDM(s, m, args)
+
+	case "dmlink":
+		return h.cmdDMLink(s, m)
+
+	// ---- your data (account.go) ------------------------------------------------------
+
+	case "me":
+		return h.cmdMe(s, m)
+
+	case "deleteaccount":
+		return h.cmdDeleteAccount(s, m, args)
+
 	// ---- account -----------------------------------------------------------------
 
 	case "passwd":
 		s.user.Pass = passHash
+		// A password change after a suspected leak must also log the attacker out, so
+		// every other session of this account ends unless keep=on.
+		n := 0
+		if arg("keep") != "on" {
+			for k, se := range h.st.Sessions {
+				if se.UserID == s.user.ID && k != s.sessHash {
+					delete(h.st.Sessions, k)
+					n++
+				}
+			}
+			for ses := range h.sessions {
+				if ses != s && ses.user != nil && ses.user.ID == s.user.ID && !ses.guest {
+					ses.push(Msg{T: "err", Code: codeAuth, Text: "session revoked: password changed"})
+					go func(c interface{ Close() error }) { time.Sleep(300 * time.Millisecond); c.Close() }(ses.conn)
+				}
+			}
+			h.audit(s.user, "passwd", s.user.Name, nil, fmt.Sprintf("%d other session(s) ended", n))
+		} else {
+			h.audit(s.user, "passwd", s.user.Name, nil, "other sessions kept")
+		}
 		h.save()
+		if n > 0 {
+			return ok(fmt.Sprintf("password changed · %s signed out", plural(n, "other session", "")))
+		}
 		return ok("password changed")
 
 	case "sessions":
@@ -936,8 +991,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		}
 		L := h.lim()
 		return Msg{T: "res", RID: m.RID, OK: true, Lines: []string{
-			fmt.Sprintf("uptime %s · %d users (%d banned/disabled) · %d channels · %d connections online",
-				humanDur(time.Since(h.started)), len(h.st.Users), banned, len(h.st.Channels), len(h.sessions)),
+			fmt.Sprintf("uptime %s · %d users (%d banned/disabled) · %d channels · %d DMs · %d connections online",
+				humanDur(time.Since(h.started)), len(h.st.Users), banned, h.channelCount(), len(h.st.Channels)-h.channelCount(), len(h.sessions)),
 			fmt.Sprintf("%d messages in memory · %d files, %s on disk · %d unreferenced files (%s) — /admin prune",
 				nmsg, len(h.st.Files), humanSize(h.totalBytes), orphans, humanSize(orphanBytes)),
 			fmt.Sprintf("registration=%s guest_access=%v allow_user_channels=%v default_channel=%s",
@@ -969,6 +1024,17 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if len(args) == 0 {
 			return Msg{T: "res", RID: m.RID, OK: true, Lines: h.settingsLines()}
 		}
+		// deferred: a bad value later in the list leaves earlier ones applied
+		defer func(was bool) {
+			if h.st.Settings.NoTyping == was {
+				return
+			}
+			for other := range h.sessions {
+				if other.has(capTyping) {
+					other.push(Msg{T: "policy", TypingOff: !was})
+				}
+			}
+		}(h.st.Settings.NoTyping)
 		for k, v := range args {
 			if msg := h.applySetting(k, v); msg != "" {
 				return fail(codeBadArg, msg)
@@ -995,6 +1061,13 @@ func (h *hub) tombstone(ch *Channel, id int64, by string) {
 }
 
 func (h *hub) deleteChannel(ch *Channel, by *User) {
+	h.audit(by, "delete", "", ch, fmt.Sprintf("%d members", len(ch.Members)))
+	h.removeChannel(ch, by)
+}
+
+// removeChannel is deleteChannel without the audit line, for a caller that records the
+// deletion itself. Caller holds h.mu.
+func (h *hub) removeChannel(ch *Channel, by *User) {
 	for _, x := range h.msgs[ch.ID] {
 		if x.T == "file" && x.FID != "" {
 			h.unrefFile(x.FID, ch.ID)
@@ -1006,7 +1079,7 @@ func (h *hub) deleteChannel(ch *Channel, by *User) {
 			delete(h.st.Invites, code)
 		}
 	}
-	ev := Msg{T: "removed", Ch: ch.Name, By: by.Name, Text: "channel deleted"}
+	ev := Msg{T: "removed", Ch: ch.Name, By: by.Name, Text: textChanDeleted}
 	for s := range h.sessions {
 		if s.subs[ch.ID] {
 			delete(s.subs, ch.ID)
@@ -1016,9 +1089,19 @@ func (h *hub) deleteChannel(ch *Channel, by *User) {
 	delete(h.presence, ch.ID)
 	delete(h.st.Channels, ch.ID)
 	delete(h.chByName, ch.Name)
-	h.audit(by, "delete", "", ch, fmt.Sprintf("%d members", len(ch.Members)))
 	h.save()
 	h.compactLog()
+}
+
+// channelCount counts channels, not DMs (max_channels limits channels only).
+func (h *hub) channelCount() int {
+	n := 0
+	for _, ch := range h.st.Channels {
+		if !ch.isDM() {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *hub) settingsLines() []string {
@@ -1027,7 +1110,7 @@ func (h *hub) settingsLines() []string {
 	return []string{
 		"server settings (/admin set KEY VALUE):",
 		fmt.Sprintf("  registration=%s   allow_user_channels=%v   default_channel=%s   guest_access=%v   legacy_token=%s", S.Registration, S.AllowUserChannels, S.DefaultChannel, S.GuestAccess, S.LegacyToken),
-		fmt.Sprintf("  max_users=%d   max_channels=%d", S.MaxUsers, S.MaxChannels),
+		fmt.Sprintf("  max_users=%d   max_channels=%d   public_addr=%s   typing=%s", S.MaxUsers, S.MaxChannels, orDash(S.PublicAddr), onOff(!S.NoTyping)),
 		fmt.Sprintf("  msg_rate=%g   msg_burst=%g   max_msg_kb=%d   upload_rate=%g   max_file_mb=%d   quota_mb=%d", L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB),
 		fmt.Sprintf("  invite_rate=%g   login_rate=%g   conn_rate=%g   sessions_max=%d   conns_per_user=%d   max_uploads=%d", L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads),
 		fmt.Sprintf("  auto_mute_hits=%d   auto_mute_min=%d", L.AutoMuteHits, L.AutoMuteMin),
@@ -1090,6 +1173,12 @@ func (h *hub) applySetting(k, v string) string {
 				S.LegacyToken = randHex(6)
 			}
 		}
+	case "typing":
+		b, ok := onoff()
+		if !ok {
+			return "typing: on or off"
+		}
+		S.NoTyping = !b
 	case "legacy_token":
 		if v == "new" {
 			v = randHex(6)
@@ -1097,7 +1186,7 @@ func (h *hub) applySetting(k, v string) string {
 		S.LegacyToken = v
 	case "default_channel":
 		ch := h.chanByName(v)
-		if ch == nil {
+		if ch == nil || ch.isDM() {
 			return "no such channel"
 		}
 		for _, c := range h.st.Channels {
@@ -1105,6 +1194,14 @@ func (h *hub) applySetting(k, v string) string {
 		}
 		ch.Default = true
 		S.DefaultChannel = ch.Name
+	case "public_addr":
+		if v == "off" || v == "none" || v == "-" {
+			v = ""
+		}
+		if strings.ContainsAny(v, " /?&#") {
+			return "public_addr: a host name or IP, optionally with :port"
+		}
+		S.PublicAddr = v
 	case "max_users":
 		return num(&S.MaxUsers)
 	case "max_channels":

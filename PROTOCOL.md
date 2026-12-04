@@ -1,4 +1,4 @@
-# backchannel — Wire Protocol v2
+# backchannel — Wire Protocol v3
 
 Everything a script, bot or alternative client needs. The protocol is newline-delimited
 JSON over TCP (TLS 1.3 when the hub runs `-tls`/`-public`), plus a tiny HTTP/1.1 server for
@@ -15,7 +15,7 @@ Message ids are hub-assigned and monotonic **across all channels**.
 Open TCP to `HOST:7777` (TLS if the hub says so) and send exactly one `hello` line within 10 s.
 
 ```jsonc
-→ {"t":"hello","v":2,"device":"mac","auth":{"session":"<64 hex>"}}                 // resume a saved session
+→ {"t":"hello","v":3,"caps":["dm","typing","prefs","me"],"device":"mac","auth":{"session":"<64 hex>"}}  // resume a saved session
 → {"t":"hello","v":2,"device":"mac","auth":{"user":"alice","pass":"…"}}           // password login → new session
 → {"t":"hello","v":2,"device":"mac","auth":{"invite":"k7Qz-9mPd2","user":"newguy","pass":"…"}}  // sign up via invite
 → {"t":"hello","v":2,"device":"mac","auth":{"user":"x","pass":"…","register":true}} // open registration (if allowed)
@@ -26,13 +26,27 @@ Any `hello` may also carry `"pub":"<base64 X25519 public key>"` — this device'
 for end-to-end encrypted channels (§3a). It is optional and has nothing to do with
 authentication; the hub just remembers it against (account, device) so other devices can
 find it later.
+
+`v` is 3 for a client that knows this document's §6.2 and sends `caps`; 2 still works
+and is what older clients send. `"caps":["dm","typing","prefs","me"]` lists the optional features the client
+handles. The hub keeps each session's list and answers with its own in `ok`. A client
+uses a feature only when the hub listed it, and a hub without `caps` in `ok` has none.
+
+| cap | meaning |
+|---|---|
+| `dm` | direct messages: `cmd dm`, `cmd dmlink`, channels of `kind` `"dm"`, `bch://dm` links (§6.2) |
+| `typing` | typing indicators: the `typing` frame (§3b). The hub sends it only to sessions that listed this cap |
+| `prefs` | profile sync: `cmd prefs` and the `prefs` push (§6.3). The hub pushes only to sessions that listed this cap |
+| `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
+
 Replies:
 ```jsonc
-← {"t":"ok","v":2,"user":"alice","role":"user","session":"<only after password/invite login>",
+← {"t":"ok","v":3,"caps":["dm","typing","prefs","me"],"user":"alice","role":"user","session":"<only after password/invite login>",
    "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9},
                {"name":"design","role":"mod","expire":3600,"readonly":false},
-               {"name":"incident-room","role":"mod","e2e":true,"epoch":3}],
-   "limits":{"max_msg":65536,"max_file":2147483648,"quota_left":5368709120},"text":"backchannel hub 2.0.0"}
+               {"name":"incident-room","role":"mod","e2e":true,"epoch":3},
+               {"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1}],
+   "limits":{"max_msg":65536,"max_file":2147483648,"quota_left":5368709120},"text":"backchannel hub 2.1.0"}
 ← {"t":"err","code":"auth","text":"bad username or password"}
 ← {"t":"err","code":"banned","text":"you are banned from this hub: spam"}
 ← {"t":"err","code":"ratelimit","text":"too many login attempts — wait a minute"}
@@ -54,7 +68,17 @@ After `ok` you are subscribed to nothing. Subscribe to what you want to see:
 ← {"t":"synced","ch":"design","last":1301}
 → {"t":"unsub","ch":"design"}
 ```
-- `since:0` replays the last 400 messages. Messages past a self-destruct channel's expiry
+- With `since` > 0, a v3 client also gets `{"t":"purged","ch":…,"ids":[…],"hist":true}`
+  before `synced`, listing messages with id ≤ `since` that have been deleted. Drop them
+  from anything stored; there is no `by` and nothing to announce. Only deletions among the
+  messages the hub still keeps (`-history`) can be listed.
+- Each channel in `ok.channels`, `invited` and command replies carries `uid`. It differs
+  when a name is deleted and used again; discard anything stored under the old one.
+- bch sends `since` = the newest id it has received this run or holds in its local
+  archive (§10), or lower when an encrypted message is still waiting for its key
+  (`pending_enc` in `config.json`). With neither it sends 0. It does not use `last` from
+  `ok`, which says what the hub has, not what the device has.
+- `since:0` replays the last 400 messages. No `sub` replays more than the newest 400. Messages past a self-destruct channel's expiry
   are never replayed.
 - Subscribing to a channel that doesn't exist **or** that you aren't a member of returns
   the identical frame `{"t":"err","code":"nochan","text":"no such channel","ch":"…"}`.
@@ -117,6 +141,39 @@ asker and the answerer are currently members of the channel — otherwise it is 
 silently, the same "never forward, never explain why" rule as everywhere else in this
 protocol.
 
+## 3b. Typing indicators
+
+```jsonc
+→ {"t":"typing","ch":"design"}
+← {"t":"typing","ch":"design","from":"alice"}
+```
+A client sends `typing` while the person is composing a message in `ch`. The hub relays
+it to every session currently subscribed to that channel that listed the `typing` cap in
+`hello`, except the sender's own sessions (all devices of the same account). It works the
+same in DMs.
+
+The hub drops the frame, with no reply, when any of these is true:
+- the server setting `typing` is `off` (`/admin set typing off`; stored as `no_typing`);
+- `ch` does not exist or the sender is not a member (the same silence as `keyreq`, so
+  nothing leaks);
+- the sender could not post a message there (read-only, or muted);
+- the same session sent a `typing` frame for the same channel less than 2 s earlier.
+
+`typing` frames are never written to the log, never replayed on `sub`, and do not count
+toward unread counts, presence, the message rate limit or automatic muting.
+
+What the bch client does with them: it sends at most one every 3 s per channel, and only
+from a keystroke or paste that changes a non-empty message in the input line (never for a
+`/command`, a password prompt, or an idle or cleared line). A received indicator is shown
+for 5 s, or until a message from that person arrives. Only the full-screen interface
+sends; the classic one cannot see keystrokes before Enter, so it only shows them.
+`/typing off` stops both sending and showing on that device.
+
+Hub policy: with `typing=off` the hub still lists the `typing` cap, and adds
+`"typing_off":true` to `ok` (v3). When the setting changes, sessions that listed the cap
+get `{"t":"policy","typing_off":true}`; `typing_off` is absent when it is on again. bch
+then sends nothing and `/typing` says the hub has indicators off.
+
 ## 4. Clipboard sync
 
 ```jsonc
@@ -141,6 +198,12 @@ curl -T spec.pdf -H "Authorization: Bearer $S" -H "Expect: 100-continue" \
 # download (you must be a member of a channel containing a message that references the file)
 curl -H "Authorization: Bearer $S" http://hub:7778/f/a3b1acb38b0c3398 -o spec.pdf
 
+# your account export, once, with the token from `cmd export` (§6.4)
+curl -H "Authorization: Bearer $S" http://hub:7778/export/<token> -o export.zip
+
+# server admins: recreate an account from an export (§6.4)
+curl -T export.zip -X POST -H "Authorization: Bearer $S" -H "Expect: 100-continue" http://hub:7778/restore
+
 # public one-line status (no auth)
 curl http://hub:7778/
 ```
@@ -151,10 +214,13 @@ its fingerprint instead of trusting a CA).
 |---|---|
 | 200 | ok |
 | 401 | no / bad credentials |
-| 403 | you can't post here (read-only, muted) |
-| 404 | `no such channel` (or not a member) · `no such file` (or not yours to see) — identical on purpose |
+| 400 | `/restore`: the body is not an export zip |
+| 403 | you can't post here (read-only, muted) · `/restore`: not a server admin, or the user limit is reached |
+| 404 | `no such channel` (or not a member) · `no such file` (or not yours to see) · `no such export` (unknown, expired, used, or someone else's token) — identical on purpose |
+| 405 | wrong method (`/up` and `/restore` take PUT or POST) |
+| 409 | `/restore`: the username is taken |
 | 411 | `Content-Length` required |
-| 413 | file too large for this channel, or storage quota exceeded |
+| 413 | file too large for this channel, or storage quota exceeded · `/restore`: zip over 4 × `max_file_mb` |
 | 429 | upload rate or concurrent-upload limit |
 
 After a successful upload the hub broadcasts to the channel:
@@ -175,7 +241,8 @@ Every moderation/administration action is one frame type:
 ← {"t":"res","rid":"c9","ok":true,"channels":[{…}]}            // channels / create / join / e2erotate
 ← {"t":"res","rid":"c9","ok":true,"peers":[{"user":"bob","device":"bobpc","pub":"<base64>"}]}  // e2epeers
 ```
-`args` values are always strings. `ch` scopes channel commands. Guests may only run `channels`.
+`args` values are always strings. `ch` scopes channel commands. Guests may only run `channels`;
+`dm` and `dmlink` refuse them with `code:"perm"`, everything else with `code:"guest"`.
 
 | name | scope | args | minimum role |
 |---|---|---|---|
@@ -183,9 +250,9 @@ Every moderation/administration action is one frame type:
 | `create` | server | `name`, `topic`?, `readonly`=on?, `expire`?, `e2e`=on? | server admin, or user if `allow_user_channels` |
 | `delete` | channel | `confirm`=channel name | ch owner |
 | `topic` | channel | `text` | mod |
-| `invite` | channel | `uses` (n / inf), `hours` (0 = never), `role`, `signup`=off? | mod |
+| `invite` | channel | `uses` (n / inf), `hours` (0 = never), `role`, `signup`=off? (reply carries `link`, §6.1) | mod |
 | `invites` / `revoke` | channel | – / `code` | mod (revoke others': admin) |
-| `join` | server | `code` | any account |
+| `join` | server | `code` (a code; clients extract it from a link first) | any account |
 | `leave` | channel | – | member (owner must transfer) |
 | `members` | channel | – | readonly |
 | `add` | channel | `user` | mod |
@@ -199,7 +266,13 @@ Every moderation/administration action is one frame type:
 | `settings` | channel | `expire`, `readonly`, `max_file_mb`, `msg_rate` (none → show) | ch admin |
 | `e2erotate` | channel | – (e2e channels only; bumps the epoch) | ch admin |
 | `e2epeers` | channel | – (e2e channels only; returns `peers`: online members' devices + public keys) | readonly |
-| `passwd` | self | `old`, `new` | – |
+| `dm` | server | `name` or `link`, `e2e`=off? (§6.2) | any account |
+| `dmlink` | server | – (reply carries `link`, §6.2) | any account |
+| `prefs` | self | `op`=get\|set, `part`?, `parts`? (§6.3) | any account |
+| `me` | self | – (reply carries `lines`, §6.4) | any account |
+| `export` | self | – (reply carries `args.token`, `args.size`, §6.4) | any account |
+| `deleteaccount` | self | `confirm`=account name (§6.4) | any account; the last server owner is refused |
+| `passwd` | self | `old`, `new`, `keep`=on? (without it, the account's other sessions are revoked) | – |
 | `sessions` | self | `revoke`=id prefix? | – |
 | `logout` | self | `all`=on? | – |
 | `users` | server | – | server admin |
@@ -209,6 +282,224 @@ Every moderation/administration action is one frame type:
 | `audit` | server | `n`?, `user`?, `ch`? | server admin |
 | `stats` / `prune` | server | – | server admin |
 | `set` | server | `KEY`=`VALUE` … (none → show) | server owner |
+
+New passwords in `passwd`, `useradd`, `usermod pass=` and invite sign-up must be 10 or
+more characters, not on the hub's common-password list, not contain the username and not
+be one repeated character. A refusal is `code:"badarg"` with a `text` that says which rule.
+
+### 6.1 Invite links
+
+The `res` to `invite` has a `link` field alongside `text`:
+```jsonc
+← {"t":"res","rid":"c4","ok":true,"lines":["invite code:  k7Qz-9mPd2   (#ops · …)", "…"],
+   "link":"bch://join?c=k7Qz-9mPd2&fp=DC:CB:53:…&a=hub.example.com:7777&a=192.168.1.20:7777"}
+```
+
+| parameter | meaning |
+|---|---|
+| `c` | the invite code |
+| `fp` | SHA-256 fingerprint of the hub's TLS certificate. Present only on a TLS hub; its presence means "connect with TLS and pin this" |
+| `a` | an address, `HOST:PORT`. Repeated. The hub's `public_addr` setting comes first, then its LAN addresses |
+
+Parameters are always written in that order. Clients ignore parameters they don't know.
+A client tries every `a` concurrently, starting one every 250 ms, and uses the first that
+completes a TCP connect.
+
+### 6.2 Direct messages
+
+A DM is a channel with `"kind":"dm"` and exactly two members, named `@` plus both
+usernames sorted and joined by `+`: `@alice+bob`. Channel names can't contain `@` or `+`,
+so `create` can never make one. In every other way it is a channel: `sub`, `msg`, `del`,
+`read`, files, replay and e2e work as above, with `ch` set to the DM's name.
+
+Three rules differ:
+- Only the two members can see a DM. Everyone else, the server owner and admins included,
+  gets `nochan` (and file `404`) for every frame and command that names it, the same bytes
+  as for a channel that doesn't exist. A DM is not in anyone else's `channels` reply.
+- Both members are plain members. No `topic`, `invite`, `add`, `kick`, `ban`, `mute`,
+  `role`, `settings`, `purge`, `transfer`, `delete` or `e2erotate` passes, for either of them.
+- `leave` works; `dm` puts the caller back in with the history intact.
+
+Open or create a DM by name:
+```jsonc
+→ {"t":"cmd","rid":"d1","name":"dm","args":{"name":"bob"}}            // "@bob" works too
+← {"t":"res","rid":"d1","ok":true,"text":"direct messages with bob","args":{"created":"on"},
+   "channels":[{"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1}]}
+← {"t":"res","rid":"d1","code":"notfound","text":"no such user"}
+```
+- Allowed when the two share a channel (not a DM), or a DM link connected them once.
+  Otherwise the reply is `notfound` / `no such user`, byte-identical to the reply for a
+  username that doesn't exist.
+- DMs are end-to-end encrypted unless `"e2e":"off"` is passed when the DM is created.
+  `args.created` is `"on"` only on the reply that created it: that device generates the
+  epoch-1 key, as after `create` with `e2e=on`. A reopen never sets it.
+- The other person gets `invited` with `by` set; the caller's other devices get `invited`
+  without `by`, on creation and when the caller rejoins.
+- Your own name is `badarg`.
+
+A DM link connects two people who share no channel:
+```jsonc
+→ {"t":"cmd","rid":"d2","name":"dmlink"}
+← {"t":"res","rid":"d2","ok":true,"lines":["DM link (works once, expires in 24h):","…"],
+   "link":"bch://dm?c=Q4TZ-8KD2M&fp=DC:CB:53:…&a=hub.example.com:7777"}
+→ {"t":"cmd","rid":"d3","name":"dm","args":{"link":"Q4TZ-8KD2M"}}     // the code, dash optional
+```
+- The link has the same parameters as an invite link (§6.1) under the path `dm`. Clients
+  send only the code; the hub never sees the rest.
+- Redeeming it records the pair, deletes the link and opens the DM as above. From then on
+  either person can `dm` the other by name.
+- A link works once and expires after 24 h. An unknown, used or expired code gets the
+  `no such user` bytes; your own link is `badarg`. `dmlink` is limited by `invite_rate`,
+  counted separately from invites.
+- The hub stores only a SHA-256 of each code.
+
+### 6.3 Profile sync
+
+An account's profile is one JSON object the hub keeps for the account and hands to each
+of its devices. The hub checks that it is an object and otherwise does not read it.
+Guests get `code:"guest"`.
+
+```jsonc
+→ {"t":"cmd","rid":"p1","name":"prefs","args":{"op":"get"}}
+← {"t":"res","rid":"p1","ok":true,"text":"{\"theme\":\"amber\",\"watch\":[\"ops\"]}"}   // "{}" when nothing is stored
+→ {"t":"cmd","rid":"p2","name":"prefs","args":{"op":"set"},"text":"{\"theme\":\"telex\",\"watch\":[\"ops\"]}"}
+← {"t":"res","rid":"p2","ok":true}
+← {"t":"prefs","text":"{\"theme\":\"telex\",\"watch\":[\"ops\"]}"}               // to the account's other sessions
+← {"t":"res","rid":"p2","code":"badarg","text":"prefs must be a JSON object"}
+```
+- `set` replaces the whole profile. Clients send every key back, including ones they do
+  not understand.
+- After a `set` the hub pushes `{"t":"prefs","text":…}` to the account's other sessions
+  that listed the `prefs` cap. The session that sent the `set` gets only the `res`.
+- **Splitting.** A text longer than the hub's `max_msg_kb` travels as several frames,
+  each with `args.part` = `"1"`…`"n"` and `args.parts` = `"n"`, cut at UTF-8 character
+  boundaries. Concatenating the `text` of parts 1 to n gives the profile byte for byte.
+  This applies to the `get` reply (every part carries the same `rid`), to the `prefs`
+  push, and to `set`: the client sends parts in order, each as its own `cmd` with its own
+  `rid`. Every part before the last gets an empty `ok`; the reply to the last part says
+  whether the profile was stored. The hub assembles per session, and a part out of order
+  is `badarg` and discards what it had.
+- **Limits.** The assembled profile is at most 16 MB, in at most 4096 parts; going over
+  is `toolong` and discards what the hub had. The stored profile counts toward the
+  account's storage quota (`limit` when it would not fit). Each `set` (not each part)
+  takes one token from a bucket of `msg_rate`/`msg_burst` (`ratelimit`).
+
+Keys the client reads: `theme` (theme id), `notify` (`on`/`desktop`/`off`), `watch`
+(array of channel names), `mouse` (`on`/`off`), `typing` (`on`/`off`), and `archive`
+(object: channel → `forever`/`90d`/`30d`/`off`). `keys`, `aliases` and `packs` are
+reserved. A client looks a setting up in its device overrides, then the profile, then
+uses the default; device overrides stay on the device and are never sent.
+
+### 6.4 Your data: me, export, delete, restore
+
+```jsonc
+→ {"t":"cmd","rid":"m1","name":"me"}
+← {"t":"res","rid":"m1","ok":true,"lines":[
+    "account   alice · server role user · since 2026-03-02",
+    "devices",
+    "  laptop           online now",
+    "  workpc           last seen 3h ago",
+    "storage   41.2 MB of 5.0 GB",
+    "channels  #general member · #design mod · @bob"]}
+```
+Devices come from the account's saved sessions, live sessions and E2E device keys. The
+channel list shows memberships only, so a server admin does not see every channel here.
+A DM is shown as `@peer`. The client adds lines of its own about how it is connected.
+
+**Export.**
+```jsonc
+→ {"t":"cmd","rid":"m2","name":"export"}
+← {"t":"res","rid":"m2","ok":true,"size":48213,"text":"export ready (47.1 KB) — download within 10 minutes",
+   "args":{"token":"<32 hex>","size":"48213"}}
+```
+The hub builds the zip before it replies. Then `GET /export/<token>` with the same
+account's session returns it as `application/zip`.
+- The token works once and expires after 10 minutes. A hub restart drops it.
+- It works only for the account that asked. Any other account gets `404 no such export`,
+  the same bytes as for an unknown token, and the token stays valid for its owner.
+- A new `export` replaces the account's waiting one. A second `export` while one is being
+  built is `ratelimit`. Guests get `guest`.
+
+The zip holds:
+
+| entry | contents |
+|---|---|
+| `account.json` | `name`, `pass` (the PBKDF2 hash the hub stores), `role`, `created_at`, `quota_mb`, `msg_rate`, `upload_rate`, `prefs`, `memberships` (`channel`, `kind`, `role`, `joined`, `peer` and `e2e` for DMs), `dm_peers`, `exported` |
+| `messages.jsonl` | the account's own `msg` and `file` messages that the hub still holds (the last `-history` per channel), one per line with their `ch` and original `ts`. In an e2e channel or DM, `text` and file names are the ciphertext the hub stored |
+| `files.json` | `sha256`, `name`, `size`, `at` for each file in the zip |
+| `files/<sha256>` | the bytes of every file the account uploaded or posted |
+| `signature` | hex HMAC-SHA256, under a random key only this hub holds, over the name and SHA-256 of every other entry |
+
+Messages come from every channel the account posted in, including ones it has left, and
+from DMs it is one of the two people of.
+
+No session token, invite code, DM link or device key is ever in the zip. The hub has no
+E2E private keys or channel keys to put there.
+
+**Delete.**
+```jsonc
+→ {"t":"cmd","rid":"m3","name":"deleteaccount","args":{"confirm":"alice"}}
+← {"t":"res","rid":"m3","ok":true,"text":"account alice deleted · 37 messages removed · 1 channels handed over · 2 channels and 1 DMs deleted"}
+← {"t":"res","rid":"m3","code":"perm","text":"you own this hub: transfer ownership first (/admin mod NAME role=owner)"}
+← {"t":"res","rid":"m3","code":"badarg","text":"type your account name to confirm: /me delete"}
+```
+`confirm` must equal the account name (case-insensitive). The hub does these steps in
+order:
+1. Writes `deleteaccount` to the audit log.
+2. Takes every live session of the account out of its channels (`part` to each). The
+   other sessions get `{"t":"err","code":"auth","text":"this account was deleted"}`.
+   All of them, the requester included, are closed 300 ms later.
+3. Removes saved sessions, E2E device keys, invites the account created, its DM links and
+   its DM pairings.
+4. Goes through each channel the account is in. A channel it owns passes to the
+   highest-ranked other member, ties to whoever joined first. Members get a `role` event
+   and the audit log a `transfer`. If nobody else is in the channel, it is deleted
+   (`removed`), except the default channel. Elsewhere the membership goes (`part`), and
+   so does any ban on the account.
+5. Deletes every DM the account is in.
+6. Tombstones the account's messages in every remaining channel and sends `purged` with
+   their ids to each channel that had any.
+7. Deletes files the account uploaded that no message refers to any more. A file someone
+   else also posted stays.
+8. Deletes the account and rewrites `messages.jsonl` so the text is gone from disk.
+
+The name is free again afterwards.
+
+**Restore** is HTTP only, for server admins (owner and admins):
+```sh
+curl -T alice-export.zip -X POST -H "Authorization: Bearer $S" http://hub:7778/restore
+# 200
+# restored alice (user) · 37 messages · 4 files
+#   channels: #general member · #design member · @bob
+#   skipped: #ops (channel gone)
+#   they sign in with their old password; device keys and sessions do not come back
+```
+- The zip may be at most 4 × `max_file_mb`. The hub parses it without holding its lock.
+- **Verification.** The `signature` must match every entry. An unsigned or altered zip,
+  or one from another hub, still restores, but the reply says `NOT VERIFIED` and: the
+  account is a server `user`; every membership is `member`, joined now, in channels the
+  admin could invite to; quota, rate fields and creation date are ignored; DMs and DM
+  pairings are skipped; messages are stamped with the time of the restore, and those for
+  read-only channels or over `max_msg_kb` are skipped, as are files over `max_file_mb`.
+  The remaining points describe a verified zip.
+- The name must be free (409 `exists`). The account comes back with the same password
+  hash, creation date, quota and rate fields, and profile.
+- Server role: `admin` only when the server owner restores an admin. Everyone else comes
+  back as `user`.
+- Memberships are restored only for channels that still exist. A channel role at or above
+  the restoring admin's own rank in that channel becomes `member`. So does `owner` when
+  the channel already has an owner.
+- DMs come back only with people who still exist and have no DM with the account. The
+  other person gets `invited`.
+- Messages are appended with new ids and their original `ts`, without being sent to
+  anyone live. They are visible on the next `sub`.
+- Files go through the same dedup and quota as an upload. A file over the quota is
+  skipped.
+- Each line of the reply after the first is a list of what came back or what was
+  skipped and why.
+
+A restored e2e DM still holds ciphertext under the old key. Only a device that kept that
+key can read it.
 
 ## 7. Events pushed to clients
 
@@ -224,14 +515,17 @@ Every moderation/administration action is one frame type:
 | `role` | `ch`, `from`, `role`, `by` | role change |
 | `topic` | `ch`, `from`, `text` | |
 | `settings` | `ch`, `by`, `channels[0]` (`topic`, `readonly`, `expire`) | channel settings changed |
-| `invited` | `ch`, `by`?, `channels[0]` | you were added to a channel, or created or joined one on another of your devices — `sub` to it. `by` is absent for the last two |
+| `invited` | `ch`, `by`?, `channels[0]` | you were added to a channel, or created or joined one on another of your devices, or someone opened a DM with you (§6.2) — `sub` to it. `by` is absent when it was your own device |
 | `removed` | `ch`, `text`, `by`? | channel deleted, or you left from another device |
 | `read` | `ch`, `id` | your other device read up to here |
 | `clip` | `from`, `text` | clipboard from your other device |
+| `policy` | `typing_off`? | the hub's `typing` setting changed (§3b); only to sessions with the `typing` cap |
 | `quota` | `text` | you crossed 80 % / 100 % of storage |
 | `err` with `code:"auth"`/`"banned"` (no `rid`) | | session revoked / banned mid-connection; the hub closes the socket |
 | `pong` | | reply to `{"t":"ping"}` |
 | `keyreq`, `keyshare` | see §3a | end-to-end key exchange; relayed live, never persisted |
+| `typing` | `ch`, `from` | `from` is composing a message in `ch` (§3b); only to sessions with the `typing` cap, never persisted |
+| `prefs` | `text`, `args`? (`part`, `parts`) | another device of yours changed the account profile (§6.3); only to sessions with the `prefs` cap |
 
 ## 8. Error codes
 
@@ -246,4 +540,46 @@ text**. `nochan` and file `404` follow this rule.
   `guest_access` is on; they live in the default channel and ignore frames they don't know.
 - A v2 client talking to a v1 hub gets an `ok` without `v` and falls back to a single
   channel called `main`.
+- A v2 client (no `caps`) on a v3 hub works as before. It receives DMs in `ok` and
+  `invited` like any channel and can use them; it just has no way to start one and shows
+  the `@a+b` name as is.
+- A v3 client on a v2 hub sees no `caps` in `ok` and offers no DMs and sends no `typing`.
+- A v2 client never receives `typing` or `prefs`, because it lists no caps.
+- A v3 client on a hub without the `prefs` cap keeps its settings on the device and uses
+  the last profile it received, if any.
+- A client on a hub without the `me` cap shows only its own connection lines for `/me`,
+  and offers no export, delete or restore.
 - Unknown frame types and fields must be ignored, not treated as errors.
+
+## 10. Appendix: local archive format
+
+Not part of the wire protocol. Another client that shares a data directory with bch needs
+it.
+
+```
+<data dir>/archive/key.id                        first 8 bytes of SHA-256(archive key), hex
+<data dir>/archive/<hubid>/<channel>/index.json  cache, rebuilt by scanning
+<data dir>/archive/<hubid>/<channel>/<yyyy-mm>.bcha  one file per UTC month of the message's ts
+<data dir>/archive/<hubid>/<channel>/deleted.bcha    tombstones
+```
+- `<hubid>`: the first 16 hex digits of the pinned certificate fingerprint; without one,
+  `addr-` and the first 12 hex digits of SHA-256 of the lowercased `host:port`.
+- `<channel>`: the name lowercased, DM names unchanged (`@alice+bob`). `%` is appended to
+  Windows device names (`con`, `nul`, `com1` …) and to names ending in a dot. The real
+  name is in `index.json`.
+- **Records.** A file is a sequence of `u32 n (big-endian) | 12-byte nonce | ciphertext`,
+  where `n` is the length of nonce plus ciphertext. AES-256-GCM, with associated data =
+  the lowercased channel name followed by the record's byte offset in the file as a `u64`
+  big-endian.
+- **Plaintext.** One frame as JSON: `t`, `ch`, `id`, `ts`, `from`, `device`, then `text`
+  for a `msg`, or `name`, `size`, `fid`, `sha256`, `epoch` for a `file`. E2E content is
+  stored decrypted; a `msg` has no `epoch`. A record in `deleted.bcha` is
+  `{"t":"deleted","ids":[…]}`.
+- **Key.** 32 random bytes, `archive_key` (hex) in the sealed `secrets.bin`.
+- **`index.json`.** `name`, `kind`, `e2e`, `uid` (the channel the records belong to),
+  `last_id`, and `months`: month → `count`, `max_id`, `size`. A month whose file size
+  differs from `size` is scanned again.
+- **Writing.** Records are appended. A sweep (app start, or a retention change) rewrites
+  months without tombstoned ids, drops months past retention and removes channels set to
+  `off`. An incomplete record at the end of a file is cut off. A record that fails to
+  authenticate ends the read of that file, and a damaged file is never rewritten.

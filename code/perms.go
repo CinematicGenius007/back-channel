@@ -110,7 +110,17 @@ func srvRank(u *User) int {
 }
 
 // rankIn is a user's effective rank inside a channel.
+//
+// A DM is checked first: its two members are plain members and everyone else, the
+// server owner and admins included, has no rank at all, so a DM looks non-existent to
+// them everywhere. Nobody outranks anybody inside a DM, so no moderation action passes.
 func (h *hub) rankIn(u *User, ch *Channel) int {
+	if ch.isDM() {
+		if srvRank(u) != srvGuest && ch.Members[u.ID] != nil {
+			return rankMember
+		}
+		return rankNone
+	}
 	switch srvRank(u) {
 	case srvOwner:
 		return rankSrvOwner
@@ -127,6 +137,24 @@ func (h *hub) rankIn(u *User, ch *Channel) int {
 		return rankNone
 	}
 	return roleRank[m.Role]
+}
+
+// canDM says whether a may open a DM with b: both are accounts, they are different
+// people, and they are both members of at least one channel (not a DM), or a DM link
+// connected them once. There is no server setting to open DMs to everyone.
+func (h *hub) canDM(a, b *User) bool {
+	if a == nil || b == nil || a.ID == b.ID || srvRank(a) == srvGuest || srvRank(b) == srvGuest {
+		return false
+	}
+	if _, ok := h.st.DMPairs[dmPairKey(a.ID, b.ID)]; ok {
+		return true
+	}
+	for _, ch := range h.st.Channels {
+		if !ch.isDM() && ch.Members[a.ID] != nil && ch.Members[b.ID] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func canCreateChannel(u *User, s *Settings) bool {
@@ -146,3 +174,46 @@ func canServerTarget(actor, target *User) bool {
 }
 
 func isServerOwner(u *User) bool { return srvRank(u) == srvOwner }
+
+// ---- your data: account delete and restore (account.go) ----------------------
+
+// canDeleteAccount: anyone with an account may delete it, except the last server owner,
+// who has to hand the hub to someone else first. owners counts the server owners, u
+// included.
+func canDeleteAccount(u *User, owners int) bool {
+	if srvRank(u) == srvGuest {
+		return false
+	}
+	return !isServerOwner(u) || owners > 1
+}
+
+// canRestore: bringing an account back from an export is a server admin action.
+func canRestore(u *User) bool { return canServerAct(u) }
+
+// canRestoreInto says whether a restore may put the account back into a channel. A
+// verified export records memberships this hub itself wrote. Anything else is only a
+// claim, so the restoring admin must be able to invite there themselves. actorRank is
+// the admin's rank in the channel; in a DM it is none, so an unverified zip never
+// reaches one.
+func canRestoreInto(verified bool, actorRank int) bool { return verified || can(actorRank, actInvite) }
+
+// restoreServerRole is the server role a restored account gets. Only the server owner
+// grants admin (as with usermod), and ownership is never restored: a hub has one owner.
+func restoreServerRole(old string, actor *User) string {
+	if old == "admin" && isServerOwner(actor) {
+		return "admin"
+	}
+	return "user"
+}
+
+// restoreChanRole is the channel role a restored membership gets: the old one, unless
+// it is not below the restoring admin's own rank in that channel, or it is owner and the
+// channel has an owner already. Then it is member. A role restore never grants more
+// than the person doing it holds.
+func restoreChanRole(old string, actorRank int, ownerTaken bool) string {
+	r := roleRank[old]
+	if r == 0 || r >= actorRank || (old == "owner" && ownerTaken) {
+		return "member"
+	}
+	return old
+}

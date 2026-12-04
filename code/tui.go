@@ -24,6 +24,7 @@ type tui struct {
 	rows   int
 	cols   int
 	status string
+	typing string
 	bar    string
 	prompt string
 	out    *os.File
@@ -132,8 +133,25 @@ func (t *tui) setStatus(s string) {
 	t.drawStatus()
 }
 
+func (t *tui) applyLook(string, bool) {} // the classic TUI has no themes and no mouse input
+
+// setTyping shows a typing indicator after the status text. The classic TUI cannot see
+// keystrokes before Enter, so it never sends one; it only shows what others send.
+func (t *tui) setTyping(s string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s == t.typing {
+		return
+	}
+	t.typing = s
+	t.drawStatus()
+}
+
 func (t *tui) drawStatus() {
 	s := " " + t.status
+	if t.typing != "" {
+		s += " · " + t.typing
+	}
 	if visLen(s) > t.cols {
 		s = truncVis(s, t.cols)
 	}

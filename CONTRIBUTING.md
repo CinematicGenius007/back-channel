@@ -34,6 +34,39 @@ The build script writes six release binaries to `code/dist/`:
 
 The generated directory is ignored and must not be committed.
 
+## Releases
+
+Releases are built by GoReleaser from `.goreleaser.yaml` at the repository root. Pushing
+a tag that starts with `v` runs `.github/workflows/release.yml`: tests and vet, then
+GoReleaser, which
+
+- builds the six binaries with `-X main.version=<tag without the v>`
+- attaches one archive per target (README, LICENSE, `docs/prompts/`) and
+  `checksums.txt` to a GitHub release
+- commits a cask to `CinematicGenius007/homebrew-tap` and a manifest to
+  `CinematicGenius007/scoop-bucket`
+
+The workflow needs two repository secrets, `HOMEBREW_TAP_TOKEN` and
+`SCOOP_BUCKET_TOKEN`: fine-grained tokens with contents write access to the tap and the
+bucket only. The default `GITHUB_TOKEN` creates the release.
+
+To try a release locally without publishing anything:
+
+```sh
+goreleaser check
+goreleaser release --snapshot --clean   # output in dist/, which is ignored
+```
+
+To cut one:
+
+```sh
+git tag -a v2.1.0 -m "bch 2.1.0"
+git push origin v2.1.0
+```
+
+Builds are not signed or notarized, by decision (see PLAN.md). Don't add a signing step
+that needs a paid account.
+
 ## Tests
 
 Add a focused test when behavior changes. Permission changes belong in the table-driven
@@ -54,6 +87,8 @@ Documentation at the repository root is canonical. Update the smallest relevant 
 - `PROTOCOL.md` for wire or HTTP behavior
 - `ENCRYPTION.md` for end-to-end encryption behavior
 - `WINDOWS-SETUP.md` for Windows-specific instructions
+- `docs/prompts/` when install, hub or join steps change: the prompts quote commands and
+  output, so they go stale with them
 
 Write for a person following commands under pressure. State prerequisites, expected
 output, failure modes, and security caveats directly. Do not promise features the code

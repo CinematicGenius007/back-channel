@@ -1,0 +1,5 @@
+# goreleaser release --snapshot output
+/dist/
+
+# local build of the Go module
+/code/backchannel

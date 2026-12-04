@@ -5,9 +5,11 @@ package main
 // are used as documented in PROTOCOL.md. Frames are flat and additive: new fields never
 // break old clients, renamed fields do. The `hello` frame is versioned (`v`), nothing else.
 
+// version is set at release time: -ldflags "-X main.version=2.1.0" (see .goreleaser.yaml).
+var version = "2.1.0-dev"
+
 const (
-	version      = "2.0.0"
-	protoVersion = 2
+	protoVersion = 3 // 3 adds caps (hello/ok) and DMs; 2 and 1 are still accepted
 	appName      = "backchannel"
 	binName      = "bch"
 )
@@ -63,8 +65,39 @@ type Msg struct {
 	// cmd / res / err
 	Code  string            `json:"code,omitempty"`  // err/res: machine-readable error code
 	OK    bool              `json:"ok,omitempty"`    // res
-	Args  map[string]string `json:"args,omitempty"`  // cmd
+	Args  map[string]string `json:"args,omitempty"`  // cmd · res/prefs: part, parts when a long text is split (prefs.go)
 	Lines []string          `json:"lines,omitempty"` // res: tabular output
+	Link  string            `json:"link,omitempty"`  // res to invite: bch://join link · res to dmlink: bch://dm link
+
+	// capabilities (v3): hello lists what the client understands, ok what the hub supports
+	Caps []string `json:"caps,omitempty"`
+	// ok and policy (v3): the hub's typing setting is off, whatever the person chose
+	TypingOff bool `json:"typing_off,omitempty"`
+}
+
+// Capabilities a v3 hub can announce in `ok.caps`. A client uses a feature only when the
+// hub lists it; a client lists the ones it understands in `hello.caps`, and the hub sends
+// frames that belong to a capability only to sessions that listed it.
+const (
+	capDM     = "dm"     // cmd dm, cmd dmlink, ChanInfo.kind "dm"
+	capTyping = "typing" // typing frames (typing.go)
+	capPrefs  = "prefs"  // cmd prefs, prefs push frames (prefs.go)
+	capMe     = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
+)
+
+// hubCaps is what this hub announces. Later features append to it.
+var hubCaps = []string{capDM, capTyping, capPrefs, capMe}
+
+// clientCaps is what this client announces in hello.
+var clientCaps = []string{capDM, capTyping, capPrefs, capMe}
+
+func hasCap(caps []string, c string) bool {
+	for _, x := range caps {
+		if x == c {
+			return true
+		}
+	}
+	return false
 }
 
 // Peer is one currently-connected device of a channel member, for key distribution.
@@ -101,7 +134,11 @@ type ChanInfo struct {
 	Expire   int64  `json:"expire,omitempty"` // seconds; messages older than this self-destruct
 	E2E      bool   `json:"e2e,omitempty"`    // end-to-end encrypted: hub only ever sees ciphertext
 	Epoch    int    `json:"epoch,omitempty"`  // e2e: current key epoch (0 if not e2e)
+	Kind     string `json:"kind,omitempty"`   // "" = channel, "dm" = direct messages between two accounts
+	UID      string `json:"uid,omitempty"`    // identity of this channel: differs when a name is deleted and used again
 }
+
+const kindDM = "dm"
 
 // LimitInfo tells a client what the hub will accept from it.
 type LimitInfo struct {
@@ -129,3 +166,11 @@ const (
 )
 
 const textNoChan = "no such channel"
+
+// textChanDeleted is the `removed` text for a deleted channel; clients drop its archive.
+const textChanDeleted = "channel deleted"
+
+// textNoUser answers every refused `cmd dm`: unknown name, someone you share no channel
+// with, and an unknown, used or expired DM link. Identical on purpose, so DMs cannot be
+// used to find out who has an account.
+const textNoUser = "no such user"

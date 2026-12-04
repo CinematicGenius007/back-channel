@@ -31,6 +31,7 @@ type User struct {
 	QuotaMB    int64   `json:"quota_mb,omitempty"`    // 0 = server default
 	MsgRate    float64 `json:"msg_rate,omitempty"`    // 0 = channel/server default
 	UploadRate float64 `json:"upload_rate,omitempty"` // 0 = server default
+	Prefs      string  `json:"prefs,omitempty"`       // profile: a JSON object as text, synced to the account's devices (prefs.go)
 }
 
 type Session struct {
@@ -72,6 +73,18 @@ type Channel struct {
 	KeyEpoch      int                   `json:"key_epoch,omitempty"`      // e2e: bumped by /e2e rotate; the hub never sees the key itself
 	Members       map[int64]*Membership `json:"members"`
 	Bans          map[int64]*Ban        `json:"bans,omitempty"`
+	Kind          string                `json:"kind,omitempty"`     // "" = channel, "dm" = direct messages
+	DMUsers       []int64               `json:"dm_users,omitempty"` // dm: the two account ids, low first (members may have left)
+}
+
+func (c *Channel) isDM() bool { return c.Kind == kindDM }
+
+// DMLink is a one-time `bch://dm` link: whoever redeems it is connected with UserID, so
+// the two may open a DM without sharing a channel. Stored under sha256(code).
+type DMLink struct {
+	UserID  int64 `json:"uid"`
+	Created int64 `json:"created"`
+	Expires int64 `json:"expires"`
 }
 
 // DeviceKey is one device's public X25519 identity, so other devices can wrap a
@@ -128,6 +141,8 @@ type Settings struct {
 	LegacyToken       string `json:"legacy_token,omitempty"`
 	MaxUsers          int    `json:"max_users"`
 	MaxChannels       int    `json:"max_channels"`
+	PublicAddr        string `json:"public_addr,omitempty"` // host[:port] put first in invite links
+	NoTyping          bool   `json:"no_typing,omitempty"`   // typing=off: drop every typing frame
 	Limits            Limits `json:"limits"`
 }
 
@@ -142,10 +157,30 @@ type State struct {
 	Files      map[string]*FileMeta  `json:"files"`
 	DeviceKeys map[string]*DeviceKey `json:"device_keys,omitempty"` // key: "<user id>:<device>"
 	Settings   Settings              `json:"settings"`
+	DMPairs    map[string]int64      `json:"dm_pairs,omitempty"`   // key: dmPairKey; value: when a DM link connected them
+	DMLinks    map[string]*DMLink    `json:"dm_links,omitempty"`   // key: sha256(code without dashes) hex
+	ExportKey  string                `json:"export_key,omitempty"` // HMAC key that signs account exports (account.go); never sent
 }
 
 // deviceKeyID is the DeviceKeys map key for one (account, device) pair.
 func deviceKeyID(uid int64, device string) string { return fmt.Sprintf("%d:%s", uid, device) }
+
+// dmPairKey is the DMPairs key for two accounts, in either order.
+func dmPairKey(a, b int64) string {
+	if a > b {
+		a, b = b, a
+	}
+	return fmt.Sprintf("%d:%d", a, b)
+}
+
+// dmName is a DM's channel name: "@" + both usernames sorted, joined by "+". Channel
+// names may not contain "@" or "+", so /create and /join can never make or reach one.
+func dmName(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return "@" + a + "+" + b
+}
 
 func defaultLimits() Limits {
 	return Limits{
@@ -162,6 +197,7 @@ func newState() *State {
 		Version: 2, NextUser: 1, NextChan: 1,
 		Users: map[int64]*User{}, Channels: map[int64]*Channel{}, Sessions: map[string]*Session{},
 		Invites: map[string]*Invite{}, Files: map[string]*FileMeta{}, DeviceKeys: map[string]*DeviceKey{},
+		DMPairs: map[string]int64{}, DMLinks: map[string]*DMLink{},
 		Settings: Settings{Registration: "invite", DefaultChannel: "general", MaxUsers: 500, MaxChannels: 200, Limits: defaultLimits()},
 	}
 }
@@ -176,6 +212,15 @@ func loadState(dir string) (*State, error) {
 	st := newState()
 	if err := json.Unmarshal(b, st); err != nil {
 		return nil, fmt.Errorf("state.json is corrupt: %w", err)
+	}
+	if st.DMPairs == nil {
+		st.DMPairs = map[string]int64{}
+	}
+	if st.DMLinks == nil {
+		st.DMLinks = map[string]*DMLink{}
+	}
+	if st.DeviceKeys == nil {
+		st.DeviceKeys = map[string]*DeviceKey{}
 	}
 	for _, ch := range st.Channels {
 		if ch.Members == nil {
@@ -492,6 +537,14 @@ func (h *hub) audit(actor *User, action, targetUser string, ch *Channel, detail 
 	}
 	if ch != nil {
 		r.Ch = ch.Name
+	}
+	if ch != nil && ch.isDM() {
+		// Admins can read the audit log but not DMs: record that something happened in
+		// a DM, never who or which one.
+		r = auditRec{TS: r.TS, Actor: "system", Action: action, Detail: "in a dm"}
+		if action == "dm" {
+			r.Detail = "dm created"
+		}
 	}
 	h.auditLog = append(h.auditLog, r)
 	if len(h.auditLog) > 2000 {

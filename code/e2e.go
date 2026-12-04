@@ -4,7 +4,8 @@ package main
 // full design, protocol and threat model). Summary:
 //
 //   - Every device holds a long-term X25519 identity keypair, generated on first use and
-//     kept in the device's own config.json. The public half is registered with the hub.
+//     kept in the device's secret store (secrets.go), never in config.json. The public
+//     half is registered with the hub.
 //   - A channel created with e2e=on has a random 32-byte AES-256 key. It is generated on
 //     whichever device creates the channel and never sent to the hub in the clear.
 //   - Handing the key to another device is done by wrapping it (ECDH + AES-256-GCM) to

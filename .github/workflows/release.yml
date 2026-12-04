@@ -1,0 +1,43 @@
+name: release
+
+# Push a tag like v2.1.0 to build and publish a release:
+#   git tag -a v2.1.0 -m "bch 2.1.0" && git push origin v2.1.0
+#
+# Needs two repository secrets, each a fine-grained token with Contents: read and write
+# on one repository only:
+#   HOMEBREW_TAP_TOKEN   CinematicGenius007/homebrew-tap
+#   SCOOP_BUCKET_TOKEN   CinematicGenius007/scoop-bucket
+# The release itself uses the workflow's own GITHUB_TOKEN.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: code/go.mod
+      - name: test
+        working-directory: code
+        run: |
+          go test ./...
+          go vet ./...
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: v2.20.2
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}

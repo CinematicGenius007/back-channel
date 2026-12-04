@@ -47,7 +47,7 @@ channel just stays locked for you until someone is.
 
 ```
 /e2e status      what epoch, do I have the key, my device's fingerprint
-/e2e rotate      generate a new key and hand it to everyone online now (mod+)
+/e2e rotate      generate a new key and hand it to everyone online now (channel admin+)
 /e2e reshare     re-send the *current* key to everyone online (no new epoch)
 /verify NAME     show a member's device fingerprint(s), for comparing out of band
 /verify NAME FP  mark that fingerprint as checked (on this device only)
@@ -64,6 +64,13 @@ a typo can't mark a key nobody holds. Marks are never sent to the hub or to othe
 `/e2e rotate` runs automatically after `/kick` or `/ban` in an e2e channel, from
 whichever device performed it — see §5.
 
+**Direct messages** are end-to-end encrypted by default; `/dm NAME e2e=off`, given when
+the DM is first created, makes a plain one. The device that creates the DM generates the
+key, and the other person's device asks for it as above, so both have to be online at the
+same time once. A DM's key cannot be rotated: rotation needs channel admin and a DM has
+none. If every device holding the key is lost, the DM cannot be read, and it cannot be
+recreated while both accounts exist. The hub still knows who has a DM with whom.
+
 One-shot `bch send` works too, but only from a device that has already opened the
 channel at least once in the interactive app (so it has a saved key). Otherwise it
 refuses outright rather than silently sending plaintext:
@@ -75,16 +82,31 @@ open it once in the bch TUI so it can receive the key, then try again
 ## 3. Trust model: device identities, not accounts
 
 Every **device**, not every account, has its own long-term key pair (X25519), generated
-the first time `bch` runs and kept in that device's `config.json` next to its session
-token — protected the same way, by file permissions on that machine, not by a
-passphrase. Logging in as the same person on a second computer does not carry the
+the first time `bch` runs and kept with the device's session token and channel keys in
+`secrets.bin`. That file is sealed with AES-256-GCM under a key held by the OS: the
+login keychain on macOS, DPAPI for the Windows user, the Secret Service on Linux. Where
+none is available, the key sits in `secrets.key` (mode 0600) next to it, and `bch secrets
+status` says so. There is no passphrase: anything running as you on that machine can ask
+the OS store for the key, the same as it could read the files. Logging in as the same person on a second computer does not carry the
 private key over; that computer generates its own identity and asks for the channel
 keys it needs, the same way any new member's device would.
+
+A saved channel key belongs to one channel, not to its name. The device files it under the
+name plus the channel's `uid` from the hub, so a channel deleted and created again under
+the same name (or a DM with someone who deleted their account and signed up again) starts
+with no key and asks for one. Keys saved by name only, by a version before this, are bound
+to the first channel of that name the device sees, once. If the name was already reused
+before that first sight, and the device has no local archive recording the old channel,
+the old key is bound to the new one: `/e2e rotate` from a device holding the right key
+replaces it.
 
 This means:
 - **Losing a device** means whatever channel keys were on it are gone with it, along
   with everything else on that machine (session token, clipboard state). Rotate the
   e2e channels it had access to (§5) if that matters.
+- **A copied data folder** (a backup, a synced `~/backchannel`) doesn't carry working
+  keys to another machine: the key that opens `secrets.bin` stays in the first machine's
+  OS store. The copy logs in again and asks for channel keys like a new device.
 - **A stolen laptop** that was logged in can still read the channels it had keys for,
   same as it could read your other sessions — the account being remote-logged-out
   (`/logout all`, or an admin ban) stops it from talking to the hub again, but does not
@@ -130,7 +152,8 @@ This means:
 
 ## 5. Rotation
 
-A channel key never expires on its own, but anyone mod+ can force a new one:
+A channel key never expires on its own, but a channel admin or higher can force a new one
+(not in a DM, §2):
 ```
 /e2e rotate
 ```
@@ -146,17 +169,24 @@ they can still read what they could already read. What rotation buys you is that
 stop being able to read *anything new*.
 
 **Kick or ban in an e2e channel rotates automatically**, from whichever device performed
-the action, if that device holds the current key:
+the action, if that device holds the current key and the person is channel admin or
+higher. A mod's kick or ban does not rotate: the hub refuses, and an admin has to run
+`/e2e rotate`.
 ```
 — 🔒 #incident-room rotated to epoch 4 — sharing the new key with everyone online
 ```
 If the device that kicked someone didn't hold the key itself (e.g. a server admin
 moderating a channel they don't normally read), you'll see a nudge instead:
 ```
-— ⚠ #incident-room is end-to-end encrypted — its key should be rotated (/e2e rotate) by
-  a device that holds it
+— ⚠ #incident-room is end-to-end encrypted — its key should be rotated: a channel admin
+  runs /e2e rotate
 ```
-Rotating manually from any device that does hold it closes the gap.
+A mod whose device holds the key is told instead:
+```
+— ⚠ #incident-room: the key was NOT rotated — that needs channel admin. Ask an admin of
+  this channel to run /e2e rotate
+```
+A channel admin running `/e2e rotate` closes the gap.
 
 ## 6. Messages and files, precisely
 
@@ -183,6 +213,21 @@ Rotating manually from any device that does hold it closes the gap.
   hub confirm two files are identical — a small information leak in exchange for dedup
   that this version does not take.
 
+- **The local archive.** Each device archives what it shows (README.md, "Archive and
+  offline mode"). For an e2e channel it stores the decrypted text and file name, with the
+  epoch dropped from messages, re-encrypted with AES-256-GCM under the device's archive
+  key: 32 random bytes kept in `secrets.bin`, whose wrap key is in the OS secret store.
+  The associated data is the channel name and the record's offset in its file, so records
+  can't be moved between files or reordered unnoticed. A key rotation therefore never
+  makes archived messages unreadable, and the channel key is not needed to read the
+  archive. File records keep their epoch, because `/get` still downloads the hub's
+  ciphertext and has to know which key opens it.
+- **Messages waiting for a key** are not archived. The device records the oldest one
+  (`pending_enc` in `config.json`, a message id, not a secret) and asks the hub for
+  messages from there after a restart. The hub replays at most 400, so a held message
+  further back than that is not recovered. Each archive is bound to the channel's `uid`,
+  like the saved keys (§3).
+
 ## 7. What this does not protect against
 
 - **Metadata.** Who is in the channel, who is online, message/file sizes and timing are
@@ -193,7 +238,13 @@ Rotating manually from any device that does hold it closes the gap.
   everything sent while they had it is exposed to them, going forward until you rotate,
   and everything from before whenever they choose to look. This is the same limitation
   every end-to-end system has; there is no cryptography that protects data from a device
-  that is allowed to decrypt it.
+  that is allowed to decrypt it. The local archive widens this in time: a device keeps
+  the plaintext of every e2e message it has shown, under its archive key, for as long as
+  the channel's retention allows (forever by default). Anyone who can unlock that
+  device's secret store (its logged-in user, or malware running as them) can read that
+  history without any channel key, including messages from before a rotation that
+  removed them. Copying the archive files alone is not enough: they open only with the
+  archive key. Set `/archive keep=30d` or `keep=off` on a channel where that matters.
 - **Server admins.** They outrank every channel's own membership by design (ADMIN-GUIDE.md
   §3) — that applies to e2e channels too. An admin can join, appear as a valid peer, and
   send a `keyreq` that another member's device answers exactly as it would for anyone
