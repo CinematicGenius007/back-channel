@@ -508,3 +508,31 @@ func TestArchiveScrollBackLoadsOlder(t *testing.T) {
 		t.Fatalf("lines trimmed to %d", len(ops.lines))
 	}
 }
+
+// Archived history loaded after the channel is already on screen (onOK draws it,
+// then subscribes) is drawn at once, not only after the next key or frame.
+func TestArchiveLoadRedrawsActiveChannel(t *testing.T) {
+	dir := t.TempDir()
+	c, _ := offlineClient(t, dir)
+	ci := ChanInfo{Name: "design", UID: "5.100:1:2"}
+	c.applyInfo(ci)
+	c.handleEvent(Msg{T: "msg", Ch: ci.Name, ID: 1, TS: nowMs(), From: "bob", Text: "kept on this device"})
+
+	c2, a2 := offlineClient(t, dir)
+	ch := c2.applyInfo(ci)
+	c2.active = ch
+	a2.render()
+	a2.dirty, a2.scroll = false, 2
+	c2.loadArchived(ch)
+	if !a2.dirty || a2.scroll != 0 {
+		t.Fatalf("no redraw after loading the archive: dirty %v, scroll %d", a2.dirty, a2.scroll)
+	}
+	a2.prev = nil
+	a2.render()
+	for _, row := range a2.prev {
+		if strings.Contains(escRE.ReplaceAllString(row, ""), "kept on this device") {
+			return
+		}
+	}
+	t.Fatal("archived message not on screen")
+}

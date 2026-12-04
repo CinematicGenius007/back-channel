@@ -316,7 +316,11 @@ func (c *client) loadArchived(ch *chanState) {
 		c.sysIn(ch, "archive: "+err.Error())
 	}
 	ch.archMore = more
-	c.showArchived(ch, msgs)
+	// The screen may already show this channel (onOK draws it before subscribing), and
+	// nothing else redraws it until the next input or frame.
+	if c.showArchived(ch, msgs) > 0 && ch == c.active && c.ui != nil {
+		c.ui.redraw(ch.rendered())
+	}
 }
 
 // loadOlder is scrolling back past the loaded window (app TUI): the next archLoad
