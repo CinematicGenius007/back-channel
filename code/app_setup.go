@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 )
 
 // Setup: the first-run flow in the app TUI (also `bch setup`). Five steps — hub,
@@ -33,6 +32,7 @@ type setupResult struct {
 
 	link  joinLink // "link": the pasted invite link and the address that answered
 	addr  string
+	last  string // the route that answered (transport.go)
 	reach bool
 }
 
@@ -154,12 +154,8 @@ func (a *app) setupResult(r setupResult) {
 		// An invite link carries the hub's addresses, its fingerprint and the code, so
 		// the hub step is done and the account step opens on "invite" with the code in.
 		s.busy = false
-		hub := r.link.hubAddr(r.addr)
-		if hub != s.cfg.Hub || s.cfg.FP != r.link.FP || s.c == nil {
-			s.cfg.Session, s.cfg.Token = "", ""
-			s.cfg.Hub, s.cfg.FP, s.cfg.TLS = hub, r.link.FP, r.link.FP != ""
-			s.c = a.makeClient()
-		}
+		pointAt(&s.cfg, r.link, r.addr, r.last)
+		s.c = a.makeClient()
 		s.mode = 1
 		s.code.set(r.link.Code)
 		a.setupGo(stDevice)
@@ -234,8 +230,8 @@ func (a *app) setupNext() {
 				}
 				s.busy = true
 				go func() {
-					addr, ok := pickAddr(l.Addrs, 3*time.Second)
-					s.results <- setupResult{kind: "link", link: l, addr: addr, reach: ok}
+					addr, last, ok := pickRoute(l)
+					s.results <- setupResult{kind: "link", link: l, addr: addr, last: last, reach: ok}
 				}()
 				return
 			}
@@ -246,6 +242,7 @@ func (a *app) setupNext() {
 		if hub != s.cfg.Hub || s.c == nil {
 			if hub != s.cfg.Hub { // sessions and pins belong to one hub
 				s.cfg.Session, s.cfg.Token, s.cfg.FP = "", "", ""
+				s.cfg.clearRoutes()
 			}
 			s.cfg.Hub = hub
 			s.cfg.TLS = strings.HasPrefix(hub, "tls://")

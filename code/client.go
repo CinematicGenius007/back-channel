@@ -184,6 +184,13 @@ type client struct {
 	tlsCfg   *tls.Config
 	e2ePriv  *ecdh.PrivateKey
 
+	// the way to the hub in use (transport.go)
+	route      atomic.Pointer[route]
+	path       atomic.Pointer[string] // its label: lan, direct, relay, tailscale
+	relayRetry time.Duration          // after a failed attempt, leave the relay out this long
+	peerQuiet  time.Duration          // relayed connections: silence before a ping (watchPeer)
+	peerAnswer time.Duration          // and how long the hub has to answer it
+
 	mu          sync.Mutex // guards conn
 	conn        net.Conn
 	online      atomic.Bool
@@ -257,8 +264,9 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	fs.Parse(args)
 
 	cfg := loadConfig(*dir)
-	if *hub != "" {
+	if *hub != "" && *hub != cfg.Hub {
 		cfg.Hub = *hub
+		cfg.clearRoutes()
 	}
 	if isJoinLink(*invite) {
 		l, err := parseJoinLink(*invite)
@@ -288,8 +296,20 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	if *auto != 0 {
 		cfg.AutoMB = *auto
 	}
-	if *fp != "" {
+	if *fp != "" && normFP(*fp) != normFP(cfg.FP) {
+		// Another certificate is, as far as this device can tell, another server: the
+		// saved session and guest token were not issued by it and are not sent to it.
+		if cfg.FP != "" && (cfg.Session != "" || (cfg.Token != "" && *token == "")) {
+			cfg.Session = ""
+			if *token == "" {
+				cfg.Token = ""
+			}
+			secretsMu.Lock()
+			addStartupNote("the pinned certificate changed, so the saved sign-in was dropped: log in again")
+			secretsMu.Unlock()
+		}
 		cfg.FP = *fp
+		cfg.clearRoutes()
 	}
 	if *useTLS || strings.HasPrefix(cfg.Hub, "tls://") {
 		cfg.TLS = true
@@ -327,7 +347,8 @@ func ensureHub(cfg *Config, dir string) {
 
 func newClient(cfg Config, dir string) *client {
 	c := &client{cfg: cfg, dir: dir, events: make(chan Msg, 512), wake: make(chan struct{}, 1),
-		readDirty: map[string]int64{}, waiting: map[string]func(Msg){}, quietWho: map[string]bool{}}
+		readDirty: map[string]int64{}, waiting: map[string]func(Msg){}, quietWho: map[string]bool{}, relayRetry: relayRetryWait,
+		peerQuiet: peerQuiet, peerAnswer: peerAnswer}
 	c.maxMsg.Store(64 << 10)
 	var useTLS bool
 	c.tcpAddr, c.httpAddr, useTLS = splitHub(cfg.Hub, 7777)
@@ -446,27 +467,11 @@ func promptSecret(label string) string {
 
 // ---- connection -------------------------------------------------------------
 
-func (c *client) dial(addr string) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	tuneTCP(conn)
-	if c.tlsCfg == nil {
-		return conn, nil
-	}
-	tc := tls.Client(conn, c.tlsCfg)
-	tc.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := tc.Handshake(); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	tc.SetDeadline(time.Time{})
-	return tc, nil
-}
-
 func (c *client) connectLoop() {
 	backoff := time.Second
+	// A relay attempt costs the relay a request, so after a failed one the relay sits
+	// out for a while; direct addresses are still retried at the usual pace.
+	var relayFailed time.Time
 	for {
 		if c.authWait.Load() {
 			select {
@@ -487,8 +492,12 @@ func (c *client) connectLoop() {
 			c.authWait.Store(true)
 			continue
 		}
-		conn, err := c.dial(c.tcpAddr)
+		withRelay := time.Since(relayFailed) >= c.relayRetry
+		conn, via, err := c.connect(false, withRelay)
 		if err != nil {
+			if withRelay && cfg.Relay != "" {
+				relayFailed = time.Now()
+			}
 			var fe *errFingerprint
 			if errors.As(err, &fe) {
 				c.events <- Msg{T: "_sys", Text: fe.Error()}
@@ -507,20 +516,32 @@ func (c *client) connectLoop() {
 			}
 			continue
 		}
+		relayFailed = time.Time{}
+		c.usingRoute(via, conn)
 		c.mu.Lock()
 		c.conn = conn
 		c.mu.Unlock()
 		c.write(hello)
+		var heard, ended chan struct{}
+		if via.relay {
+			heard, ended = make(chan struct{}, 1), make(chan struct{})
+			go c.watchPeer(conn, heard, ended)
+		}
 
 		sc := bufio.NewScanner(conn)
 		sc.Buffer(make([]byte, 64<<10), 16<<20)
 		for sc.Scan() {
+			select {
+			case heard <- struct{}{}: // nil, so never ready, on a direct connection
+			default:
+			}
 			var m Msg
-			if json.Unmarshal(sc.Bytes(), &m) != nil {
+			if json.Unmarshal(sc.Bytes(), &m) != nil || m.T == "pong" {
 				continue
 			}
 			if m.T == "ok" {
 				backoff = time.Second
+				c.learnRoutes(m, via)
 				c.online.Store(true)
 			}
 			if m.T == "err" && !c.online.Load() { // refused at hello
@@ -542,6 +563,9 @@ func (c *client) connectLoop() {
 			}
 			c.events <- m
 		}
+		if ended != nil {
+			close(ended)
+		}
 		wasOnline := c.online.Load()
 		c.online.Store(false)
 		conn.Close()
@@ -555,6 +579,43 @@ func (c *client) connectLoop() {
 		}
 		if !c.authWait.Load() {
 			time.Sleep(backoff)
+		}
+	}
+}
+
+// A relayed hub that disappears (asleep, network gone) closes nothing the client can
+// see: the socket to the relay stays healthy, and so would a WebSocket ping, which the
+// relay answers itself. So when a relayed connection has been silent for peerQuiet, send
+// {"t":"ping"}, which every hub answers through the relay, and drop the connection if
+// nothing at all arrives within peerAnswer. Direct connections have TCP keepalive and
+// run none of this. The cost when idle is one wake-up and two small relay messages per
+// peerQuiet.
+const (
+	peerQuiet  = 2 * time.Minute
+	peerAnswer = 30 * time.Second
+)
+
+// watchPeer runs for one relayed connection until ended is closed.
+func (c *client) watchPeer(conn net.Conn, heard, ended <-chan struct{}) {
+	quiet, answer := c.peerQuiet, c.peerAnswer
+	t := time.NewTimer(quiet)
+	defer t.Stop()
+	asked := false
+	for {
+		select {
+		case <-ended:
+			return
+		case <-heard:
+			asked = false
+			t.Reset(quiet)
+		case <-t.C:
+			if asked {
+				conn.Close() // connectLoop sees the read fail and races the routes again
+				return
+			}
+			asked = true
+			t.Reset(answer)
+			go c.write(Msg{T: "ping"}) // may block on a dead link; the timer must not
 		}
 	}
 }
@@ -732,25 +793,37 @@ func (c *client) download(m Msg) (string, error) {
 			name = dn
 		}
 		dest := uniquePath(filepath.Join(dir, sanitizeName(name)))
-		if err := os.WriteFile(dest, plain, 0o644); err != nil {
+		if err := saveDownload(dest, bytes.NewReader(plain)); err != nil {
 			return "", err
 		}
 		return dest, nil
 	}
 	dest := uniquePath(filepath.Join(dir, sanitizeName(m.Name)))
+	if err := saveDownload(dest, body); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+// saveDownload writes r to dest through dest.part, so dest exists only if all of r was
+// read and written.
+func saveDownload(dest string, r io.Reader) error {
 	tmp := dest + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return "", err
+		return err
 	}
-	_, err = io.Copy(f, body)
-	f.Close()
+	_, err = io.Copy(f, r)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, dest)
+	}
 	if err != nil {
 		os.Remove(tmp)
-		return "", err
 	}
-	os.Rename(tmp, dest)
-	return dest, nil
+	return err
 }
 
 func uniquePath(p string) string {
@@ -1050,6 +1123,9 @@ func (c *client) drawStatus() {
 		who = cfg.Name
 	}
 	s := fmt.Sprintf("connected · %s@%s", who, cfg.Hub)
+	if p := c.pathName(); p != "" {
+		s += " · " + p
+	}
 	if c.active != nil && !c.legacy {
 		s += " · " + c.active.label()
 		if c.active.role != "" && c.active.kind != kindDM {
@@ -1670,12 +1746,13 @@ func runSend(args []string) {
 	// Connect and log in before deciding file vs. text: either path needs to know
 	// whether the target channel is end-to-end encrypted, which only the hub's
 	// channel list (in the `ok` frame) can tell us.
-	conn, err := c.dial(c.tcpAddr)
+	conn, via, err := c.connect(false, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 	defer conn.Close()
+	c.usingRoute(via, conn) // a file goes the same way
 	c.conn = conn
 	cfg = c.snapshot()
 	if cfg.Session != "" {
@@ -1722,7 +1799,11 @@ func runSend(args []string) {
 		os.Exit(1)
 	}
 	c.write(Msg{T: "msg", Ch: chName, Text: text, Epoch: epoch, RID: "send"})
-	conn.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	wait := 700 * time.Millisecond
+	if via.relay {
+		wait = 2 * time.Second
+	}
+	conn.SetReadDeadline(time.Now().Add(wait))
 	for sc.Scan() { // give the hub a moment to refuse (rate limit, read-only, no such channel)
 		var m Msg
 		json.Unmarshal(sc.Bytes(), &m)

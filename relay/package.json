@@ -1,0 +1,16 @@
+{
+  "name": "bch-relay",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run && node --test test/wire.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.0"
+  }
+}

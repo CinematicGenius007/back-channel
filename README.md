@@ -183,9 +183,9 @@ ordinary slash command, so the hub checks the same permissions whichever way you
 | Area | Files |
 |---|---|
 | Wire types | `proto.go` |
-| Hub | `hub.go`, `cmds.go`, `files.go`, `perms.go`, `limits.go`, `store.go`, `auth.go`, `tls.go`, `http_min.go`, `discovery.go` |
-| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go`, `account_client.go`, `archive.go`, `archive_client.go`, `secrets*.go`, `joinlink.go` |
-| Both sides | `dm.go`, `typing.go`, `prefs.go` (profile sync), `account.go` (`/me`, export, delete, restore; hub side) |
+| Hub | `hub.go`, `cmds.go`, `files.go`, `perms.go`, `limits.go`, `store.go`, `auth.go`, `tls.go`, `http_min.go`, `discovery.go`, `relay.go`, `portmap*.go` (router port mapping, IPv6 discovery) |
+| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go`, `account_client.go`, `archive.go`, `archive_client.go`, `secrets*.go`, `joinlink.go`, `transport.go` |
+| Both sides | `dm.go`, `typing.go`, `prefs.go` (profile sync), `account.go` (`/me`, export, delete, restore; hub side), `ws.go` (WebSocket client for the relay) |
 | Encryption primitives | `e2e.go` |
 | App TUI | `app*.go`, `input.go`, `editor.go`, `canvas.go`, `theme.go`, `catalog.go`, `rawterm_*.go` |
 | Classic TUI | `tui.go`, `term_*.go` |
@@ -295,9 +295,9 @@ channels and the same unread counts. `bch secrets status` shows where the key is
 —   new person:      bch join '<link>'   (or paste the link into setup)
 —   existing member: /join k7Qz-9mPd2
 ```
-Send them the link. It holds the code, the hub's addresses and, on a TLS hub, the
-certificate fingerprint, so they don't type any of it. `bch join` tries each address and
-uses the first that answers; they pick their own username and password (10 or more
+Send them the link. It holds the code, the hub's addresses (and its relay, if it has
+one) and, on a TLS hub, the certificate fingerprint, so they don't type any of it. `bch
+join` tries each of them and uses the first that answers with that fingerprint; they pick their own username and password (10 or more
 characters, not a common one). For people outside your network, set the address they
 can reach once: `/admin set public_addr hub.example.com`, and it goes first in every link.
 Everything about running a hub for other people — roles, bans, limits, settings — is in
@@ -411,7 +411,8 @@ were last seen, storage used against your quota, your channels with your role in
 and how this device reaches the hub: address, TLS and pinned fingerprint, LAN or direct.
 
 `/me export` downloads a zip with your account (including its password hash), your
-messages and your files to `~/backchannel/exports/`. Messages from encrypted channels
+messages and your files to `~/backchannel/exports/`. A download that stops short is
+reported as failed and removed, and `/me delete` does not go on without a whole export. Messages from encrypted channels
 stay encrypted in it. A server admin can bring the account back from that file with
 `/admin restore FILE`. The hub signs each export: the same hub restores roles and DMs
 from an unchanged file, while an edited file or another hub's gets plain membership only
@@ -546,10 +547,15 @@ bch serve -public -public-addr hub.example.com   # TLS + pinning + stricter limi
 #   fingerprint: DC:CB:53:…
 #   (public) bch -hub tls://<YOUR-PUBLIC-IP>:7777 -user NAME -fingerprint DC:CB:53:…
 ```
+At home, behind a router, a `-public` hub also asks the router to forward TCP 7777–7778
+to it (PCP, NAT-PMP or UPnP) and puts the mapped address in invite links. `-portmap off`
+stops that; the banner and `/admin status` say what happened (PUBLIC-SERVER.md §9).
+
 Invite links from this hub carry the fingerprint and put `hub.example.com` first, so
 people who join by link are pinned from their first connection. Others connect with
 `tls://` and ideally `-fingerprint`; without it the first certificate seen is pinned and
-any later change is refused. VPS deployment, systemd unit, firewall,
+any later change is refused. Passing a different `-fingerprint` to replace a pin signs the
+device out. VPS deployment, systemd unit, firewall,
 backups and the threat model are in **PUBLIC-SERVER.md**.
 
 ## Different networks (home ↔ office)
@@ -562,8 +568,20 @@ The hub needs to be reachable from both machines. Pick one:
    overlay (ZeroTier, NetBird, WireGuard) works the same way.
 2. **Tiny VPS with `-public`.** Run `bch serve -public` on a $4 VM, open TCP 7777–7778.
    TLS + pinning + accounts make this safe for a group. See PUBLIC-SERVER.md.
-3. **SSH tunnel** if the office allows outbound SSH to a home box:
+3. **Port mapping or IPv6**, when the hub is at home. `bch serve -public` asks the router
+   for the ports and lists the result, and any global IPv6 addresses, in invite links.
+   Many routers have this off and carrier-grade NAT defeats it (PUBLIC-SERVER.md §9).
+4. **Your own relay**, when the hub stays behind a router you can't open. Deploy the
+   Worker in `relay/` to your Cloudflare account, run `bch relay init`, then
+   `bch serve -public -relay wss://YOUR-WORKER.workers.dev`. Clients use it only when
+   they can't reach the hub directly, and TLS runs end to end through it
+   (PUBLIC-SERVER.md §8).
+5. **SSH tunnel** if the office allows outbound SSH to a home box:
    `ssh -N -L 7777:localhost:7777 -L 7778:localhost:7778 user@home` then `-hub 127.0.0.1`.
+
+On a TLS hub the client remembers every way to reach it that the invite link and the hub
+listed, and picks one at each connection. The status bar and `/me` show which: `lan`,
+`direct`, `relay` or `tailscale`.
 
 The client reconnects automatically with backoff and fetches what it missed in archived
 channels ([limits](#what-comes-back-from-the-hub)), so lid-close, a VPN flap or office
@@ -609,7 +627,9 @@ Message latency on a LAN is one TCP round-trip; files move at whatever the link 
 | 7778 | TCP | files (HTTP) |
 | 7779 | UDP | LAN discovery (keep closed on a public hub) |
 
-`bch serve -port 9000` shifts all three (9000/9001/9002).
+`bch serve -port 9000` shifts all three (9000/9001/9002). With `portmap` on (the default
+for `-public`) the hub asks the router to forward the two TCP ports. A relay (above) needs no open
+port: the hub and clients make outbound HTTPS connections to it.
 
 ## Limits and honest caveats
 

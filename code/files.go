@@ -254,7 +254,9 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 	hasher := sha256.New()
 	conn.SetReadDeadline(time.Now().Add(time.Duration(10+req.length/(256<<10)) * time.Second)) // ≥256 KB/s or bust
 	n, err := io.Copy(io.MultiWriter(f, hasher), req.body)
-	f.Close()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil || n != req.length {
 		os.Remove(path)
 		writeText(conn, 500, "upload incomplete\n")

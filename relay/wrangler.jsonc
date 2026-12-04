@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bch-relay",
+  "main": "src/worker.js",
+  // Newest date the pinned workerd (1.20261201.1) knows.
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // The relay logs nothing itself; this keeps Workers Logs from recording requests.
+  "observability": { "enabled": false },
+  "send_metrics": false,
+  "durable_objects": {
+    "bindings": [{ "name": "HUBS", "class_name": "Hub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }]
+}

@@ -162,18 +162,21 @@ Three **registration modes** (`/admin set registration MODE`):
 /invites                      list open codes for this channel
 /revoke CODE                  mods: own codes; admins: any
 ```
-The reply includes an invite link, `bch://join?c=CODE&fp=FINGERPRINT&a=HOST:PORT&a=…`.
+The reply includes an invite link, `bch://join?c=CODE&fp=FINGERPRINT&a=HOST:PORT&a=…`,
+with `&r=wss://…` added while the hub uses a relay.
 Send the person the link. It carries the code, the hub's addresses and, on a TLS hub, the
 certificate fingerprint. A new person runs `bch join '<link>'` (or pastes it into setup)
 and picks a username and password. Someone who already has an account types `/join
 <link>` or `/join CODE` inside the app. The older form still works:
 `bch -hub HOST -invite CODE -user THEIRNAME`.
 
-The addresses in the link are the hub's LAN addresses, unless you have set
-`public_addr` (§12) or started the hub with `-public-addr`. Then that address goes
-first. The client tries every address, starting one every 250 ms, and uses the first
-that connects. Set `public_addr` whenever anyone joins from outside your network: the
-reply to `/invite` reminds you while it is unset. Treat a link like a password until it
+The link lists up to eight addresses: `public_addr` first if you set it (§12, or
+`-public-addr`), then, on a TLS hub, the address the router mapped (`portmap`, §12), the
+hub's LAN addresses, and up to two of its global IPv6 addresses. The client tries every address, starting one every 250 ms, and uses the first
+that completes a TLS handshake with the fingerprint in the link (on a plain-TCP hub, the
+first that connects). For people outside your network, set `public_addr`, let the hub map
+its ports (PUBLIC-SERVER.md §9) or run a relay (PUBLIC-SERVER.md §8): the reply to
+`/invite` reminds you while the link holds LAN addresses only. Treat a link like a password until it
 is used up or expires. A code grants a role no higher
 than one below yours. Invite creation is rate-limited (`invite_rate`, 10/hour/user) so a
 compromised mod account can't spray codes.
@@ -318,8 +321,9 @@ user via `/admin mod NAME KEY=VALUE`.
 | upload speed floor | 256 KB/s (fixed) | slowloris uploads |
 | dedup | always | the same file 1000 times = one copy, then `upload_rate` |
 | `invite_rate` | 10/hour per user | invite spraying |
-| `login_rate` | 5 failed/min per username, 20 failed/min per IP address | guessing one account's password from many IPs; one IP trying a few passwords against many names |
+| `login_rate` | 5 failed/min per username (relayed attempts are counted apart: another 5), 20 failed/min per IP address | guessing one account's password from many IPs; one IP trying a few passwords against many names |
 | `conn_rate` | 20/min per IP | connection storms, brute force |
+| relay pool (fixed multiples) | all relayed connections together: 4× `conn_rate`, 2× each per-IP login limit, 64 open at once | abuse through a relay, where the hub sees no client IP (PUBLIC-SERVER.md §8) |
 | `sessions_max` / `conns_per_user` | 10 saved / 5 simultaneous | runaway devices |
 | `max_users` / `max_channels` | 500 / 200 | hard ceilings |
 | `auto_mute_hits` / `auto_mute_min` | 20 hits in 5 min → 10 min | floods without a human awake |
@@ -370,6 +374,9 @@ within 10 minutes. The zip holds:
 
 Messages from channels the person has since left are included.
 
+The client keeps the file only if all of it arrived and every entry in the zip reads
+back; otherwise it says the export failed and keeps nothing.
+
 It never holds a session, invite code, DM link or device key. The password hash is in it,
 so treat the file like a password: the client writes it readable by the owner only.
 
@@ -378,7 +385,7 @@ stores. Nobody can read them from the zip alone. Reading them needs a device tha
 has that channel's key.
 
 `/me delete` asks the person to type their account name, then offers an export first
-(`Y` by default). Deleting:
+(`Y` by default). If that export fails, the account is not deleted. Deleting:
 - signs out every device of the account;
 - removes its sessions, device keys, invites, DM links, DMs and memberships;
 - removes every message they sent, in every channel, and the files nobody else posted.
@@ -417,7 +424,8 @@ roles of that day, even ones removed since. For a verified zip:
 
 ```
 /admin audit [N] [user=NAME] [ch=NAME]     last N entries (default 30)
-/admin stats                                users, channels, connections, storage, orphans, limits
+/admin stats                                users, channels, connections, storage, orphans, limits, relay and port mapping state
+/admin status                               the same
 /admin prune                                delete files no message references any more
 ```
 Recorded: create/delete channel, topic, invite/revoke, join/signup/add, kick/ban/unban,
@@ -438,10 +446,16 @@ On disk: `hub/audit.jsonl`, one JSON object per line, never rewritten.
 | `legacy_token` | text or `new` | the guest token |
 | `max_users`, `max_channels` | numbers | ceilings |
 | `public_addr` | `HOST` or `HOST:PORT`, `-` to clear | the address people outside your network use; goes first in invite links. Same as `bch serve -public-addr` |
+| `portmap` | on/off (default: on with `serve -public`, else off) | ask the router to forward the chat and file ports (PUBLIC-SERVER.md §9). Needs TLS. Takes effect at once; `off` removes the mappings. Same as `bch serve -portmap` |
 | `typing` | on/off (default on) | relay typing indicators. `off` drops every `typing` frame at the hub. Each person can also turn them off for their own device with `/typing off`. The hub sees who is typing where, in e2e channels and DMs too, though never what. Clients are told when it is off, and `/typing` says so |
 | all limit keys from §9 | | server defaults |
 
 `/admin set` with no arguments prints everything.
+
+The relay is not set here. It is a start-up choice on the hub machine, `bch serve -relay`
+and `-relay-secret-file`, after `bch relay init` (PUBLIC-SERVER.md §8). A device that
+connects through it shows `relay` in place of an IP address in `/sessions` and the audit
+log.
 
 ## 13. Common situations
 
@@ -479,6 +493,7 @@ reconnect to the new address; sessions stay valid because they live in `state.js
   files/            <id>_<name> + <id>.sha256 sidecars
   exports/          account exports waiting for download (10 minutes at most); emptied at start
   cert.pem key.pem  TLS identity (-tls/-public) — losing these changes the fingerprint every client pinned
+  relay.id relay.secret  written by `bch relay init`; the secret authenticates this hub to its relay
 ```
 Back up the directory as a whole. `state.json` is rewritten atomically (temp file +
 rename), so a copy is always a consistent snapshot. The hub also saves on Ctrl-C.

@@ -145,7 +145,7 @@ bch://join?c=K7QM-2XPWD&fp=DC:CB:53:…&a=192.168.1.20:7777&a=[2a02:…]:7777&a=
 Built in 5.0: `c`, `fp` and `a`, in that fixed order, with `:` left unescaped so a link
 can be checked by eye. `fp` is present only on a TLS hub and its presence means TLS. The
 hub fills `a` from a new setting, `public_addr` (flag `-public-addr`), followed by its LAN
-addresses; IPv6 and mapped addresses come with 5.1, and `r` with the relay. The client
+addresses; 5.1 added IPv6 and mapped addresses, and `r` with the relay (§15). The client
 races the addresses, starting one every 250 ms, and takes the first TCP connect. `bch
 join LINK`, the setup flow's address field and `/join` all accept a link.
 
@@ -173,12 +173,14 @@ bytes to the hub.
 
 Flow:
 
-1. The hub opens `wss://<relay>/h/<hub-id>/control`, authenticating with an HMAC of a
-   timestamp under a shared relay secret. The secret is set with `wrangler secret put
-   BCH_RELAY_SECRET` and given to the hub with `bch serve -relay-secret-file PATH`.
+1. The hub opens `wss://<relay>/h/<hub-id>/control`, authenticating with an HMAC of the
+   hub id, path and a timestamp under that hub's relay secret. `bch relay init` writes
+   the id and secret; the secret is set on the Worker with `wrangler secret put
+   RELAY_SECRET_<hub-id>`, and the hub is started with `bch serve -relay wss://<relay>`.
 2. A client opens `wss://<relay>/h/<hub-id>/c`. No relay-level auth: the client proves
    nothing to the relay, and the relay learns nothing from the client.
-3. The Durable Object sends `incoming <stream-id>` on the control socket. The hub opens
+3. The Durable Object sends the text message `{"t":"incoming","id":"<stream-id>","svc":"chat"}`
+   (`svc` is `chat` or `file`) on the control socket. The hub opens
    `wss://<relay>/h/<hub-id>/s/<stream-id>` (same HMAC). The object pipes the two sockets.
 4. Inside the pipe the client runs the normal TLS handshake against the hub, with the
    fingerprint pinned. The relay sees ciphertext and timing only.
@@ -767,6 +769,42 @@ Done when: two laptops on different networks (one on a phone hotspot) connect th
 each layer in turn with the others blocked; a test drives a hub through a fake relay and
 asserts the relay saw only TLS records; the relay README states the measured daily
 request use for a ten-person test group.
+
+Status: built 2026-12-04, not complete. The first Done-when has not been run: no real
+router, no Cloudflare deployment, no second network. The Go hub and client have not been
+run against the Worker, only against a stand-in relay. The fake-relay test exists
+(`relay_test.go`). The relay README gives an estimate of daily use, not a measurement.
+
+5.1 built differences:
+
+- **Relayed limits.** The hub sees no client address behind the relay, so all relayed
+  connections share one pool named `relay`: 4× the per-address connection rate (80/min,
+  burst 40), 2× each per-address login limit (40 failed logins/min, 10 sign-ups/min) and
+  64 open connections. Someone flooding the relay can lock other relayed users out.
+- **`ok.addrs` and `ok.relay`.** Over TLS, a client that lists cap `relay` is told the
+  hub's addresses and relay URL at every hello, and keeps them. The hub lists the cap
+  only while it uses a relay.
+- **Record batching.** A relay bills by the message. The TLS records of one write go in
+  one message, dynamic record sizing is off, and files are copied in 60 KiB pieces
+  (§3.4 said 64 KiB chunks).
+- **Path race.** The last good address is the first runner in the race, not tried alone.
+  LAN discovery is not part of the race (§3.1 layer 1): it is used in setup only.
+- **No HTTP proxy.** The client and hub dial the relay directly and ignore
+  `HTTPS_PROXY`; a network that only allows a proxy cannot use it.
+- **Idle relayed sessions** are closed by the hub after 12 hours without a line.
+- **Dead relayed hub.** On a relayed connection silent for 2 minutes, `bch` sends
+  `{"t":"ping"}` and drops the connection if nothing arrives within 30 s. No new frame or
+  cap. The 12-hour close stays: a client that only receives sends nothing.
+- **Relayed logins** have their own per-username failed-login counter, so a name gets
+  2 × `login_rate` guesses a minute in total.
+- **Port mapping** needs TLS, whatever the setting says. Outside ports must equal the
+  hub's own (the client derives the file port as chat port + 1), otherwise the mapping is
+  removed. A private or carrier-NAT outside address is not advertised. A permanent UPnP
+  lease is not renewed. Failures retry from 1 minute up to 1 hour. `-portmap` is a serve
+  flag as well as a setting. The result is printed after the banner, because the hub does
+  not wait for the router.
+- **IPv6** addresses are listed (two at most) but no firewall hole is opened for them,
+  and temporary addresses are not told apart from stable ones.
 
 **Phase 5.2: archive, DMs, typing, `/me` (Go).**
 The archive format with a spec in PROTOCOL.md's appendix; archive-backed scrollback,

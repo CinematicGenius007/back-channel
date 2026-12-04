@@ -163,7 +163,11 @@ func (h *hub) cmdDMLink(s *session, m Msg) Msg {
 	now := nowMs()
 	h.st.DMLinks[dmLinkKey(code)] = &DMLink{UserID: s.user.ID, Created: now, Expires: now + dmLinkLife}
 	h.save()
-	link := joinLink{Kind: kindDM, Code: code, FP: h.fp, Addrs: h.inviteAddrs()}.String()
+	jl := joinLink{Kind: kindDM, Code: code, FP: h.fp, Addrs: h.inviteAddrs()}
+	if h.relay != nil {
+		jl.Relay = h.relay.url()
+	}
+	link := jl.String()
 	return Msg{T: "res", RID: m.RID, OK: true, Link: link, Lines: []string{
 		"DM link (works once, expires in 24h):",
 		"  " + link,

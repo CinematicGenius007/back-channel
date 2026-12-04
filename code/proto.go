@@ -69,6 +69,10 @@ type Msg struct {
 	Lines []string          `json:"lines,omitempty"` // res: tabular output
 	Link  string            `json:"link,omitempty"`  // res to invite: bch://join link · res to dmlink: bch://dm link
 
+	// ok, to a client that listed cap relay, over TLS only: other ways to reach this hub
+	Addrs []string `json:"addrs,omitempty"` // HOST:PORT candidates, as in invite links
+	Relay string   `json:"relay,omitempty"` // wss://HOST/h/<hub id>
+
 	// capabilities (v3): hello lists what the client understands, ok what the hub supports
 	Caps []string `json:"caps,omitempty"`
 	// ok and policy (v3): the hub's typing setting is off, whatever the person chose
@@ -83,13 +87,15 @@ const (
 	capTyping = "typing" // typing frames (typing.go)
 	capPrefs  = "prefs"  // cmd prefs, prefs push frames (prefs.go)
 	capMe     = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
+	capRelay  = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
 )
 
-// hubCaps is what this hub announces. Later features append to it.
+// hubCaps is what every hub announces. Later features append to it. capRelay is added
+// per hub, when it has a relay.
 var hubCaps = []string{capDM, capTyping, capPrefs, capMe}
 
 // clientCaps is what this client announces in hello.
-var clientCaps = []string{capDM, capTyping, capPrefs, capMe}
+var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay}
 
 func hasCap(caps []string, c string) bool {
 	for _, x := range caps {

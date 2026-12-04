@@ -771,7 +771,9 @@ func (h *hub) restoreHTTP(conn net.Conn, req *httpReq, u *User, guest bool) {
 	defer os.Remove(tmp)
 	conn.SetReadDeadline(time.Now().Add(time.Duration(10+req.length/(256<<10)) * time.Second))
 	n, err := io.Copy(f, req.body)
-	f.Close()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil || n != req.length {
 		writeText(conn, 500, "upload incomplete\n")
 		return
@@ -836,7 +838,9 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 	var skipped []string
 	var msgs []Msg
 	if f := entries["messages.jsonl"]; f != nil {
-		if rc, err := f.Open(); err == nil {
+		if rc, err := f.Open(); err != nil {
+			skipped = append(skipped, "all messages (messages.jsonl is unreadable)")
+		} else {
 			lr := &io.LimitedReader{R: rc, N: budget + 1}
 			sc := bufio.NewScanner(lr) // line by line: the entry can be large
 			sc.Buffer(make([]byte, 64<<10), 16<<20)
@@ -855,8 +859,9 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 	}
 	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
 	var files []exportFile
-	if b, err := read("files.json"); err == nil {
-		json.Unmarshal(b, &files)
+	if b, err := read("files.json"); err != nil || json.Unmarshal(b, &files) != nil {
+		files = nil
+		skipped = append(skipped, "all files (files.json is missing or damaged)")
 	}
 
 	h.mu.Lock()
@@ -894,7 +899,9 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 		hs := sha256.New()
 		n, err := io.Copy(io.MultiWriter(out, hs), io.LimitReader(rc, budget+1))
 		rc.Close()
-		out.Close()
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
 		budget -= n
 		if err != nil || budget < 0 || hex.EncodeToString(hs.Sum(nil)) != fm.Sha {
 			os.Remove(dst)

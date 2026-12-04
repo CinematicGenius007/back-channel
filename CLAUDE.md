@@ -26,7 +26,7 @@ CLIPBOARD.md     clipboard sync: behaviour, guarantees, platform notes
 ENCRYPTION.md    end-to-end encrypted channels: design, key exchange, threat model
 WINDOWS-SETUP.md Windows client install
 PHASE2-DESIGN.md the design spec; §15 = what the built code does differently and why
-PLAN.md          Phase 5 onwards: decisions, architecture, phases (5.0 and 5.2 built)
+PLAN.md          Phase 5 onwards: decisions, architecture, phases (5.0, 5.2 built; 5.1 built, not verified on real networks)
 ROADMAP.md       shipped / next / planned; mirrored by the `roadmap` array in site/src/pages/index.astro
 CONTRIBUTING.md  checks, docs rules, the release process
 docs/prompts/    LLM setup prompts: install-macos, install-windows, run-a-hub, join-from-invite
@@ -94,6 +94,15 @@ delete, `/admin restore`. Encrypted local archive, offline start, `/find all`,
 ceiling. The client subscribes from the newest id it has received or archived (0 when it has
 neither), so a new device gets the hub's replay.
 
+**Phase 5.1, Go side (2026-12-04): relay connectivity, built; the phase is not complete.**
+`bch relay init`, `serve -relay`, `r=` in invite links, `ok.addrs`/`ok.relay` (cap
+`relay`), the client's path race and labels. Relayed connections have no client IP, so
+they share one limit pool (PUBLIC-SERVER.md §8). The tests use a stand-in relay on
+loopback (`relay_test.go`); it has not been run against Cloudflare or the Worker. Port
+mapping is wired in (`portmap=on|off`, `-portmap`; default on with `-public`, needs TLS),
+tested against fake gateways only, never a real router. PLAN.md §15 ("5.1 built
+differences") records what differs from the plan.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
@@ -104,6 +113,12 @@ neither), so a new device gets the hub's replay.
   real keychain; `extraKeyStores` takes an in-memory store.
 - **New passwords go through `passwordProblem`** (`passwords.go`) wherever they are set:
   sign-up, `passwd`, `useradd`, `usermod pass=`, and the setup form.
+- **Nothing is sent before the pin check.** A client dials a learned address or a relay
+  only with a pinned fingerprint, and the winner is the first completed handshake, not the
+  first TCP connect (`transport.go`).
+- **The relay secret lives only in its file.** `state.json` holds the path. It is never
+  logged or shown. Relayed connections have the address `relay`; any new per-IP limit
+  must give that pool its size with `relayShare`.
 - **Stay stdlib-only.** Adding a module dependency is a design change; ask first. E2E
   crypto stayed inside this rule: `crypto/ecdh` (X25519, Go 1.20+) and `crypto/aes` +
   `crypto/cipher` (AES-256-GCM) cover it without `golang.org/x/crypto`.
@@ -196,7 +211,11 @@ neither), so a new device gets the hub's replay.
 | `prefs.go` | profile sync, both sides: splitting, limits, device overrides, legacy migration, `bch config` |
 | `account.go`, `account_client.go` | `/me`, signed export, delete, `/restore` (hub); `/me` flows and `/admin restore` upload (client) |
 | `archive.go`, `archive_client.go` | encrypted record files and index; what is archived, `sub` position and held e2e messages, offline start, `/archive`, `/export`, `/find all` |
-| `joinlink.go` | `bch://join` and `bch://dm` links: encode, parse, `pickAddr` address race, `applyJoinLink`, the hub's `inviteAddrs` |
+| `joinlink.go` | `bch://join` and `bch://dm` links: encode, parse (`r=` needs `fp=`), `applyJoinLink`, `pickAddr` (plaintext links only), the hub's `inviteAddrs` |
+| `relay.go` | hub side of the relay: `bch relay init`, relay URL rules, HMAC auth, control socket with keepalive and backoff, streams handed to `handleConn`/`handleHTTP`, the shared `relay` limit pool |
+| `portmap*.go` | PCP, NAT-PMP and UPnP-IGD clients, default-gateway lookup, global IPv6 discovery; `portmap_hub.go` is the hub's mapper (renewal, retry, unmap, `portmap` setting). Test hubs have no mapper (`h.pm == nil`), so tests never ask a real router |
+| `transport.go` | client paths: candidate order, the 250 ms race won by a pinned TLS handshake (`raceRoutes`), `dial`, learned routes (`ok.addrs`/`ok.relay`), path labels |
+| `ws.go` | minimal RFC 6455 client; a `wsConn` is a `net.Conn` carrying binary messages |
 | `e2e.go` | the crypto primitives: X25519 device keys, AES-256-GCM seal/open, key wrap/unwrap, fingerprints — stateless, hub- and client-agnostic |
 | `e2e_client.go` | client-side orchestration: device key persistence, `chanKey`/`storeChanKey`, `maybeRequestKey`, `onKeyReq`/`onKeyShare`, encrypt-for-send, rotate/reshare, `/e2e` and `/verify` command bodies |
 | `client.go` | flags/config, pre-TUI login, connect loop, events, per-channel state (`chanState` carries `e2e`/`epoch`/`pendingEnc` alongside the self-destruct `expire`), `renderMsg` (decrypts when needed, used both live and to flush held-back e2e messages) |
@@ -237,7 +256,7 @@ Open questions to settle before building:
 It depends on a client-side message archive, which does not exist today: clients hold
 history in memory only.
 
-**Phase 5 onwards is planned in PLAN.md** (written 2026-12-04; 5.0 and 5.2 built, the rest not).
+**Phase 5 onwards is planned in PLAN.md** (written 2026-12-04; 5.0 and 5.2 built, 5.1 built but not verified on real networks, the rest not).
 Read it before starting any of it. Decisions the owner made that the plan rests on:
 - **Hybrid.** The hub and the TUI stay Go, stdlib only, in `code/`. New graphical clients
   are Rust: `bch-core` plus a Tauri 2 desktop app in `client/`, with crates allowed there

@@ -34,6 +34,11 @@ type Config struct {
 	TLS     bool   `json:"tls,omitempty"`
 	FP      string `json:"fingerprint,omitempty"` // pinned hub certificate (SHA-256)
 
+	// Other ways to a pinned hub, from the invite link and then from the hub (transport.go).
+	HubAddrs []string `json:"hub_addrs,omitempty"` // HOST:PORT candidates
+	Relay    string   `json:"relay,omitempty"`     // wss://HOST/h/<hub id>
+	LastPath string   `json:"last_path,omitempty"` // the address or relay URL that worked last
+
 	E2EPriv string                       `json:"-"`                 // this device's X25519 identity (base64) — secrets.bin
 	E2EPub  string                       `json:"e2e_pub,omitempty"` // derived public half, cached
 	E2EKeys map[string]map[string]string `json:"-"`                 // keySlot(name, uid) -> epoch (string) -> key (base64) — secrets.bin
@@ -77,6 +82,9 @@ func main() {
 		case "send":
 			runSend(args[1:])
 			return
+		case "relay":
+			runRelayCmd(args[1:])
+			return
 		case "setup":
 			runClient(append([]string{"-setup"}, args[1:]...))
 			return
@@ -116,6 +124,7 @@ func usage() {
   bch serve [-port 7777] [-dir D]            run the hub (accounts, channels, history, files)
   bch serve -public                          hub for the internet: TLS + fingerprint pin + strict limits
   bch serve -reset-owner                     print a new password for the owner account
+  bch relay init [-dir D]                    hub id and secret for your own relay (then: serve -relay wss://…)
   bch                                        open the app (first run: setup — hub, device, account, look)
   bch setup                                  go through setup again
   bch -classic                               the line-mode interface instead of the full-screen one

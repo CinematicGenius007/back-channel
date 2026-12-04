@@ -12,6 +12,8 @@ ADMIN-GUIDE.md; this document is about the machine and the network.
 |---|---|
 | Only *your own* devices, anywhere in the world | **Tailscale** (or any WireGuard/ZeroTier overlay). Install on each device, use the hub's `100.x.y.z` IP. Zero exposure to the internet, encrypted, no port forwarding. `-tls` not needed. |
 | A group of people, permanent | **VPS + `bch serve -public`** — this document. |
+| A hub at home behind a router that supports port mapping | `bch serve -public`: the hub asks the router for the two ports (§9). |
+| A hub at home or work behind a router you can't open | **Your own relay** on Cloudflare's free plan (§8). |
 | One-off session with someone | `cloudflared`/`ngrok` TCP tunnels. Fiddly (two ports, hostnames change each run). |
 
 ## 1. Security model — read this first
@@ -102,7 +104,10 @@ sudo systemctl enable --now backchannel
 sudo systemctl status backchannel        # running?
 sudo journalctl -u backchannel -f        # live log
 ```
-`KillSignal=SIGINT` matters: the hub saves state cleanly on Ctrl-C/SIGINT.
+The hub saves its state and removes any router mappings (§9) on SIGINT and on SIGTERM, so
+`KillSignal=SIGINT` is not required. A VPS with a public address has no router to ask:
+add `-portmap off` to `ExecStart` once, or the hub keeps retrying and `/admin status`
+shows the failure.
 
 **Firewall** — open only the two TCP ports (discovery UDP 7779 is LAN-only and should stay closed):
 ```sh
@@ -134,6 +139,7 @@ sudo -u bch BCH_DIR=/var/lib/backchannel bch serve -reset-owner    # while stopp
   audit.jsonl       who did what
   files/            uploads (+ .sha256 sidecars used for dedup)
   cert.pem key.pem  the TLS identity — back these up; losing them changes the fingerprint
+  relay.id relay.secret  with a relay (§8): this hub's id and secret
 ```
 
 ## 3. Distributing access
@@ -174,7 +180,7 @@ at startup with the matching flag.
 | `upload_rate` | 12/min | "send 1000 files" scripts |
 | `max_uploads` | 2 concurrent | holding slots open |
 | `conn_rate` | 20/min per IP | brute force, reconnect storms |
-| `login_rate` | 5 failed/min per username | password guessing across IPs |
+| `login_rate` | 5 failed/min per username (counted apart for the relay, §8) | password guessing across IPs |
 | `invite_rate` | 10/hour per user | invite spraying |
 | dedup | always | "the same file 1000 times" — stored once, then rate-limited |
 
@@ -205,7 +211,9 @@ stop the hub if you need a point-in-time-consistent backup of the whole director
 fingerprint change and must re-pin.
 
 **Reinstall / new certificate:** tell users the new fingerprint; they reconnect with
-`-fingerprint NEW` (the error they see tells them exactly this).
+`-fingerprint NEW` (the error they see tells them this). Changing an existing pin drops the
+saved sign-in, so they log in again: a session is never sent to a certificate other than
+the one it was issued under.
 
 **Upgrade:** replace the binary, `systemctl restart backchannel`. Clients reconnect within
 seconds and replay anything they missed. Sessions survive restarts.
@@ -215,8 +223,8 @@ counts; `/admin stats` inside the app has the rest.
 
 ## 6. Home hosting instead of a VPS
 
-Possible: `bch serve -public` on the Mac, forward TCP 7777–7778 on your router, use a
-dynamic-DNS name. Same security properties. The trade-offs: your home IP takes inbound
+Possible: `bch serve -public` on the Mac. It asks the router to forward TCP 7777–7778
+itself (§9); if the router refuses, forward them by hand, and use a dynamic-DNS name. Same security properties. The trade-offs: your home IP takes inbound
 traffic from whoever has the address, your upload bandwidth becomes the hub's download
 bandwidth for everyone, and it's down when the Mac sleeps. Fine for a few trusted people;
 a VPS is better for anything larger.
@@ -236,4 +244,158 @@ a VPS is better for anything larger.
 | Malicious file names (`../../etc/passwd`) | names sanitized to a basename; files stored under a random id |
 | Enumerating channels or users | identical errors for "doesn't exist" and "not yours"; no directory; unguessable invite codes |
 | One member misbehaving | kick / ban / mute per channel; hub-wide ban; audit log |
+| Hostile or compromised relay (§8) | it carries TLS it cannot read; a client checks the pinned certificate before sending anything. It can still delay or drop traffic, and sees timing, sizes and addresses |
+| Abuse through the relay | one shared limit pool for relayed connections, separate from every direct address; a cap on open streams (§8). **Not covered:** someone who knows the hub id can keep all 64 streams busy (§8) |
+| A hub opened to the internet by mistake | port mapping (§9) is off without `-public` unless the owner turns it on, and refused without TLS |
+| A hostile machine on the hub's LAN posing as the router | mapping replies are accepted only from the default gateway's address; a router that lies about its outside address only puts a dead entry in invite links, which the fingerprint check rejects |
 | Hub operator reading messages | **not covered** — inherent to a relay with server-side history |
+
+## 8. The relay: a hub behind a router you cannot open
+
+The hub keeps one outbound connection to a small Cloudflare Worker that you deploy to
+your own account (the code and deployment steps are in `relay/`). A client that cannot
+reach the hub's addresses connects to the Worker, and the Worker pipes its bytes to the
+hub. Nobody opens a port. The relay is not a VPN and not a second server: accounts,
+history and files stay on the hub.
+
+**Set up.** On the hub machine:
+
+```sh
+bch relay init                 # add -dir D if the hub uses one
+```
+It creates a hub id and a random secret in `<hub dir>/relay.secret` (mode 0600), and
+prints the two steps with your values filled in:
+
+```sh
+wrangler secret put RELAY_SECRET_<hub id> < /path/to/relay.secret     # in relay/
+bch serve -public -relay wss://YOUR-WORKER.workers.dev
+```
+
+| flag | |
+|---|---|
+| `-relay URL` | the Worker's address, `wss://HOST` with no path. Saved. `-relay off` stops using it. `ws://` is accepted for the same machine only (testing) |
+| `-relay-secret-file PATH` | the secret file, when it is not `<hub dir>/relay.secret`. The path is saved; the secret is never copied into `state.json` or printed |
+
+The relay needs TLS on the hub (`-tls` or `-public`). Without it the hub starts, does not
+connect to the relay, and says why. The banner and `/admin status` show the state: `connected`,
+`down: <reason>`, or `NOT RUNNING — <reason>`. A 401 means the Worker has a different
+secret for this hub id, or the hub's clock is wrong.
+
+One Worker can serve several hubs. Run `bch relay init` once for each and set one
+`RELAY_SECRET_<hub id>` per hub. `bch relay init -force` makes a new id and secret; old
+invite links then point at the old id, and devices learn the new one the next time they
+connect directly.
+
+**What people do.** Nothing. Invite links made while the relay runs include it. Devices
+that were already set up learn it from the hub the next time they connect (PROTOCOL.md
+§1.1), so connect each one once by a direct path before relying on the relay, or send it
+a new link. The status bar and `/me` show the path in use: `lan`, `direct`, `relay` or
+`tailscale` (an address in Tailscale's ranges).
+
+A client tries direct addresses first and the relay alongside them, and keeps whichever
+completes the pinned TLS handshake first. It does not probe in the background: a device
+that connected through the relay stays on it until it reconnects. While you are on
+another network, a LAN address in your saved list may belong to someone else's machine;
+it receives a TLS handshake and nothing else. Its certificate is not reported as a
+changed hub certificate: only the configured hub address and the relay can raise that
+warning.
+
+**What the relay sees.** TLS records: when, how much, and the IP addresses of the hub and
+of clients. It also learns the hub id. It does not see passwords, tokens, messages, file
+names or file contents, and it cannot impersonate the hub, because clients pin the hub's
+certificate.
+
+**Limits.** The hub cannot see a relayed client's IP address, so all relayed connections
+share one pool, recorded as `relay` in the audit log and `/sessions`:
+
+| | direct, per IP | relayed, all together |
+|---|---|---|
+| new connections (`conn_rate`) | 20/min, burst 10 | 80/min, burst 40 |
+| failed logins (`login_rate` × 4) | 20/min | 40/min |
+| sign-up attempts (`login_rate`) | 5/min | 10/min |
+| failed logins to one username (`login_rate`) | 5/min, all direct addresses together | 5/min, counted separately |
+| open at once | — | 64 connections |
+
+A username has two failed-login counters, one for direct connections and one for the
+relay, so someone who only has the hub id cannot lock a user out of logging in directly.
+The price is that one password can be guessed at 2 × `login_rate` a minute in total
+instead of `login_rate`. Per-account limits apply as usual. The pool
+means abuse through the relay cannot use up anything a direct or LAN client needs, and
+cannot get more than a few addresses' worth of attempts. The cost: while someone floods
+your relay, other people's new relayed connections and password logins can be refused.
+Sessions already connected stay connected. If that happens, `/admin status` shows how
+many announcements were refused; `bch serve -relay off` closes the door.
+
+**The client end is open.** Opening a stream needs no authentication: the Worker cannot
+check a `bch` password, and the hub only sees the stream after it exists. Anyone who knows
+the hub id, which is in every invite link, can open streams and keep all 64 occupied, so
+that nobody else can connect through the relay while they keep at it. They learn nothing
+and cannot log in without an account: a stream that does not finish the TLS handshake and
+send its login within 10 s (a file request within 15 s) is closed. They can also use up your Cloudflare account's daily
+quota. Direct connections are not affected. To get rid of them, `bch relay init -force`,
+set the new secret, delete the old one (`wrangler secret delete`), and send new links.
+
+**Cost.** The Worker runs on your Cloudflare account; `relay/README.md` has the free
+plan's limits and an estimate of daily use. Files travel in messages of about 60 KiB. A
+device that cannot reach the hub by any path tries the relay at most twice a minute.
+
+**A device that disappears.** If a relayed device loses its network without closing the
+connection, the relay may not notice for a long time. Until the hub or the relay drops
+it, it shows as online and counts toward `conns_per_user` and the 64 open connections.
+The hub ends a relayed connection that has sent nothing for 12 hours. An idle `bch`
+sends a ping every 2 minutes (below), so it stays; one that has only received for 12
+hours without sending anything is dropped and reconnects at once, and others in its
+channels see it leave and join. Direct connections have no such limit (TCP keepalive
+finds a dead one).
+
+**A hub that disappears.** A client's connection to the relay stays up when the hub's
+machine sleeps or loses its network. So a relayed `bch` that has heard nothing for 2
+minutes pings the hub through the relay, and if nothing arrives within 30 s it drops the
+connection and tries all its paths again. Worst case it shows "connected" for about two
+and a half minutes after the hub has gone, and a message typed in that time is lost.
+Each ping and its answer are two messages on your Worker (`relay/README.md`).
+
+## 9. Port mapping and IPv6
+
+**Port mapping** asks the router to forward the hub's chat and file ports (TCP 7777 and
+7778, or `-port` and the one above) to this machine. The hub tries PCP, then NAT-PMP, then
+UPnP-IGD. LAN discovery (UDP 7779) is never mapped.
+
+| | |
+|---|---|
+| default | on with `-public`, off otherwise |
+| set | `bch serve -portmap on\|off`, or `/admin set portmap on\|off` (owner). Either is saved and from then on wins over the `-public` default |
+| needs | TLS on the hub. A plaintext hub is never mapped |
+| result | printed after the banner when the router answers, and in `/admin status`: outside address, ports, protocol and expiry, or why it failed |
+
+> A hub you already run with `-public` at home now asks its router to open both ports at
+> start. Start it with `-portmap off` if you do not want that.
+
+The hub does not wait for the router before accepting connections. It asks for a one-hour
+mapping and renews it at half the lifetime the router granted, at most once a minute. A
+failed request is retried after 1 minute, doubling to 1 hour. On `portmap off`, Ctrl-C or
+SIGTERM it asks the router to remove both mappings and waits a few seconds at most.
+
+- **Same ports or nothing.** Clients take the file port to be the chat port plus one, so
+  the hub asks for its own port numbers outside and removes a mapping the router placed on
+  other ones.
+- **Double NAT and carrier-grade NAT.** If the router's outside address is itself private
+  or in 100.64.0.0/10, the status says so and the address is not put in invite links.
+- **Permanent leases.** Some UPnP routers only make mappings that never expire. The hub
+  accepts one and does not renew it. It is removed on a clean stop. If the hub is killed
+  or loses power the mapping stays on the router; if the router restarts, the mapping is
+  gone until the hub restarts or you set `portmap` off and on.
+- **After a crash**, a PCP router can refuse a new mapping of the same port until the old
+  one expires. The hub then tries the other two protocols.
+
+**IPv6.** A TLS hub that listens on IPv6 puts up to two of the machine's global IPv6
+addresses in invite links and tells connected clients about them. This needs no setting.
+The hub does not open IPv6 firewall holes in the router: many routers block inbound IPv6
+until you allow it. Where the system rotates temporary addresses, a listed one can stop
+working; clients pick up the current list the next time they connect.
+
+**What is not verified.** Port mapping has been tested against stand-in gateways on
+loopback only, never against a real router. The default-gateway lookup on Linux and
+Windows is tested against sample output, not run on those systems. No IPv6 address from a
+link has been connected to from outside the hub's network.
+

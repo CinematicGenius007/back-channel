@@ -232,7 +232,9 @@ A channel admin running `/e2e rotate` closes the gap.
 
 - **Metadata.** Who is in the channel, who is online, message/file sizes and timing are
   all visible to the hub regardless. If the existence of the conversation matters more
-  than its contents, e2e does not hide that.
+  than its contents, e2e does not hide that. A hub that uses a relay (PUBLIC-SERVER.md
+  §8) adds a second observer of timing and sizes. The relay sees only the transport's
+  TLS, so it learns nothing about channels or content, e2e or not.
 - **A compromised device.** If a device is compromised while it holds the key —
   malware, physical access, a person you gave access who turns out not to deserve it —
   everything sent while they had it is exposed to them, going forward until you rotate,

@@ -591,7 +591,7 @@ func (c *client) cycle(d int) {
 
 func (c *client) adminCmd(f []string) {
 	if len(f) == 0 {
-		c.sys("/admin users | useradd NAME [PASS] | ban NAME [days] [reason] | unban NAME | mod NAME key=value… | audit [N] [user=X] [ch=Y] | stats | set [KEY VALUE] | prune | restore FILE")
+		c.sys("/admin users | useradd NAME [PASS] | ban NAME [days] [reason] | unban NAME | mod NAME key=value… | audit [N] [user=X] [ch=Y] | stats (or status) | set [KEY VALUE] | prune | restore FILE")
 		return
 	}
 	sub, rest := f[0], f[1:]
@@ -639,7 +639,7 @@ func (c *client) adminCmd(f []string) {
 			args["n"] = plain[0]
 		}
 		c.cmd("audit", args, nil)
-	case "stats":
+	case "stats", "status":
 		c.cmd("stats", nil, nil)
 	case "set":
 		args := map[string]string{}

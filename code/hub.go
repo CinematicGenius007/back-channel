@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -63,6 +64,16 @@ type hub struct {
 	removed  int       // messages expired since the last compaction
 	lastComp time.Time // last compaction
 
+	// relay (relay.go): nil when none is running; relayOff says why a configured one is not
+	relay    *hubRelay
+	relayOff string
+
+	// direct paths from elsewhere (portmap_hub.go); set before the hub accepts anything.
+	// pm is nil and ipv6Addrs is nil in test hubs, so tests never ask a real router.
+	pm        *portMapper
+	public    bool            // started with -public
+	ipv6Addrs func() []net.IP // global IPv6 addresses; nil unless the hub listens on IPv6
+
 	// transport / limits
 	tlsCfg    *tls.Config
 	fp        string
@@ -86,6 +97,7 @@ type session struct {
 	sessHash string
 	subs     map[int64]bool
 	caps     []string        // capabilities the client listed in hello (v3); nil for v1/v2 clients
+	drop     sync.Once       // closes conn once when the client cannot keep up
 	typed    map[int64]int64 // channel id → when this session's last typing frame was relayed (unix ms)
 	prefsIn  partBuf         // a `prefs set` arriving in parts; touched only by this session's reader
 	closed   bool            // set under h.mu when the session is torn down
@@ -112,6 +124,9 @@ func runHub(args []string) {
 	token := fs.String("token", envOr("BCH_TOKEN", ""), "legacy shared token for guest access (turns guest_access on)")
 	guest := fs.String("guest", "", "guest access: on|off (v1 clients and -token users land in the default channel)")
 	publicAddr := fs.String("public-addr", "", "host[:port] people outside the LAN reach this hub at; put first in invite links")
+	relayFlag := fs.String("relay", "", "wss://HOST of your relay Worker, for people who cannot reach this hub directly (off: stop using it); needs TLS")
+	relaySecret := fs.String("relay-secret-file", "", "file holding this hub's relay secret (default: <dir>/relay.secret, written by bch relay init)")
+	portmap := fs.String("portmap", "", "ask the router to forward the chat and file ports: on|off (default: on with -public, else off); needs TLS")
 	maxMsg := fs.Int("max-msg", 64, "max text message size, KB")
 	maxFile := fs.Int64("max-file", 2048, "max upload size, MB")
 	quota := fs.Int64("quota", 5120, "storage quota per user, MB (0 = unlimited)")
@@ -165,6 +180,27 @@ func runHub(args []string) {
 			S.GuestAccess = *guest == "on"
 		case "public-addr":
 			S.PublicAddr = strings.TrimSpace(*publicAddr)
+		case "relay":
+			if v := strings.TrimSpace(*relayFlag); v == "" || v == "off" {
+				S.RelayURL = ""
+			} else if base, err := relayBase(v); err != nil {
+				log.Fatal("-relay: ", err)
+			} else {
+				S.RelayURL = base
+			}
+		case "portmap":
+			if *portmap != "on" && *portmap != "off" {
+				log.Fatal("-portmap: on or off")
+			}
+			S.PortMap = *portmap
+		case "relay-secret-file":
+			S.RelaySecretFile = ""
+			if v := strings.TrimSpace(*relaySecret); v != "" {
+				if abs, err := filepath.Abs(v); err == nil {
+					v = abs
+				}
+				S.RelaySecretFile = v
+			}
 		}
 	})
 	if S.GuestAccess && S.LegacyToken == "" {
@@ -183,6 +219,7 @@ func runHub(args []string) {
 		h.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
 		h.fp = fp
 	}
+	h.public = *public
 	h.loadMessages()
 	h.indexFiles()
 	h.loadAudit()
@@ -192,17 +229,41 @@ func runHub(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// ":port" listens on IPv6 as well where the system has it. Only then are the
+	// machine's global IPv6 addresses worth telling anyone.
+	if a, ok := ln.Addr().(*net.TCPAddr); ok && a.IP.To4() == nil {
+		h.ipv6Addrs = globalIPv6
+	}
+	h.pm = newPortMapper(*port, portmapOpts{}, func(s string) { fmt.Println("port mapping: " + s) })
 	go h.serveHTTP(*port + 1)
 	go h.serveDiscovery(*port + 2)
 	go h.flusher()
 	go h.janitor()
 
+	if S.RelayURL != "" {
+		err := h.startRelay(S.RelayURL, S.RelaySecretFile, relayOptions{logf: func(s string) { fmt.Println("relay: " + s) }})
+		if err != nil {
+			h.mu.Lock()
+			h.relayOff = err.Error()
+			h.mu.Unlock()
+		} else {
+			select { // so the banner can say whether it worked
+			case <-h.relay.first:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+
 	h.banner(first, ownerPass, *public)
+	h.mu.Lock()
+	h.applyPortmap() // asks in the background; the result is printed when it arrives
+	h.mu.Unlock()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM) // service managers stop with SIGTERM
 	go func() {
 		<-sig
+		h.pm.stop() // remove the router mappings; bounded, and without h.mu
 		h.mu.Lock()
 		h.save()
 		if h.logf != nil {
@@ -245,6 +306,16 @@ func (h *hub) banner(first bool, ownerPass string, public bool) {
 	if S.PublicAddr != "" {
 		fmt.Printf("  public address (first in invite links): %s\n", S.PublicAddr)
 	}
+	if line := h.relayLine(); line != "" {
+		fmt.Println("  " + line)
+	}
+	if h.portmapWanted() {
+		if h.tlsCfg == nil {
+			fmt.Println("  " + h.portmapLine())
+		} else {
+			fmt.Println("  port mapping: asking the router (the result is printed below)")
+		}
+	}
 	if first {
 		fmt.Printf("\n  ★ owner account created —  username: owner   password: %s\n", ownerPass)
 		fmt.Printf("    (shown once; change it with /passwd inside the app; recover with `%s serve -reset-owner`)\n", binName)
@@ -286,8 +357,23 @@ func remoteIP(c net.Conn) string {
 	return host
 }
 
+// relayLine describes the relay for the banner and `cmd stats`; "" when none is set up.
+// Caller holds h.mu, or is still the only goroutine using the settings.
+func (h *hub) relayLine() string {
+	switch {
+	case h.relay != nil:
+		return "relay: " + h.relay.status()
+	case h.relayOff != "":
+		return "relay: NOT RUNNING — " + h.relayOff
+	}
+	return ""
+}
+
 // connAllow charges n connection tokens for an IP against the live conn_rate setting.
 func (h *hub) connAllow(ip string, n float64) bool {
+	if ip == relayIP {
+		return true // charged when the relay announced the connection (hubRelay.admit)
+	}
 	h.mu.Lock()
 	rate := h.lim().ConnRate
 	h.mu.Unlock()
@@ -308,7 +394,8 @@ func (s *session) push(m Msg) {
 	select {
 	case s.out <- b:
 	default:
-		s.conn.Close()
+		// Not here: closing a TLS connection writes to it, and h.mu is held.
+		s.drop.Do(func() { go s.conn.Close() })
 	}
 }
 
@@ -452,13 +539,39 @@ func (h *hub) handleConn(conn net.Conn) {
 			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label})
 		}
 	} else {
-		s.push(Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession,
+		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession,
 			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
-			TypingOff: h.st.Settings.NoTyping})
+			TypingOff: h.st.Settings.NoTyping}
+		// Where else this hub can be reached, so a device that paired on the LAN still
+		// finds it from elsewhere. Only inside TLS, where the client can check the pin of
+		// whatever it later reaches there.
+		if h.tlsCfg != nil && s.has(capRelay) {
+			ok.Addrs = h.inviteAddrs()
+			if h.relay != nil {
+				ok.Relay = h.relay.url()
+				ok.Caps = append(append([]string(nil), hubCaps...), capRelay)
+			}
+		}
+		s.push(ok)
 	}
 	h.mu.Unlock()
 
-	for sc.Scan() {
+	// A relayed client that vanishes without closing is not noticed by the relay for a
+	// long time, and holds one of its stream slots. So a relayed session that has sent
+	// nothing for a long while is ended; a live client just connects again. The wait stays
+	// long because a live client may send nothing for hours: bch pings only when it has
+	// heard nothing (watchPeer), not while frames keep arriving.
+	var idle time.Duration
+	if rt, ok := conn.(*relayTLS); ok {
+		idle = rt.idle
+	}
+	for {
+		if idle > 0 {
+			conn.SetReadDeadline(time.Now().Add(idle))
+		}
+		if !sc.Scan() {
+			break
+		}
 		var m Msg
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			continue
@@ -578,7 +691,8 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many attempts — wait a minute")
 		}
-		h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
+		n := relayShare(ip, relayLoginShare)
+		h.loginLim.allowRate(key, n*L.LoginRate/60, n*L.LoginRate, 1)
 		h.mu.Unlock()
 		ph := hashPassword(a.Pass) // slow; outside the lock
 		h.mu.Lock()
@@ -629,7 +743,14 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		// guessing one account's password, the second stops one address from trying a
 		// few passwords against many names. An address gets four times a name's budget,
 		// so a household behind one NAT is not locked out by one person's typos.
+		// Relayed attempts count in a per-name bucket of their own. Anyone with the hub id
+		// can make them without an address to hold them to, so a shared bucket would let
+		// them lock a user out of direct login too. A name therefore gets at most
+		// 2 × login_rate guesses: login_rate direct and login_rate over the relay.
 		key, ipKey := "login:"+name, "loginip:"+ip
+		if ip == relayIP {
+			key = "relaylogin:" + name
+		}
 		if h.loginLim.exhausted(key) || h.loginLim.exhausted(ipKey) {
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many login attempts — wait a minute")
@@ -675,7 +796,8 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		defer h.mu.Unlock()
 		if !ok {
 			h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
-			h.loginLim.allowRate(ipKey, 4*L.LoginRate/60, 4*L.LoginRate, 1)
+			n := 4 * relayShare(ip, relayLoginShare)
+			h.loginLim.allowRate(ipKey, n*L.LoginRate/60, n*L.LoginRate, 1)
 			h.audit(nil, "login_fail", name, nil, "from "+ip)
 			return fail(codeAuth, "bad username or password")
 		}

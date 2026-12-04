@@ -28,7 +28,7 @@ authentication; the hub just remembers it against (account, device) so other dev
 find it later.
 
 `v` is 3 for a client that knows this document's §6.2 and sends `caps`; 2 still works
-and is what older clients send. `"caps":["dm","typing","prefs","me"]` lists the optional features the client
+and is what older clients send. `"caps":["dm","typing","prefs","me","relay"]` lists the optional features the client
 handles. The hub keeps each session's list and answers with its own in `ok`. A client
 uses a feature only when the hub listed it, and a hub without `caps` in `ok` has none.
 
@@ -38,6 +38,7 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 | `typing` | typing indicators: the `typing` frame (§3b). The hub sends it only to sessions that listed this cap |
 | `prefs` | profile sync: `cmd prefs` and the `prefs` push (§6.3). The hub pushes only to sessions that listed this cap |
 | `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
+| `relay` | `ok.addrs` and `ok.relay`, the other ways to reach this hub (§1.1). The hub lists the cap only while it uses a relay |
 
 Replies:
 ```jsonc
@@ -55,8 +56,74 @@ Replies:
 Store `session`; never store the password. Sessions are revocable (`/sessions`, `/logout`,
 admin reset) — on `code:"auth"` at hello, forget the session and ask for a login again.
 
+A client that listed `relay` and connected over TLS also gets, whether or not the hub
+uses a relay:
+```jsonc
+"addrs":["hub.example.com:7777","192.168.1.20:7777"],          // as in invite links (§6.1)
+"relay":"wss://bch-relay.example.workers.dev/h/0123456789abcdef" // only while the hub uses a relay
+```
+`addrs` is the list described for `a` in §6.1, at most eight entries; each names the chat
+port, and the file port is that port plus one. The client replaces its saved candidates with these. `relay` absent while `addrs` is
+present means the hub no longer uses one. A hub that sends neither (older, or plain TCP)
+leaves what the client learned from its invite link.
+
 v1 clients receive a v1-shaped `ok` (`{"t":"ok","name":…,"users":[…]}`) after a replay of
 the default channel, and are subscribed to the default channel only.
+
+### 1.1 Paths to the hub, and the relay
+
+**Choosing a path.** A client that has the hub's fingerprint may hold several candidates:
+the last one that worked, LAN addresses, other addresses and a relay URL. It starts them
+in that order, 250 ms apart (the next one at once when one fails), and uses the first
+that **completes a TLS handshake presenting the pinned certificate**. It closes the
+others. Nothing but the handshake is sent before that, so no password or token reaches a
+host that fails the pin. A client without a fingerprint, or on a plain-TCP hub, uses only
+the configured address, and never a relay.
+
+**The relay contract.** A relay is a WebSocket server that pipes bytes between a client
+and a hub that cannot be reached directly. The one `bch` is built for is the Cloudflare
+Worker in `relay/`. TLS runs end to end inside the pipe, between client and hub, exactly
+as over TCP; the relay carries TLS records and cannot read them.
+
+| request | who | |
+|---|---|---|
+| `GET /h/<hubid>/control` | hub, authenticated | held open. The relay sends text `{"t":"incoming","id":"<32 hex>","svc":"chat\|file"}` |
+| `GET /h/<hubid>/c?svc=chat\|file` | client, no authentication | HTTP 503 when the hub has no control socket |
+| `GET /h/<hubid>/s/<id>` | hub, authenticated | the hub's end of the stream announced as `<id>` |
+
+All three are WebSocket upgrades. `<hubid>` is 16 lowercase hex characters.
+
+- `svc=chat` is the JSON-lines service (port 7777 on TCP); `svc=file` is the HTTP file
+  service (port 7778). A client that is on the relay opens `svc=file` streams for files.
+- Stream sockets carry the byte stream in binary messages of at most 256 KiB. Message
+  boundaries mean nothing. A text message on a stream closes it.
+- Hub authentication is two headers: `X-BCH-Time`, unix seconds, and `X-BCH-Auth`, the
+  lowercase hex HMAC-SHA256 of `"<hubid>\n<url path>\n<time>"`. The key is the bytes of
+  the hub's relay secret as written in its secret file, surrounding white space removed.
+- Control keepalive: the hub sends the text `ping` every 30 s and expects `pong`. Silence
+  for about a minute closes the socket. The hub reconnects with a doubling, jittered delay
+  capped at one minute.
+- The hub ignores an announcement whose `id` is not 32 lowercase hex characters or whose
+  `svc` is neither `chat` nor `file`.
+
+**A hub that disappears.** The relay does not tell a client that the hub has gone silent,
+and a WebSocket ping is answered by the relay, not the hub. On a relayed chat connection
+that has delivered nothing for 2 minutes, `bch` sends `{"t":"ping"}`; the hub answers
+`{"t":"pong"}` (every hub version does). If no frame at all arrives within 30 s, `bch`
+closes the connection and tries every path again. It sends no such ping while frames are
+arriving, or on a direct connection. File requests have no such check.
+
+**Idle relayed sessions.** The hub closes a relayed chat connection that has sent no
+line for 12 hours, because a client that vanished silently would otherwise hold a stream
+for as long as the relay takes to notice. A client reconnects as after any drop, or can
+send `{"t":"ping"}` to stay. An idle `bch` stays connected through its ping above; one
+that has only received frames, and sent nothing, for 12 hours is closed and reconnects.
+Direct connections have no idle limit.
+
+**Message sizes.** Relays bill by the message. `bch` and its hub send the TLS records of
+one write together and copy files in 60 KiB pieces, so a 100 MB file is about 1,700
+messages. An implementation that sends one record per message works, at about four times
+the count.
 
 ## 2. Channels: subscribe, replay, presence
 
@@ -223,6 +290,12 @@ its fingerprint instead of trusting a CA).
 | 413 | file too large for this channel, or storage quota exceeded · `/restore`: zip over 4 × `max_file_mb` |
 | 429 | upload rate or concurrent-upload limit |
 
+**Lengths are exact.** Every request with a body and every reply carries `Content-Length`.
+A body that ends before that many bytes is a failure, never a short file: the hub discards
+a cut-off upload or restore, and `bch` removes a cut-off download and refuses a reply with
+no `Content-Length`. Check it in your own client too: a relayed stream (§1.1) can end
+without any transport error.
+
 After a successful upload the hub broadcasts to the channel:
 ```jsonc
 ← {"t":"file","ch":"design","id":1303,"ts":…,"from":"alice","device":"mac","name":"spec.pdf","size":1234,"fid":"a3b1…","sha256":"…"}
@@ -292,17 +365,19 @@ be one repeated character. A refusal is `code:"badarg"` with a `text` that says 
 The `res` to `invite` has a `link` field alongside `text`:
 ```jsonc
 ← {"t":"res","rid":"c4","ok":true,"lines":["invite code:  k7Qz-9mPd2   (#ops · …)", "…"],
-   "link":"bch://join?c=k7Qz-9mPd2&fp=DC:CB:53:…&a=hub.example.com:7777&a=192.168.1.20:7777"}
+   "link":"bch://join?c=k7Qz-9mPd2&fp=DC:CB:53:…&a=hub.example.com:7777&a=192.168.1.20:7777&r=wss://bch-relay.example.workers.dev/h/0123456789abcdef"}
 ```
 
 | parameter | meaning |
 |---|---|
 | `c` | the invite code |
 | `fp` | SHA-256 fingerprint of the hub's TLS certificate. Present only on a TLS hub; its presence means "connect with TLS and pin this" |
-| `a` | an address, `HOST:PORT`. Repeated. The hub's `public_addr` setting comes first, then its LAN addresses |
+| `a` | an address, `HOST:PORT` (an IPv6 literal in brackets, which are percent-encoded). Repeated, at most eight: the hub's `public_addr` setting, the router-mapped address, LAN addresses, then up to two global IPv6 addresses. The mapped and IPv6 ones come from a TLS hub only. The file port is `PORT+1` |
+| `r` | the hub's relay URL, `wss://HOST/h/<hub id>` (§1.1). Present only while the hub uses a relay. A link with `r` and no `fp` is refused |
 
 Parameters are always written in that order. Clients ignore parameters they don't know.
-A client tries every `a` concurrently, starting one every 250 ms, and uses the first that
+With `fp`, a client picks a path as in §1.1, over every `a` and `r`. Without it (a
+plain-TCP hub) it tries every `a`, starting one every 250 ms, and uses the first that
 completes a TCP connect.
 
 ### 6.2 Direct messages
@@ -344,8 +419,10 @@ A DM link connects two people who share no channel:
    "link":"bch://dm?c=Q4TZ-8KD2M&fp=DC:CB:53:…&a=hub.example.com:7777"}
 → {"t":"cmd","rid":"d3","name":"dm","args":{"link":"Q4TZ-8KD2M"}}     // the code, dash optional
 ```
-- The link has the same parameters as an invite link (§6.1) under the path `dm`. Clients
-  send only the code; the hub never sees the rest.
+- The link has the same parameters as an invite link (§6.1), `r` included while the hub
+  uses a relay, under the path `dm`. Clients send only the code; the hub never sees the
+  rest. It is redeemed from a device already signed in to the hub, over whatever path
+  that device is using.
 - Redeeming it records the pair, deletes the link and opens the DM as above. From then on
   either person can `dm` the other by name.
 - A link works once and expires after 24 h. An unknown, used or expired code gets the
@@ -413,7 +490,10 @@ A DM is shown as `@peer`. The client adds lines of its own about how it is conne
    "args":{"token":"<32 hex>","size":"48213"}}
 ```
 The hub builds the zip before it replies. Then `GET /export/<token>` with the same
-account's session returns it as `application/zip`.
+account's session returns it as `application/zip`, `size` bytes long. `bch` keeps the
+download only if its length is `size`, every entry reads back from the zip and
+`account.json`, `messages.jsonl`, `files.json` and `signature` are present; `/me delete`
+goes on to `deleteaccount` only then.
 - The token works once and expires after 10 minutes. A hub restart drops it.
 - It works only for the account that asked. Any other account gets `404 no such export`,
   the same bytes as for an unknown token, and the token stays valid for its owner.
@@ -549,6 +629,9 @@ text**. `nochan` and file `404` follow this rule.
   the last profile it received, if any.
 - A client on a hub without the `me` cap shows only its own connection lines for `/me`,
   and offers no export, delete or restore.
+- A client that does not list `relay` gets no `addrs` or `relay` in `ok` and keeps using
+  the address it was given. A link's `r` is a parameter older clients ignore, so they
+  join by the `a` addresses.
 - Unknown frame types and fields must be ignored, not treated as errors.
 
 ## 10. Appendix: local archive format

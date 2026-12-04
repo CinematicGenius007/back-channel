@@ -4,16 +4,17 @@ package main
 // trust it, so an invite is no longer "a code, plus an address sent separately, plus a
 // fingerprint compared over the phone".
 //
-//	bch://join?c=K7QM-2XPWD&fp=DC:CB:53:…&a=203.0.113.9:7777&a=192.168.1.20:7777
+//	bch://join?c=K7QM-2XPWD&fp=DC:CB:53:…&a=203.0.113.9:7777&a=192.168.1.20:7777&r=wss://r.example.workers.dev/h/0123456789abcdef
 //
 //	c   invite code
 //	fp  the hub's certificate fingerprint; present only on a TLS hub, and its presence
 //	    is what tells the client to use TLS
-//	a   candidate addresses, best first (the hub's public_addr setting, then its LAN
-//	    addresses). Repeated.
+//	a   candidate addresses, best first (see inviteAddrs). Repeated.
+//	r   the hub's address on its relay (relay.go); needs fp, since the pin is what
+//	    makes a relay safe to use
 //
-// Unknown parameters are ignored so later versions (a relay URL, extension transports)
-// can add their own. The link is as sensitive as the invite code inside it.
+// Unknown parameters are ignored so later versions (extension transports) can add
+// their own. The link is as sensitive as the invite code inside it.
 //
 // A DM link has the same parameters under another path:
 //
@@ -27,6 +28,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +39,7 @@ type joinLink struct {
 	Code  string
 	FP    string
 	Addrs []string
+	Relay string // wss://HOST/h/<hub id>
 }
 
 const dmLinkHint = "this is a DM link: open bch, then type /dm LINK"
@@ -49,7 +52,7 @@ func (l joinLink) path() string {
 }
 
 func (l joinLink) String() string {
-	// Encode in a fixed order (c, fp, a…) so links are stable and readable.
+	// Encode in a fixed order (c, fp, a…, r) so links are stable and readable.
 	var b strings.Builder
 	b.WriteString("bch://" + l.path() + "?c=" + linkEscape(l.Code))
 	if l.FP != "" {
@@ -57,6 +60,9 @@ func (l joinLink) String() string {
 	}
 	for _, a := range l.Addrs {
 		b.WriteString("&a=" + linkEscape(a))
+	}
+	if l.Relay != "" {
+		b.WriteString("&r=" + strings.ReplaceAll(linkEscape(l.Relay), "%2F", "/"))
 	}
 	return b.String()
 }
@@ -126,6 +132,14 @@ func parseLink(s string) (joinLink, error) {
 	if len(l.Addrs) == 0 {
 		return joinLink{}, errors.New("the " + what + " link has no hub address (a=)")
 	}
+	if r := strings.TrimSpace(q.Get("r")); r != "" {
+		if l.FP == "" {
+			return joinLink{}, errors.New("the " + what + " link names a relay but no hub fingerprint (fp=); refusing it")
+		}
+		if l.Relay, err = relayHubURL(r); err != nil {
+			return joinLink{}, errors.New("the " + what + " link has a bad relay address (r=): " + err.Error())
+		}
+	}
 	return l, nil
 }
 
@@ -147,7 +161,7 @@ func codeFrom(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// pickAddr dials every candidate, each starting 250 ms after the one before it, and
+// pickAddr is for links to a plaintext hub (pickRoute handles pinned ones). It dials every candidate, each starting 250 ms after the one before it, and
 // returns the first that accepts a TCP connection. Earlier candidates are preferred
 // because they start first. Only reachability is tested here: trust comes from the
 // fingerprint check when the client really connects. If none answers within timeout,
@@ -187,27 +201,65 @@ func pickAddr(addrs []string, timeout time.Duration) (string, bool) {
 // applyJoinLink points cfg at the hub in l. A hub change drops the old session, token
 // and pin, the same as choosing another hub in setup.
 func applyJoinLink(cfg *Config, l joinLink) (reachable bool) {
-	addr, ok := pickAddr(l.Addrs, 3*time.Second)
-	hub := l.hubAddr(addr)
-	if hub != cfg.Hub || cfg.FP != l.FP {
-		cfg.Session, cfg.Token = "", ""
-	}
-	cfg.Hub, cfg.FP, cfg.TLS = hub, l.FP, l.FP != ""
+	addr, last, ok := pickRoute(l)
+	pointAt(cfg, l, addr, last)
 	return ok
 }
 
+// pointAt fills cfg from a link once a route has been picked.
+func pointAt(cfg *Config, l joinLink, addr, last string) {
+	hub := l.hubAddr(addr)
+	if !sameHub(*cfg, hub, l.FP) {
+		cfg.Session, cfg.Token = "", ""
+	}
+	cfg.Hub, cfg.FP, cfg.TLS = hub, l.FP, l.FP != ""
+	cfg.HubAddrs, cfg.Relay, cfg.LastPath = l.Addrs, l.Relay, last
+}
+
+const (
+	maxInviteAddrs = 8 // addresses in one link or `ok.addrs`
+	maxInviteIPv6  = 2 // of which global IPv6
+)
+
 // inviteAddrs lists where this hub can be reached, best first: the public_addr setting
-// (a DNS name or public IP), then each LAN address. Caller holds h.mu.
+// (a DNS name or public IP), the address the router mapped, each LAN address, then
+// global IPv6 addresses. The mapped and IPv6 ones reach the hub from the internet, so
+// only a TLS hub lists them. LAN addresses give way first when there are too many.
+// Caller holds h.mu.
 func (h *hub) inviteAddrs() []string {
 	var out []string
+	add := func(a string) {
+		if a != "" && len(out) < maxInviteAddrs && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	port := strconv.Itoa(h.tcpPort)
 	if pa := strings.TrimSpace(h.st.Settings.PublicAddr); pa != "" {
 		if _, _, err := net.SplitHostPort(pa); err != nil {
-			pa = net.JoinHostPort(strings.Trim(pa, "[]"), strconv.Itoa(h.tcpPort))
+			pa = net.JoinHostPort(strings.Trim(pa, "[]"), port)
 		}
-		out = append(out, pa)
+		add(pa)
+	}
+	var v6 []string
+	if h.tlsCfg != nil {
+		if h.pm != nil {
+			add(h.pm.mapped())
+		}
+		if h.ipv6Addrs != nil {
+			for _, ip := range h.ipv6Addrs() {
+				if len(v6) < maxInviteIPv6 {
+					v6 = append(v6, net.JoinHostPort(ip.String(), port))
+				}
+			}
+		}
 	}
 	for _, ip := range localIPs() {
-		out = append(out, net.JoinHostPort(ip, strconv.Itoa(h.tcpPort)))
+		if len(out) < maxInviteAddrs-len(v6) {
+			add(net.JoinHostPort(ip, port))
+		}
+	}
+	for _, a := range v6 {
+		add(a)
 	}
 	if len(out) == 0 {
 		out = append(out, fmt.Sprintf("127.0.0.1:%d", h.tcpPort))

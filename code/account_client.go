@@ -5,6 +5,7 @@ package main
 // adds only what it alone knows (how this device is connected) and the confirmations.
 
 import (
+	"archive/zip"
 	"fmt"
 	"io"
 	"net"
@@ -66,23 +67,24 @@ func (c *client) connLines() []string {
 			tls += " · pinned " + cfg.FP
 		}
 	}
-	return []string{
+	via := route{addr: c.tcpAddr}
+	if r := c.route.Load(); r != nil {
+		via = *r
+	}
+	label := c.pathName()
+	if label == "" {
+		label = pathLabel(via, nil)
+	}
+	out := []string{
 		"device    " + cfg.Name,
-		"hub       " + c.tcpAddr + " · TLS " + tls + " · path " + connPath(c.tcpAddr),
+		"hub       " + c.tcpAddr + " · TLS " + tls + " · path " + label,
 	}
-}
-
-// connPath says how the connection travels: "LAN" for a private, loopback or link-local
-// address, "direct" for anything else. (A relay path arrives with Phase 5.1.)
-func connPath(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
+	if via.relay {
+		out = append(out, "relay     "+via.addr)
+	} else if via.addr != c.tcpAddr {
+		out = append(out, "address   "+via.addr)
 	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
-		return "LAN"
-	}
-	return "direct"
+	return out
 }
 
 // exportAccount asks the hub for an export and downloads it. then (optional) runs on
@@ -131,7 +133,7 @@ func (c *client) onExported(m Msg) {
 
 // downloadExport fetches GET /export/TOKEN into <dir>/exports/<hub>-<user>-<yyyymmdd>.zip.
 func (c *client) downloadExport(tok, user string, size int64) (string, error) {
-	status, _, body, conn, err := httpDo(c.dial, c.httpAddr, "GET", "/export/"+escape(tok), c.authHeaders(), nil, 0)
+	status, hdr, body, conn, err := httpDo(c.dial, c.httpAddr, "GET", "/export/"+escape(tok), c.authHeaders(), nil, 0)
 	if err != nil {
 		return "", err
 	}
@@ -139,6 +141,10 @@ func (c *client) downloadExport(tok, user string, size int64) (string, error) {
 	if status != 200 {
 		b, _ := io.ReadAll(body)
 		return "", fmt.Errorf("hub: %d %s", status, strings.TrimSpace(string(b)))
+	}
+	// `cmd export` said how big the zip is; the reply has to be that long.
+	if n, err := strconv.ParseInt(hdr["content-length"], 10, 64); err != nil || size <= 0 || n != size {
+		return "", fmt.Errorf("the hub offered %s bytes for an export of %d", orDash(hdr["content-length"]), size)
 	}
 	dir := filepath.Join(c.dir, "exports")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -156,14 +162,51 @@ func (c *client) downloadExport(tok, user string, size int64) (string, error) {
 		return "", err
 	}
 	_, err = io.Copy(f, c.progress(body, size, "downloading your export"))
+	if err == nil {
+		err = f.Sync() // /me delete follows: the export has to be on disk
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = checkExportZip(tmp)
+	}
+	if err == nil {
+		err = os.Rename(tmp, dest)
 	}
 	if err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
-	return dest, os.Rename(tmp, dest)
+	return dest, nil
+}
+
+// checkExportZip reads every entry of a downloaded export, so a damaged one fails its
+// CRC here and not on the day it is needed.
+func checkExportZip(path string) error {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return fmt.Errorf("the download is not a valid zip: %w", err)
+	}
+	defer zr.Close()
+	have := map[string]bool{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err == nil {
+			_, err = io.Copy(io.Discard, rc)
+			rc.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("the download is damaged (%s): %w", f.Name, err)
+		}
+		have[f.Name] = true
+	}
+	for _, n := range []string{"account.json", "messages.jsonl", "files.json", exportSigEntry} {
+		if !have[n] {
+			return fmt.Errorf("the download is not a whole export: %s is missing", n)
+		}
+	}
+	return nil
 }
 
 // deleteAccountFlow is /me delete: type the account name, choose whether to export
@@ -228,7 +271,11 @@ func (c *client) restoreAccount(p string) {
 		return
 	}
 	defer conn.Close()
-	b, _ := io.ReadAll(body)
+	b, err := io.ReadAll(body)
+	if err != nil {
+		say("restore: the hub's reply was cut off (" + err.Error() + "); check whether the account was restored")
+		return
+	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	if status != 200 {
 		say(fmt.Sprintf("✗ restore refused (%d): %s", status, strings.Join(lines, " ")))

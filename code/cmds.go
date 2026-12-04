@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -231,14 +232,21 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		h.audit(s.user, "invite", "", ch, fmt.Sprintf("code %s role=%s uses=%d hours=%d signup=%v", code, role, uses, hours, signup))
 		h.save()
 		desc := fmt.Sprintf("uses: %s · expires: %s · role: %s", plural(uses, "use", "unlimited"), expiry(hours), role)
-		link := joinLink{Code: code, FP: h.fp, Addrs: h.inviteAddrs()}.String()
+		jl := joinLink{Code: code, FP: h.fp, Addrs: h.inviteAddrs()}
+		if h.relay != nil {
+			jl.Relay = h.relay.url()
+		}
+		link := jl.String()
 		lines := []string{"invite code:  " + code + "   (#" + ch.Name + " · " + desc + ")",
 			"  link:            " + link}
 		if signup {
 			lines = append(lines, "  new person:      "+binName+" join '<link>'   (or paste the link into setup)")
 		}
 		lines = append(lines, "  existing member: /join "+code)
-		if S.PublicAddr == "" {
+		switch {
+		case h.relay != nil:
+			lines = append(lines, "  the link includes your relay, so it works from other networks")
+		case S.PublicAddr == "" && !slices.ContainsFunc(jl.Addrs, func(a string) bool { return !privateHost(a) }):
 			lines = append(lines, "  the link holds LAN addresses only; for people elsewhere: /admin set public_addr HOST")
 		}
 		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines, Link: link}
@@ -990,7 +998,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			}
 		}
 		L := h.lim()
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: []string{
+		lines := []string{
 			fmt.Sprintf("uptime %s · %d users (%d banned/disabled) · %d channels · %d DMs · %d connections online",
 				humanDur(time.Since(h.started)), len(h.st.Users), banned, h.channelCount(), len(h.st.Channels)-h.channelCount(), len(h.sessions)),
 			fmt.Sprintf("%d messages in memory · %d files, %s on disk · %d unreferenced files (%s) — /admin prune",
@@ -999,7 +1007,14 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				S.Registration, S.GuestAccess, S.AllowUserChannels, S.DefaultChannel),
 			fmt.Sprintf("limits: msg_rate=%g burst=%g max_msg_kb=%d upload_rate=%g/min max_file_mb=%d quota_mb=%d invite_rate=%g/h login_rate=%g/min conn_rate=%g/min sessions_max=%d conns_per_user=%d max_uploads=%d auto_mute=%d hits→%d min",
 				L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB, L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads, L.AutoMuteHits, L.AutoMuteMin),
-		}}
+		}
+		if line := h.relayLine(); line != "" {
+			lines = append(lines, line)
+		}
+		if line := h.portmapLine(); line != "" {
+			lines = append(lines, line)
+		}
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
 
 	case "prune":
 		if !canServerAct(s.user) {
@@ -1110,7 +1125,7 @@ func (h *hub) settingsLines() []string {
 	return []string{
 		"server settings (/admin set KEY VALUE):",
 		fmt.Sprintf("  registration=%s   allow_user_channels=%v   default_channel=%s   guest_access=%v   legacy_token=%s", S.Registration, S.AllowUserChannels, S.DefaultChannel, S.GuestAccess, S.LegacyToken),
-		fmt.Sprintf("  max_users=%d   max_channels=%d   public_addr=%s   typing=%s", S.MaxUsers, S.MaxChannels, orDash(S.PublicAddr), onOff(!S.NoTyping)),
+		fmt.Sprintf("  max_users=%d   max_channels=%d   public_addr=%s   typing=%s   portmap=%s", S.MaxUsers, S.MaxChannels, orDash(S.PublicAddr), onOff(!S.NoTyping), onOff(h.portmapWanted())),
 		fmt.Sprintf("  msg_rate=%g   msg_burst=%g   max_msg_kb=%d   upload_rate=%g   max_file_mb=%d   quota_mb=%d", L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB),
 		fmt.Sprintf("  invite_rate=%g   login_rate=%g   conn_rate=%g   sessions_max=%d   conns_per_user=%d   max_uploads=%d", L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads),
 		fmt.Sprintf("  auto_mute_hits=%d   auto_mute_min=%d", L.AutoMuteHits, L.AutoMuteMin),
@@ -1179,6 +1194,16 @@ func (h *hub) applySetting(k, v string) string {
 			return "typing: on or off"
 		}
 		S.NoTyping = !b
+	case "portmap":
+		b, ok := onoff()
+		if !ok {
+			return "portmap: on or off"
+		}
+		if b && h.tlsCfg == nil {
+			return "portmap needs TLS on the hub (serve -tls or -public): without it the internet would see passwords and messages"
+		}
+		S.PortMap = onOff(b)
+		h.applyPortmap()
 	case "legacy_token":
 		if v == "new" {
 			v = randHex(6)
