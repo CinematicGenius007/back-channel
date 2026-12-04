@@ -796,7 +796,15 @@ run against the Worker, only against a stand-in relay. The fake-relay test exist
   `{"t":"ping"}` and drops the connection if nothing arrives within 30 s. No new frame or
   cap. The 12-hour close stays: a client that only receives sends nothing.
 - **Relayed logins** have their own per-username failed-login counter, so a name gets
-  2 × `login_rate` guesses a minute in total.
+  2 × `login_rate` guesses a minute in total. The counters (name and address) are
+  charged before the password is checked and refunded on success, so parallel guesses
+  cannot overrun them.
+- **Learned addresses** are not simply replaced by `ok.addrs`: public ones the hub stops
+  listing are kept (at most 4, for 7 days), because a restarted hub does not know its
+  mapped address until the router answers.
+- **Early data on the relay** is capped at 8 messages as well as 64 KiB per stream.
+- **Backpressure.** The relay has none; whether a slow receiver grows its memory is
+  not verified.
 - **Port mapping** needs TLS, whatever the setting says. Outside ports must equal the
   hub's own (the client derives the file port as chat port + 1), otherwise the mapping is
   removed. A private or carrier-NAT outside address is not advertised. A permanent UPnP
@@ -829,7 +837,11 @@ Status: built 2026-12-04. The three Done-when conditions have tests
   `state.json`. An unsigned, edited or other-hub zip restores with reduced trust: plain
   user and member only, no quota or rate settings, no DMs, messages dated at the restore.
   A signed old export still restores roles removed since it was made.
-- **DMs.** `e2e=off` is allowed at creation. A DM's key cannot be rotated.
+- **DMs.** `e2e=off` is allowed at creation. Either member of an e2e DM may rotate its key
+  (`canE2ERotate`); nobody else can.
+- **Key rotation.** `e2erotate` needs channel mod, not channel admin, so a mod's kick or ban
+  rotates the key, and a mod can run `/e2e rotate`. A device that misses two or more
+  rotations does not ask for the keys of the epochs in between (ENCRYPTION.md §5).
 - **Archive layout.** One directory per hub, not per hub, account and device.
   Self-destruct channels are never archived (§6 said "never past their expiry"). The
   format is PROTOCOL.md §10.

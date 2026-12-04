@@ -213,7 +213,7 @@ func pointAt(cfg *Config, l joinLink, addr, last string) {
 		cfg.Session, cfg.Token = "", ""
 	}
 	cfg.Hub, cfg.FP, cfg.TLS = hub, l.FP, l.FP != ""
-	cfg.HubAddrs, cfg.Relay, cfg.LastPath = l.Addrs, l.Relay, last
+	cfg.HubAddrs, cfg.HubKept, cfg.Relay, cfg.LastPath = l.Addrs, nil, l.Relay, last
 }
 
 const (

@@ -751,7 +751,15 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		if ip == relayIP {
 			key = "relaylogin:" + name
 		}
-		if h.loginLim.exhausted(key) || h.loginLim.exhausted(ipKey) {
+		// The token is taken before the password is checked and given back if it was
+		// right, so guesses made at the same time cannot all pass an unspent budget.
+		// Only failures cost anything.
+		n := 4 * relayShare(ip, relayLoginShare)
+		nameOK := h.loginLim.allowRate(key, L.LoginRate/60, max(L.LoginRate, 1), 1)
+		if !nameOK || !h.loginLim.allowRate(ipKey, n*L.LoginRate/60, max(n*L.LoginRate, 1), 1) {
+			if nameOK {
+				h.loginLim.refund(key, 1)
+			}
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many login attempts — wait a minute")
 		}
@@ -795,12 +803,11 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		}
 		defer h.mu.Unlock()
 		if !ok {
-			h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
-			n := 4 * relayShare(ip, relayLoginShare)
-			h.loginLim.allowRate(ipKey, n*L.LoginRate/60, n*L.LoginRate, 1)
 			h.audit(nil, "login_fail", name, nil, "from "+ip)
 			return fail(codeAuth, "bad username or password")
 		}
+		h.loginLim.refund(key, 1)
+		h.loginLim.refund(ipKey, 1)
 		if upgraded != "" {
 			u.Pass = upgraded
 			h.markDirty()

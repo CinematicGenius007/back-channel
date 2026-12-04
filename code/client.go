@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -792,38 +793,80 @@ func (c *client) download(m Msg) (string, error) {
 		if dn, err := decryptText(key, ch.name, m.Epoch, m.Name); err == nil {
 			name = dn
 		}
-		dest := uniquePath(filepath.Join(dir, sanitizeName(name)))
-		if err := saveDownload(dest, bytes.NewReader(plain)); err != nil {
-			return "", err
-		}
-		return dest, nil
+		return saveDownload(filepath.Join(dir, sanitizeName(name)), bytes.NewReader(plain))
 	}
-	dest := uniquePath(filepath.Join(dir, sanitizeName(m.Name)))
-	if err := saveDownload(dest, body); err != nil {
+	return saveDownload(filepath.Join(dir, sanitizeName(m.Name)), body)
+}
+
+// saveDownload writes r to a temporary file beside want, then names it want, or
+// "name (1).ext" and so on if that is taken, and returns the name used. The file
+// appears only if all of r was read and written. Downloads running at once, even of
+// the same name, share no file and replace none.
+func saveDownload(want string, r io.Reader) (string, error) {
+	f, err := createPart(filepath.Dir(want), 0o666)
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_, err = io.Copy(f, r)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	dest := ""
+	if err == nil {
+		dest, err = claimName(tmp, want)
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return "", err
 	}
 	return dest, nil
 }
 
-// saveDownload writes r to dest through dest.part, so dest exists only if all of r was
-// read and written.
-func saveDownload(dest string, r io.Reader) error {
-	tmp := dest + ".part"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
+// createPart makes a new, uniquely named *.part file in dir. The outbox watcher skips
+// such names.
+func createPart(dir string, perm os.FileMode) (f *os.File, err error) {
+	for range 10 {
+		f, err = os.OpenFile(filepath.Join(dir, ".bch-"+randAlnum(12)+".part"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if !errors.Is(err, fs.ErrExist) {
+			break
+		}
 	}
-	_, err = io.Copy(f, r)
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	return f, err
+}
+
+var hardLink = os.Link // tests replace it to stand for a file system without hard links
+
+// claimName gives tmp the name want, or the first free "name (N).ext", without ever
+// replacing a file. A hard link does that in one step. Where there are none (FAT, some
+// network shares), the name is first reserved with an exclusive create and tmp renamed
+// over that empty file.
+func claimName(tmp, want string) (string, error) {
+	ext := filepath.Ext(want)
+	base := strings.TrimSuffix(want, ext)
+	dest := want
+	for i := 1; i <= 10000; i++ {
+		if hardLink(tmp, dest) == nil {
+			os.Remove(tmp)
+			return dest, nil
+		}
+		if _, err := os.Lstat(dest); err != nil { // not taken: no hard links here
+			f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				f.Close()
+				if err := os.Rename(tmp, dest); err != nil {
+					os.Remove(dest)
+					return "", err
+				}
+				return dest, nil
+			}
+			if !errors.Is(err, fs.ErrExist) {
+				return "", err
+			}
+		}
+		dest = fmt.Sprintf("%s (%d)%s", base, i, ext)
 	}
-	if err == nil {
-		err = os.Rename(tmp, dest)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
+	return "", fmt.Errorf("too many files named like %s", filepath.Base(want))
 }
 
 func uniquePath(p string) string {

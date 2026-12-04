@@ -524,8 +524,9 @@ bar shows `🔥 10m` while you are in one. Values: `10m`, `2h`, `7d`, `1w`, `off
 The hub only ever sees ciphertext in a channel created this way — not the messages, not
 the file contents or names, not the key. A newly joined device asks for the key
 automatically and gets it from any other device that's online and already holds it;
-`/e2e status` shows whether yours does. `/e2e rotate` (channel admin+) issues a new key,
-which also happens automatically after a `/kick` or `/ban` by an admin in such a channel. `/verify` lists every
+`/e2e status` shows whether yours does. `/e2e rotate` (channel mod+, or either person in
+a DM) issues a new key, which also happens automatically after a `/kick` or `/ban` in such a
+channel. `/verify` lists every
 device online in the channel with its key fingerprint; once you have compared one with its
 owner, mark it, and it shows as verified on this device from then on. Full design, the key
 exchange, and what this does and doesn't protect against: **ENCRYPTION.md**.

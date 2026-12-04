@@ -63,7 +63,10 @@ uses a relay:
 "relay":"wss://bch-relay.example.workers.dev/h/0123456789abcdef" // only while the hub uses a relay
 ```
 `addrs` is the list described for `a` in §6.1, at most eight entries; each names the chat
-port, and the file port is that port plus one. The client replaces its saved candidates with these. `relay` absent while `addrs` is
+port, and the file port is that port plus one. The client saves these as its candidates.
+It also keeps public addresses it had that are now missing, since a hub that has just
+restarted may not know its mapped address yet: at most four, each for 7 days after it was
+first left out. `relay` absent while `addrs` is
 present means the hub no longer uses one. A hub that sends neither (older, or plain TCP)
 leaves what the client learned from its invite link.
 
@@ -337,7 +340,7 @@ Every moderation/administration action is one frame type:
 | `del` | channel | `id` | own message; mod for others |
 | `purge` | channel | `user` \| `last` \| `before` | ch owner |
 | `settings` | channel | `expire`, `readonly`, `max_file_mb`, `msg_rate` (none → show) | ch admin |
-| `e2erotate` | channel | – (e2e channels only; bumps the epoch) | ch admin |
+| `e2erotate` | channel | – (e2e channels only; bumps the epoch) | ch mod; either member in a DM |
 | `e2epeers` | channel | – (e2e channels only; returns `peers`: online members' devices + public keys) | readonly |
 | `dm` | server | `name` or `link`, `e2e`=off? (§6.2) | any account |
 | `dmlink` | server | – (reply carries `link`, §6.2) | any account |
@@ -387,12 +390,13 @@ usernames sorted and joined by `+`: `@alice+bob`. Channel names can't contain `@
 so `create` can never make one. In every other way it is a channel: `sub`, `msg`, `del`,
 `read`, files, replay and e2e work as above, with `ch` set to the DM's name.
 
-Three rules differ:
+These rules differ:
 - Only the two members can see a DM. Everyone else, the server owner and admins included,
   gets `nochan` (and file `404`) for every frame and command that names it, the same bytes
   as for a channel that doesn't exist. A DM is not in anyone else's `channels` reply.
 - Both members are plain members. No `topic`, `invite`, `add`, `kick`, `ban`, `mute`,
-  `role`, `settings`, `purge`, `transfer`, `delete` or `e2erotate` passes, for either of them.
+  `role`, `settings`, `purge`, `transfer` or `delete` passes, for either of them.
+- `e2erotate` passes for either member of an e2e DM.
 - `leave` works; `dm` puts the caller back in with the history intact.
 
 Open or create a DM by name:

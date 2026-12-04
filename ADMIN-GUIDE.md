@@ -65,7 +65,7 @@ Channel roles: **owner** › **admin** › **mod** › **member** › **readonly
 | kick / ban / mute | ✓ | ✓ | ✓ | ≤ | ≤ | – | – |
 | revoke others' invites, change roles | ✓ | ✓ | ✓ | ≤ | – | – | – |
 | channel settings (expire, read-only, max file, rate) | ✓ | ✓ | ✓ | ✓ | – | – | – |
-| rotate an e2e channel's key | ✓ | ✓ | ✓ | ✓ | – | – | – |
+| rotate an e2e channel's key | ✓ | ✓ | ✓ | ✓ | ✓ | – | – |
 | purge, delete channel, transfer ownership | ✓ | ✓ | ✓ | – | – | – | – |
 | create channel | ✓ | ✓ | any user if `allow_user_channels` is on | | | | |
 | create user, reset password, ban user hub-wide, read audit, stats, prune | ✓ | ≤ | – | – | – | – | – |
@@ -130,16 +130,17 @@ one, or download a file that was only posted in one. `/admin stats` shows how ma
 exist; the audit log records `dm created` with no names (§11).
 
 **No moderation.** Both people are plain members. Nobody can kick, ban, mute, change a
-topic or setting, invite, purge, rotate the key of, or delete a DM. Hub-wide tools still
+topic or setting, invite, purge or delete a DM. Hub-wide tools still
 apply to the account: `/admin ban NAME` stops that person everywhere, DMs included, and
 automatic flood muting works in DMs as in channels. If someone in a DM is a problem, the
 other person leaves it.
 
-**The key can't be rotated.** `/e2e rotate` needs channel admin, which nobody holds in a
-DM. If a device that had the key is lost, `/logout all` keeps it off the hub, but the DM
-keeps its key. `/e2e reshare` from a device that holds the key hands it to the other side
-again. If no device of either person has it, the DM's messages can't be read, and the DM
-can't be recreated while both accounts exist.
+**Either person can rotate the key** with `/e2e rotate`, and nobody else can, server owner
+and admins included. If a device that had the key is lost, `/logout all` keeps it off the
+hub and `/e2e rotate` stops its key from opening anything sent afterwards. `/e2e reshare`
+from a device that holds the current key hands it to the other side again. If no device of
+either person has it, the old messages can't be read; `/e2e rotate` starts a new key. The
+audit log records a rotation in a DM without names (§11).
 
 DMs don't count towards `max_channels`, and can't be the `default_channel`.
 
@@ -281,7 +282,7 @@ housekeeping that doesn't depend on anyone remembering to do it.
 ```
 /create incident-room e2e=on          only settable at creation
 /e2e status                            am I unlocked here? what epoch?
-/e2e rotate                            admin+: new key, shared with everyone online now
+/e2e rotate                            mod+ (either person in a DM): new key, shared with everyone online now
 /e2e reshare                           re-send the current key without a new epoch
 /verify NAME                           compare a member's device fingerprint out of band
 ```
@@ -294,8 +295,9 @@ insecurely cached in the meantime.
 
 Kicking or banning someone from an e2e channel automatically triggers a key rotation from
 whichever device performed it, if that device holds the key; otherwise `bch` tells you that
-a channel admin should run `/e2e rotate`. Rotating needs channel admin: after a mod's
-kick or ban the hub refuses the rotation, and an admin has to run `/e2e rotate`. Rotation is forward-only: it stops a former
+a channel mod or admin should run `/e2e rotate`. Rotating needs channel mod or higher, so a
+mod's kick or ban rotates too, and a mod can also run `/e2e rotate` by hand. Rotation is
+forward-only: it stops a former
 member from reading anything new, but cannot retroactively protect what they already saw.
 
 This is real protection against the hub operator, and against anyone who gets into the

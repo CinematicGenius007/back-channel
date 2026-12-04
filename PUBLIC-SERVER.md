@@ -292,6 +292,12 @@ that were already set up learn it from the hub the next time they connect (PROTO
 a new link. The status bar and `/me` show the path in use: `lan`, `direct`, `relay` or
 `tailscale` (an address in Tailscale's ranges).
 
+Just after a restart, a hub using port mapping does not know its public address until
+the router answers, and cannot list it. Devices therefore keep a public address they
+learned before when the hub's list leaves it out (at most four, for 7 days each). It is
+only ever used with the pinned fingerprint. A device that has not learned a *new* public
+address gets it at its next connection after the mapping succeeds.
+
 A client tries direct addresses first and the relay alongside them, and keeps whichever
 completes the pinned TLS handshake first. It does not probe in the background: a device
 that connected through the relay stays on it until it reconnects. While you are on
@@ -319,12 +325,21 @@ share one pool, recorded as `relay` in the audit log and `/sessions`:
 A username has two failed-login counters, one for direct connections and one for the
 relay, so someone who only has the hub id cannot lock a user out of logging in directly.
 The price is that one password can be guessed at 2 × `login_rate` a minute in total
-instead of `login_rate`. Per-account limits apply as usual. The pool
+instead of `login_rate` (each counter also allows that many at once after a quiet spell).
+An attempt is counted before its password is checked and the count is given back on
+success, so guesses sent at the same time get no more. The same holds for the per-IP
+counters. Per-account limits apply as usual. The pool
 means abuse through the relay cannot use up anything a direct or LAN client needs, and
 cannot get more than a few addresses' worth of attempts. The cost: while someone floods
 your relay, other people's new relayed connections and password logins can be refused.
 Sessions already connected stay connected. If that happens, `/admin status` shows how
 many announcements were refused; `bch serve -relay off` closes the door.
+
+**Slow receivers: a risk not yet verified.** The Worker does not slow a sender down to
+the receiver's pace. A large transfer to a device on a slow link may queue in the
+Worker's memory and, if large enough, get it restarted, which drops every relayed
+connection to your hub. This has not been measured. If relayed connections drop during
+big file transfers, this is a likely cause (`relay/README.md`).
 
 **The client end is open.** Opening a stream needs no authentication: the Worker cannot
 check a `bch` password, and the hub only sees the stream after it exists. Anyone who knows

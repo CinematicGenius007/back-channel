@@ -16,10 +16,12 @@ package main
 // still there (watchPeer in client.go).
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -30,6 +32,8 @@ const (
 	raceStagger    = 250 * time.Millisecond
 	tcpWait        = 5 * time.Second // TCP connect; the TLS handshake has the same again
 	maxHubAddrs    = 16              // candidate addresses kept from a link or from the hub
+	maxKeptAddrs   = 4               // public addresses kept after the hub stops listing them
+	keptAddrTTL    = 7 * 24 * time.Hour
 	relayRetryWait = 30 * time.Second
 )
 
@@ -359,19 +363,59 @@ func (c *client) learnRoutes(ok Msg, r route) {
 	if c.tlsCfg == nil || cfg.FP == "" {
 		return
 	}
-	addrs, relay := cfg.HubAddrs, cfg.Relay
+	addrs, kept, relay := cfg.HubAddrs, cfg.HubKept, cfg.Relay
 	if len(ok.Addrs) > 0 { // absent from older hubs: keep what the invite link said
-		addrs = ok.Addrs[:min(len(ok.Addrs), maxHubAddrs)]
+		addrs, kept = mergeAddrs(ok.Addrs, cfg.HubAddrs, cfg.HubKept, time.Now())
 		relay, _ = relayHubURL(ok.Relay) // "" when the hub has no relay any more
 	}
-	if slices.Equal(addrs, cfg.HubAddrs) && relay == cfg.Relay && r.addr == cfg.LastPath {
+	if slices.Equal(addrs, cfg.HubAddrs) && maps.Equal(kept, cfg.HubKept) && relay == cfg.Relay && r.addr == cfg.LastPath {
 		return
 	}
-	c.update(func(cf *Config) { cf.HubAddrs, cf.Relay, cf.LastPath = addrs, relay, r.addr })
+	c.update(func(cf *Config) { cf.HubAddrs, cf.HubKept, cf.Relay, cf.LastPath = addrs, kept, relay, r.addr })
+}
+
+// mergeAddrs is the candidate list to save after the hub listed `listed`: that list,
+// then public addresses from the saved list `old` that it leaves out. A hub that has
+// just restarted does not know its public address until the router answers (or while
+// it refuses), so dropping one at once would strand a device that leaves the LAN.
+// Private addresses are replaced as listed. A kept address goes after keptAddrTTL
+// without being listed, and at most maxKeptAddrs are kept, the longest unlisted going
+// first. A stale one costs a failed dial: only the pinned certificate is accepted.
+// since is `kept` for the new list.
+func mergeAddrs(listed, old []string, since map[string]int64, now time.Time) (addrs []string, kept map[string]int64) {
+	addrs = slices.Clone(listed[:min(len(listed), maxHubAddrs)])
+	seen := map[string]bool{}
+	norm := func(a string) string { tcp, _, _ := splitHub(a, 7777); return tcp }
+	for _, a := range addrs {
+		seen[norm(a)] = true
+	}
+	var extra []string
+	at := map[string]int64{}
+	for _, a := range old {
+		if seen[norm(a)] || privateHost(norm(a)) {
+			continue
+		}
+		seen[norm(a)] = true
+		t := since[a]
+		if t == 0 {
+			t = now.UnixMilli()
+		}
+		if now.Sub(time.UnixMilli(t)) < keptAddrTTL {
+			extra, at[a] = append(extra, a), t
+		}
+	}
+	slices.SortStableFunc(extra, func(a, b string) int { return cmp.Compare(at[b], at[a]) })
+	for _, a := range extra[:min(len(extra), maxKeptAddrs, maxHubAddrs-len(addrs))] {
+		if kept == nil {
+			kept = map[string]int64{}
+		}
+		addrs, kept[a] = append(addrs, a), at[a]
+	}
+	return addrs, kept
 }
 
 // clearRoutes forgets the other ways to a hub; they belong to one hub.
-func (c *Config) clearRoutes() { c.HubAddrs, c.Relay, c.LastPath = nil, "", "" }
+func (c *Config) clearRoutes() { c.HubAddrs, c.HubKept, c.Relay, c.LastPath = nil, nil, "", "" }
 
 // sameHub reports whether hub and fp name the hub cfg already points at. Two pinned
 // addresses with one fingerprint are one hub: only it holds that key.

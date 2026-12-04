@@ -155,12 +155,11 @@ func (c *client) downloadExport(tok, user string, size int64) (string, error) {
 		host = c.tcpAddr
 	}
 	name := fmt.Sprintf("%s-%s-%s.zip", sanitizeName(host), sanitizeName(user), time.Now().Format("20060102"))
-	dest := uniquePath(filepath.Join(dir, name))
-	tmp := dest + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // holds the password hash
+	f, err := createPart(dir, 0o600) // holds the password hash
 	if err != nil {
 		return "", err
 	}
+	tmp, dest := f.Name(), ""
 	_, err = io.Copy(f, c.progress(body, size, "downloading your export"))
 	if err == nil {
 		err = f.Sync() // /me delete follows: the export has to be on disk
@@ -172,7 +171,7 @@ func (c *client) downloadExport(tok, user string, size int64) (string, error) {
 		err = checkExportZip(tmp)
 	}
 	if err == nil {
-		err = os.Rename(tmp, dest)
+		dest, err = claimName(tmp, filepath.Join(dir, name))
 	}
 	if err != nil {
 		os.Remove(tmp)

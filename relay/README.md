@@ -79,8 +79,8 @@ delay or cut connections.
 
 The Worker logs nothing, and `wrangler.jsonc` turns Workers Logs off. That does
 not control what Cloudflare itself records. The only payload it writes to
-storage is client data that arrives before the hub end attaches (ciphertext, at most 64 KiB per
-stream), deleted when the hub attaches or the stream closes.
+storage is client data that arrives before the hub end attaches (ciphertext, at most
+8 messages and 64 KiB per stream), deleted when the hub attaches or the stream closes.
 
 ### Who can use it
 
@@ -93,6 +93,15 @@ Treat the hub id as something to share only in invites.
 A hub signature is valid for 300 s either side of the relay's clock and can be
 replayed within that window by anyone who can read it, which requires reading
 inside the TLS connection to Cloudflare. Keep the hub's clock correct.
+
+## Known risk: no backpressure (not verified)
+
+The relay passes each message on as it arrives and does not wait for the other end to
+take it. If one end sends much faster than the other receives (a large file to a device
+on a slow link), the unsent bytes may queue inside the Durable Object and grow its
+memory until Cloudflare restarts it, which would drop every stream of that hub. This has
+not been measured or reproduced, locally or on Cloudflare, and nothing in the relay or
+in `bch` limits it.
 
 ## Protocol
 
@@ -137,7 +146,7 @@ Client data sent before the hub attaches is held, then delivered first.
 | 1000 | The other end closed or dropped |
 | 1003 | A text message on a stream socket |
 | 1008 | No hub end within 10 s |
-| 1009 | A message over 256 KiB, or more than 64 KiB sent before the hub attached |
+| 1009 | A message over 256 KiB, or more than 8 messages or 64 KiB sent before the hub attached |
 | 1011 | Socket error |
 
 Either end closing closes both. Treat a Close frame as the end of the stream and
@@ -158,7 +167,10 @@ If the control socket drops, established streams keep running and pending ones
 time out. If the hub disappears silently, the relay still accepts clients and
 closes them after 10 s.
 
-Early empty messages count as one byte towards the 64 KiB.
+Every early message is one row written to SQLite, so their number is capped as well as
+their size; empty messages count. `bch` sends one before the hub attaches (its TLS
+ClientHello) and then waits. The cap bounds what one stream can write, not how many
+streams someone with the hub id can open one after another.
 
 ### Keepalive and hibernation
 

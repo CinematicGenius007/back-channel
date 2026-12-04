@@ -38,6 +38,8 @@ type Config struct {
 	HubAddrs []string `json:"hub_addrs,omitempty"` // HOST:PORT candidates
 	Relay    string   `json:"relay,omitempty"`     // wss://HOST/h/<hub id>
 	LastPath string   `json:"last_path,omitempty"` // the address or relay URL that worked last
+	// Public addresses in HubAddrs the hub has stopped listing, and since when (unix ms).
+	HubKept map[string]int64 `json:"hub_kept,omitempty"`
 
 	E2EPriv string                       `json:"-"`                 // this device's X25519 identity (base64) — secrets.bin
 	E2EPub  string                       `json:"e2e_pub,omitempty"` // derived public half, cached

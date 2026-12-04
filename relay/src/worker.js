@@ -3,7 +3,8 @@
 //
 // The object hibernates, so nothing lives in instance fields. State is in:
 //   tags         'control' | 'client' + id | 'hub' + id
-//   attachments  { role, id } plus, on a client socket, { deadline, buffered, done }
+//   attachments  { role, id } plus, on a client socket,
+//                { deadline, buffered, messages, done }
 //   SQLite       early(id, data): client messages received before the hub attached
 //   alarm        the nearest attach deadline
 
@@ -14,6 +15,9 @@ const MAX_SKEW_SECONDS = 300;
 const ATTACH_TIMEOUT_MS = 10_000;
 const MAX_STREAMS = 64;
 const MAX_EARLY_BYTES = 64 * 1024;
+// Each early message is a row written, and anyone with the hub id can send them. bch
+// sends one (its TLS ClientHello) and then waits for the hub, so this leaves margin.
+const MAX_EARLY_MESSAGES = 8;
 const MAX_MESSAGE_BYTES = 256 * 1024;
 
 const encoder = new TextEncoder();
@@ -110,7 +114,7 @@ export class Hub extends DurableObject {
 
     const id = crypto.getRandomValues(new Uint8Array(16)).toHex();
     const [client] = this.accept(['client', id], {
-      role: 'client', id, deadline: Date.now() + ATTACH_TIMEOUT_MS, buffered: 0, done: false,
+      role: 'client', id, deadline: Date.now() + ATTACH_TIMEOUT_MS, buffered: 0, messages: 0, done: false,
     });
     this.refreshKeepalive();
     control.send(JSON.stringify({ t: 'incoming', id, svc }));
@@ -139,7 +143,7 @@ export class Hub extends DurableObject {
       server.send(data);
     }
     sql.exec('DELETE FROM early WHERE id = ?', id);
-    waiting.serializeAttachment({ ...state, deadline: null, buffered: 0 });
+    waiting.serializeAttachment({ ...state, deadline: null, buffered: 0, messages: 0 });
     this.refreshKeepalive();
     await this.scheduleAlarm();
     return upgrade(client);
@@ -215,13 +219,13 @@ export class Hub extends DurableObject {
 
   async bufferEarly(ws, state, message) {
     if (state.done) return;
-    // An empty message counts as one byte, so the number of rows is bounded too.
-    const buffered = state.buffered + Math.max(message.byteLength, 1);
-    if (buffered > MAX_EARLY_BYTES) {
+    const buffered = state.buffered + message.byteLength;
+    const messages = state.messages + 1;
+    if (buffered > MAX_EARLY_BYTES || messages > MAX_EARLY_MESSAGES) {
       return this.closeStream(state.id, 1009, 'early data too large', ws);
     }
     this.ctx.storage.sql.exec('INSERT INTO early (id, data) VALUES (?, ?)', state.id, message);
-    ws.serializeAttachment({ ...state, buffered });
+    ws.serializeAttachment({ ...state, buffered, messages });
   }
 
   async webSocketClose(ws) {

@@ -64,7 +64,8 @@ relaying the wrapped bytes through the hub, which never sees plaintext or the ke
 `keyreq`/`keyshare` are live-relay-only frames (like `clip`) — never persisted, never
 replayed, delivered only between two currently-connected devices. `/e2e status|rotate|
 reshare`, `/verify NAME`. Kick/ban in an e2e channel auto-rotates the key from whichever
-device performed it, if it holds the key. Full design and honest limitations in
+device performed it, if it holds the key. Rotation needs channel mod; in a DM either of
+the two members may rotate (`canE2ERotate`). Full design and honest limitations in
 ENCRYPTION.md; deviations from the original PHASE2-DESIGN.md §11 sketch are appended to
 its §15 table. This phase also did a documentation pass across every doc in the repo for
 tone and precision, and deleted a stale `builds/` directory of pre-Phase-2 binaries.
@@ -156,7 +157,8 @@ differences") records what differs from the plan.
   the payload means.
 - **`typing` frames are never persisted or replayed**, and are never sent from a timer:
   only key handling sends them, so an idle client sends nothing.
-- **DM rank comes first in `rankIn`.** Its two members are `member`; everyone else, server
+- **DM rank comes first in `rankIn`.** Its two members are `member` (their one extra
+  right is rotating the DM's key, `canE2ERotate`); everyone else, server
   owner and admins included, is `rankNone`. Any code that walks `st.Channels` without
   `chanFor`/`rankIn` must skip DMs, and DM audit entries carry no names. Refusals to open
   or redeem a DM are the same bytes as "no such user".
@@ -214,7 +216,7 @@ differences") records what differs from the plan.
 | `joinlink.go` | `bch://join` and `bch://dm` links: encode, parse (`r=` needs `fp=`), `applyJoinLink`, `pickAddr` (plaintext links only), the hub's `inviteAddrs` |
 | `relay.go` | hub side of the relay: `bch relay init`, relay URL rules, HMAC auth, control socket with keepalive and backoff, streams handed to `handleConn`/`handleHTTP`, the shared `relay` limit pool |
 | `portmap*.go` | PCP, NAT-PMP and UPnP-IGD clients, default-gateway lookup, global IPv6 discovery; `portmap_hub.go` is the hub's mapper (renewal, retry, unmap, `portmap` setting). Test hubs have no mapper (`h.pm == nil`), so tests never ask a real router |
-| `transport.go` | client paths: candidate order, the 250 ms race won by a pinned TLS handshake (`raceRoutes`), `dial`, learned routes (`ok.addrs`/`ok.relay`), path labels |
+| `transport.go` | client paths: candidate order, the 250 ms race won by a pinned TLS handshake (`raceRoutes`), `dial`, learned routes (`ok.addrs`/`ok.relay`; `mergeAddrs` keeps public addresses a restarted hub leaves out), path labels |
 | `ws.go` | minimal RFC 6455 client; a `wsConn` is a `net.Conn` carrying binary messages |
 | `e2e.go` | the crypto primitives: X25519 device keys, AES-256-GCM seal/open, key wrap/unwrap, fingerprints — stateless, hub- and client-agnostic |
 | `e2e_client.go` | client-side orchestration: device key persistence, `chanKey`/`storeChanKey`, `maybeRequestKey`, `onKeyReq`/`onKeyShare`, encrypt-for-send, rotate/reshare, `/e2e` and `/verify` command bodies |

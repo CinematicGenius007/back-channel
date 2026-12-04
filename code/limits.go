@@ -309,9 +309,20 @@ func (h *hub) sweep() {
 	}
 }
 
+// refund gives back n tokens taken from key for something that turned out to be free.
+func (l *limiter) refund(key string, n float64) {
+	l.mu.Lock()
+	b := l.buckets[key]
+	l.mu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.tokens+n, b.burst)
+}
+
 // exhausted reports whether the bucket for key is empty without consuming anything.
-// Used for logins: only *failed* attempts are charged, so a user logging in from several
-// devices in a minute isn't locked out by their own successes.
 func (l *limiter) exhausted(key string) bool {
 	l.mu.Lock()
 	b := l.buckets[key]

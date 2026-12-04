@@ -318,6 +318,26 @@ describe('early data', () => {
     expect(await earlyRows(hub)).toBe(0);
   });
 
+  it('holds 8 messages and closes the stream on the ninth, writing no more rows', async () => {
+    const hub = newHub();
+    const ctl = await control(hub);
+    const held = await connectClient(hub, ctl);
+    for (let i = 0; i < 8; i++) held.client.send(bytes(1, i));
+    await sleep(100);
+    expect(await earlyRows(hub)).toBe(8);
+    const { status, socket: server } = await attach(hub, held.id);
+    expect(status).toBe(101);
+    for (let i = 0; i < 8; i++) expect(await received(server)).toEqual(bytes(1, i));
+
+    const flood = await connectClient(hub, ctl);
+    // Empty messages count too.
+    for (let i = 0; i < 9; i++) flood.client.send(bytes(0));
+    for (let i = 0; i < 100; i++) flood.client.send(bytes(1));
+    expect((await flood.client.closed).code).toBe(1009);
+    expect((await attach(hub, flood.id)).status).toBe(404);
+    expect(await earlyRows(hub)).toBe(0);
+  });
+
   it('closes the stream for one early message over 64 KiB', async () => {
     const hub = newHub();
     const ctl = await control(hub);
