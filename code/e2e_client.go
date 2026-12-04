@@ -223,14 +223,14 @@ func (c *client) encryptForSend(ch *chanState, plaintext string) (ciphertext str
 
 // ---- rotate / reshare --------------------------------------------------------------
 
-// rotateAndReshare bumps a channel's key epoch (the hub allows this to channel admins
-// and above, not mods; see actE2ERotate) and, on success, generates the new key locally and hands it to
-// every peer currently online. Called both by /e2e rotate and automatically after a
+// rotateAndReshare bumps a channel's key epoch (the hub allows this to channel mods and
+// above, and to either member of a DM; see canE2ERotate) and, on success, generates the
+// new key locally and hands it to every peer currently online. Called both by /e2e rotate and automatically after a
 // kick/ban in an e2e channel (see afterModeration).
 func (c *client) rotateAndReshare(chName string) {
 	c.cmdOn(chName, "e2erotate", nil, func(res Msg) {
 		if res.Code == codePerm {
-			c.sys("⚠ #" + chName + ": the key was NOT rotated — that needs channel admin. Ask an admin of this channel to run /e2e rotate")
+			c.sys("⚠ #" + chName + ": the key was NOT rotated — that needs channel mod. Ask a mod or admin of this channel to run /e2e rotate")
 			return
 		}
 		if !res.OK {
@@ -245,7 +245,9 @@ func (c *client) rotateAndReshare(chName string) {
 		if ch == nil {
 			return
 		}
-		ch.epoch = epoch
+		// someone else may have rotated again already, and their key got here first:
+		// never step back to our older epoch
+		ch.epoch = max(ch.epoch, epoch)
 		key, err := newChannelKey()
 		if err != nil {
 			c.sys("e2e rotate: could not generate a channel key: " + err.Error())
@@ -419,16 +421,15 @@ func (c *client) markVerified(name, fp string, on bool) {
 }
 
 // afterModeration tries the recommended key rotation once a kick or ban in an e2e
-// channel succeeds, if this device currently holds that channel's key. The hub refuses
-// it to a mod, who is told to ask an admin. Without the key, the person is only told
-// that a channel admin should rotate.
+// channel succeeds, if this device currently holds that channel's key. Without the key,
+// the person is only told that someone in the channel should rotate.
 func (c *client) afterModeration(chName string) {
 	ch := c.chanByName(chName)
 	if ch == nil || !ch.e2e {
 		return
 	}
 	if _, have := c.chanKey(ch.name, ch.epoch); !have {
-		c.sys("⚠ #" + chName + " is end-to-end encrypted — its key should be rotated: a channel admin runs /e2e rotate")
+		c.sys("⚠ #" + chName + " is end-to-end encrypted — its key should be rotated: a channel mod or admin runs /e2e rotate")
 		return
 	}
 	c.rotateAndReshare(chName)

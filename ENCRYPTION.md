@@ -47,7 +47,7 @@ channel just stays locked for you until someone is.
 
 ```
 /e2e status      what epoch, do I have the key, my device's fingerprint
-/e2e rotate      generate a new key and hand it to everyone online now (channel admin+)
+/e2e rotate      generate a new key and hand it to everyone online now (channel mod+; either person in a DM)
 /e2e reshare     re-send the *current* key to everyone online (no new epoch)
 /verify NAME     show a member's device fingerprint(s), for comparing out of band
 /verify NAME FP  mark that fingerprint as checked (on this device only)
@@ -67,9 +67,9 @@ whichever device performed it — see §5.
 **Direct messages** are end-to-end encrypted by default; `/dm NAME e2e=off`, given when
 the DM is first created, makes a plain one. The device that creates the DM generates the
 key, and the other person's device asks for it as above, so both have to be online at the
-same time once. A DM's key cannot be rotated: rotation needs channel admin and a DM has
-none. If every device holding the key is lost, the DM cannot be read, and it cannot be
-recreated while both accounts exist. The hub still knows who has a DM with whom.
+same time once. Either of the two can rotate the key (§5); nobody else can. If every
+device holding the key is lost, the old messages cannot be read, but `/e2e rotate` from any
+device of either person starts a new key and the DM works again from there. The hub still knows who has a DM with whom.
 
 One-shot `bch send` works too, but only from a device that has already opened the
 channel at least once in the interactive app (so it has a saved key). Otherwise it
@@ -152,8 +152,8 @@ This means:
 
 ## 5. Rotation
 
-A channel key never expires on its own, but a channel admin or higher can force a new one
-(not in a DM, §2):
+A channel key never expires on its own. A channel mod or higher can force a new one, and
+in a DM either of the two people can:
 ```
 /e2e rotate
 ```
@@ -169,24 +169,27 @@ they can still read what they could already read. What rotation buys you is that
 stop being able to read *anything new*.
 
 **Kick or ban in an e2e channel rotates automatically**, from whichever device performed
-the action, if that device holds the current key and the person is channel admin or
-higher. A mod's kick or ban does not rotate: the hub refuses, and an admin has to run
-`/e2e rotate`.
+the action, if that device holds the current key. This includes a mod's kick or ban.
 ```
 — 🔒 #incident-room rotated to epoch 4 — sharing the new key with everyone online
 ```
 If the device that kicked someone didn't hold the key itself (e.g. a server admin
 moderating a channel they don't normally read), you'll see a nudge instead:
 ```
-— ⚠ #incident-room is end-to-end encrypted — its key should be rotated: a channel admin
-  runs /e2e rotate
+— ⚠ #incident-room is end-to-end encrypted — its key should be rotated: a channel mod or
+  admin runs /e2e rotate
 ```
-A mod whose device holds the key is told instead:
-```
-— ⚠ #incident-room: the key was NOT rotated — that needs channel admin. Ask an admin of
-  this channel to run /e2e rotate
-```
-A channel admin running `/e2e rotate` closes the gap.
+
+**A device that was offline** during a rotation keeps its old keys, so what it could read
+stays readable. When it reconnects it asks for the current key and gets it once a device
+holding that key is online. It asks only for the current epoch: if the key was rotated two
+or more times while it was away, messages sent under the epochs in between stay locked on
+that device.
+
+**Two rotations at once** each get their own epoch from the hub, in the order the requests
+arrive. Each rotating device makes and shares the key for its own epoch, online devices end
+up holding both, and everyone sends under the later one. A device that was offline gets only
+the later key, as above.
 
 ## 6. Messages and files, precisely
 

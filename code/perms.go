@@ -9,7 +9,8 @@ package main
 //	0 none      not a member (and the channel must look non-existent to you)
 //	1 readonly  may read
 //	2 member    may post
-//	3 mod       kick/ban/mute lower ranks, topic, invites, delete any message
+//	3 mod       kick/ban/mute lower ranks, topic, invites, delete any message,
+//	            rotate an e2e channel's key
 //	4 admin     + promote/demote below own rank, channel settings
 //	5 owner     + purge, delete channel, transfer ownership
 //	6 server admin   acts as above-owner in every channel; untouchable by channel staff
@@ -59,8 +60,10 @@ var need = map[act]int{
 	actRead: rankReadonly, actMembers: rankReadonly,
 	actSend: rankMember, actDelOwn: rankMember,
 	actTopic: rankMod, actInvite: rankMod, actAdd: rankMod, actKick: rankMod, actBan: rankMod, actMute: rankMod, actDelAny: rankMod,
-	actRevokeAny: rankAdmin, actRole: rankAdmin, actSettings: rankAdmin, actE2ERotate: rankAdmin,
-	actPurge: rankOwner, actDelete: rankOwner, actTransfer: rankOwner,
+	actRevokeAny: rankAdmin, actRole: rankAdmin, actSettings: rankAdmin,
+	// mod, like kick and ban: whoever can remove someone can also change the key
+	actE2ERotate: rankMod,
+	actPurge:     rankOwner, actDelete: rankOwner, actTransfer: rankOwner,
 }
 
 // can says whether a channel rank may perform an action.
@@ -74,6 +77,16 @@ func canTarget(actor, target int) bool {
 		return false
 	}
 	return actor > target
+}
+
+// canE2ERotate says whether a rank in ch may force a new e2e key. In a channel it is
+// actE2ERotate. A DM has no ranks above member, so there either of its two members may;
+// everyone else has rankNone in it (rankIn) and never gets this far.
+func canE2ERotate(rank int, ch *Channel) bool {
+	if ch.isDM() {
+		return rank == rankMember
+	}
+	return can(rank, actE2ERotate)
 }
 
 // canSend folds the channel's read-only flag in: in an announcements channel only

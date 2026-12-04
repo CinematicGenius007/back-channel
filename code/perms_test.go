@@ -22,7 +22,7 @@ func TestPermissionMatrix(t *testing.T) {
 		actRevokeAny: {false, false, false, true, true, true, true},
 		actRole:      {false, false, false, true, true, true, true},
 		actSettings:  {false, false, false, true, true, true, true},
-		actE2ERotate: {false, false, false, true, true, true, true},
+		actE2ERotate: {false, false, true, true, true, true, true},
 		actPurge:     {false, false, false, false, true, true, true},
 		actDelete:    {false, false, false, false, true, true, true},
 		actTransfer:  {false, false, false, false, true, true, true},
@@ -137,6 +137,18 @@ func TestDMRanks(t *testing.T) {
 		actMute, actDelAny, actRevokeAny, actRole, actSettings, actE2ERotate, actPurge, actDelete, actTransfer} {
 		if got := can(h.rankIn(ann, dm), a); got != allowed[a] {
 			t.Errorf("dm member can(act %d) = %v, want %v", a, got, allowed[a])
+		}
+	}
+	// key rotation is the one exception: either member, nobody else
+	for u, want := range map[*User]bool{ann: true, ben: true, owner: false, admin: false, carl: false, guest: false} {
+		if got := canE2ERotate(h.rankIn(u, dm), dm); got != want {
+			t.Errorf("canE2ERotate(%s, dm) = %v, want %v", u.Role+" "+u.Name, got, want)
+		}
+	}
+	for r, want := range map[int]bool{rankNone: false, rankReadonly: false, rankMember: false, rankMod: true,
+		rankAdmin: true, rankOwner: true, rankSrvAdmin: true, rankSrvOwner: true} {
+		if got := canE2ERotate(r, &Channel{}); got != want {
+			t.Errorf("canE2ERotate(rank %d, channel) = %v, want %v", r, got, want)
 		}
 	}
 	if canTarget(h.rankIn(ann, dm), h.rankIn(ben, dm)) {

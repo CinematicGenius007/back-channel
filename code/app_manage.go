@@ -171,6 +171,7 @@ func (a *app) sections() []section {
 	sec.info = append(sec.info, [2]string{"hub", cfg.Hub}, [2]string{"transport", transport})
 	sec.actions = []action{
 		{label: "Encryption status of " + actLabel, desc: "/e2e status", cmd: "/e2e status"},
+		{label: "Rotate this channel's key", desc: "/e2e rotate — after someone leaves or loses a device", cmd: "/e2e rotate"},
 		{label: "Share the key with devices that lack it", desc: "/e2e reshare", cmd: "/e2e reshare"},
 		{label: "Verify devices in " + actLabel, desc: "fingerprints of everyone here — mark the ones you checked", run: a.openVerify},
 		{label: "Signed-in sessions", desc: "/sessions", cmd: "/sessions"},
@@ -184,9 +185,6 @@ func (a *app) sections() []section {
 			a.c.sys("run  " + binName + " setup  to go through setup again")
 			a.mode = scrMain
 		}},
-	}
-	if !dm { // channel admins rotate; in a DM nobody has that rank
-		sec.actions = append(sec.actions[:1], append([]action{{label: "Rotate this channel's key", desc: "/e2e rotate — after someone leaves", cmd: "/e2e rotate"}}, sec.actions[1:]...)...)
 	}
 	out = append(out, sec)
 
@@ -584,13 +582,13 @@ func muteForm() *form {
 }
 
 func kickForm() *form {
-	return &form{title: "KICK", note: "Encrypted: rotates the key if you are an admin; mods must ask one to.",
+	return &form{title: "KICK", note: "Encrypted: also rotates the key, if this device holds it.",
 		fields: []*field{text("name", "", true), text("reason", "optional", false)},
 		build:  func(v []string) string { return cmdJoin("/kick", v[0], v[1]) }}
 }
 
 func banForm() *form {
-	return &form{title: "BAN", note: "Encrypted: rotates the key if you are an admin; mods must ask one to.",
+	return &form{title: "BAN", note: "Encrypted: also rotates the key, if this device holds it.",
 		fields: []*field{text("name", "", true), text("days", "empty = permanent", false), text("reason", "optional", false)},
 		build:  func(v []string) string { return cmdJoin("/ban", v[0], v[1], v[2]) }}
 }

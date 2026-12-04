@@ -670,9 +670,13 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		return Msg{T: "res", RID: m.RID, OK: true, Peers: peers}
 
 	case "e2erotate":
-		ch, _, e := chCtx(actE2ERotate)
+		// actRead resolves the channel (nochan for non-members); the rule is canE2ERotate
+		ch, rank, e := chCtx(actRead)
 		if e != nil {
 			return *e
+		}
+		if !canE2ERotate(rank, ch) {
+			return fail(codePerm, "you need "+rankRole[need[actE2ERotate]]+" in #"+ch.Name)
 		}
 		if !ch.E2E {
 			return fail(codeBadArg, "#"+ch.Name+" is not end-to-end encrypted")

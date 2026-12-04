@@ -19,8 +19,14 @@ type liveApp struct {
 
 func startLiveApp(t *testing.T, th *testHub, device string) *liveApp {
 	t.Helper()
+	return startLiveUser(t, th, "owner", th.pass, device)
+}
+
+// startLiveUser is startLiveApp for any account.
+func startLiveUser(t *testing.T, th *testHub, user, pass, device string) *liveApp {
+	t.Helper()
 	c := newClient(Config{Hub: fmt.Sprintf("127.0.0.1:%d", th.port), Name: device, AutoMB: 50}, t.TempDir())
-	ok, err := c.loginOnce(Auth{User: "owner", Pass: th.pass})
+	ok, err := c.loginOnce(Auth{User: user, Pass: pass})
 	if err != nil {
 		t.Fatal(err)
 	}

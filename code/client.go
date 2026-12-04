@@ -1418,7 +1418,7 @@ func (c *client) applyInfo(ci ChanInfo) *chanState {
 		ch.members = ci.Members
 	}
 	if ci.Epoch > ch.epoch {
-		ch.epoch = ci.Epoch
+		ch.epoch, ch.keyReqSent = ci.Epoch, false // a new epoch needs its own request
 	}
 	if ci.Last > ch.lastID {
 		ch.lastID = ci.Last
@@ -1456,6 +1456,9 @@ func (c *client) onOK(m Msg) {
 	}
 	seen := map[string]bool{}
 	for _, ci := range m.Channels {
+		if ch := c.chanByName(ci.Name); ch != nil {
+			ch.keyReqSent = false // an unanswered request from the last connection is gone
+		}
 		c.applyInfo(ci)
 		seen[ci.Name] = true
 	}
