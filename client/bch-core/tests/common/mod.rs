@@ -31,7 +31,7 @@ pub fn go_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../code")
 }
 
-fn binary() -> Result<PathBuf, String> {
+pub fn binary() -> Result<PathBuf, String> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     if let Some(path) = env::var_os("BCH_BIN") {
         return fs::canonicalize(path).map_err(|err| format!("BCH_BIN: {err}"));

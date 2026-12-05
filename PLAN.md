@@ -893,7 +893,11 @@ Build order (set 2026-12-05):
    controls (launch and reconnect options, saved hubs, notification rules, session
    management, diagnostics). Appearance and notifications are local to the device.
 5. The cross-client test: the Go client and the Rust client exchange messages, files and
-   e2e keys in both directions, in CI.
+   e2e keys in both directions, in CI. Built: `client/bch-core/tests/cross_client.rs` drives the Go
+   classic TUI over pipes against one hub with a Rust session: plain messages and files
+   both ways, an e2e room created on each side whose key reaches the other through
+   `keyreq`/`keyshare`, and a sealed file from Rust that Go decrypts. It runs in the
+   client CI matrix, which has not run yet.
 6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in
    5.7).
 
