@@ -12,6 +12,26 @@ For a standalone debug binary, run `pnpm tauri build --debug --no-bundle`.
 Linux needs the GTK, WebKitGTK, and other development packages listed in the
 client CI workflow.
 
+## Release packages
+
+From the repository root on macOS or x64 Windows (Git Bash), run
+`bash client/bch-desktop/scripts/package.sh 0.1.0`. Install the Rust and Node
+toolchains from the client workflow and use the pnpm version in
+`package.json`. On Windows, install the MSVC build tools and WebView2 runtime,
+and make Python available as `python`.
+
+The ZIP lands in `client/target/desktop-release/`. On macOS it contains
+`backchannel.app` with an ad hoc signature. On Windows it contains the
+unsigned portable `bch-desktop.exe`, which uses the installed WebView2 runtime.
+The supplied version becomes the Tauri app version.
+
+On macOS, install GoReleaser OSS v2.20.2 and Python 3.11 or later, then run
+`goreleaser release --snapshot --clean` from the repository root. The snapshot
+builds the host ZIP if it is missing and stages it in `dist/` alongside the
+checksums and the desktop cask. It also generates a desktop Scoop manifest
+when a matching Windows ZIP is present in `client/target/desktop-release/`.
+The tagged CI workflow requires all three native ZIPs before releasing.
+
 Select a hub discovered on your LAN, paste a `bch://join` invite, or enter the hub address. Use
 `tls://host:port` for a manual TLS connection. Compare the displayed
 fingerprint with the hub operator before trusting it. The address without

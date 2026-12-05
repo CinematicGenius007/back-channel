@@ -17,7 +17,38 @@ permissions:
   contents: write
 
 jobs:
+  desktop:
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        os: [macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client/bch-desktop/package.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: build desktop archive
+        shell: bash
+        run: bash client/bch-desktop/scripts/package.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: client/target/desktop-release/*.zip
+          if-no-files-found: error
+
   release:
+    needs: desktop
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,6 +63,11 @@ jobs:
         run: |
           go test ./...
           go vet ./...
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: client/target/desktop-release
+          merge-multiple: true
       - uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
@@ -41,3 +77,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+      - name: publish desktop manifests
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          update_manifest() {
+            local endpoint=$1 file=$2 sha
+            local args=(-f "message=backchannel $GITHUB_REF_NAME")
+            if sha=$(gh api "$endpoint" --jq .sha); then
+              args+=(-f "sha=$sha")
+            fi
+            gh api --method PUT "$endpoint" "${args[@]}" -f "content=$(base64 -w0 "$file")" --silent
+          }
+          GH_TOKEN="$HOMEBREW_TAP_TOKEN" update_manifest \
+            repos/CinematicGenius007/homebrew-tap/contents/Casks/backchannel.rb dist/backchannel.rb
+          GH_TOKEN="$SCOOP_BUCKET_TOKEN" update_manifest \
+            repos/CinematicGenius007/scoop-bucket/contents/backchannel.json dist/backchannel.json

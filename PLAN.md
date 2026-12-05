@@ -899,7 +899,16 @@ Build order (set 2026-12-05):
    `keyreq`/`keyshare`, and a sealed file from Rust that Go decrypts. It runs in the
    client CI matrix, which has not run yet.
 6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in
-   5.7).
+   5.7). Built: a `desktop` job in `release.yml` builds the app natively on macOS arm64,
+   macOS x86_64 and Windows x64 and passes the ZIPs to the GoReleaser job, which
+   attaches and checksums them (`release.extra_files`). GoReleaser OSS cannot feed
+   prebuilt files into `homebrew_casks` or `scoops` (that is a Pro feature), so
+   `client/bch-desktop/scripts/release-manifests.py` writes the `backchannel` cask and
+   Scoop manifest from the same ZIPs and the workflow commits them to the tap and bucket.
+   The macOS app is ad hoc signed and the cask removes quarantine in `postflight`; the
+   Windows build is an unsigned portable exe. `goreleaser release --snapshot` builds the
+   host's desktop ZIP and skips the others. The Intel and Windows jobs and the manifest
+   commits run only on a real tag.
 
 **Phase 5.4: extensions.**
 Packs in both clients; `bot` accounts and the reference bots; process extensions with the

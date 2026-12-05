@@ -1,4 +1,7 @@
 # Release build for bch. Runs on a v* tag from .github/workflows/release.yml.
+# Native runners build the Tauri bundles. OSS extra_files uploads and checksums
+# them, but cannot feed them into homebrew_casks or scoops. The desktop script
+# generates those manifests from the same ZIPs. Prebuilt import requires Pro.
 #
 #   six binaries (macOS, Windows, Linux; arm64 and amd64), static, -trimpath
 #   one archive per target, with README, LICENSE and the setup prompts
@@ -12,6 +15,10 @@
 version: 2
 
 project_name: bch
+
+before:
+  hooks:
+    - 'bash client/bch-desktop/scripts/prepare-release.sh {{ .Version }} {{ .IsSnapshot }}'
 
 builds:
   - id: bch
@@ -28,6 +35,11 @@ builds:
       - -s -w -X main.version={{ .Version }}
     # Same inputs, same bytes: anyone can rebuild a tag and compare checksums.
     mod_timestamp: "{{ .CommitTimestamp }}"
+    hooks:
+      post:
+        # Stage desktop output once GoReleaser has initialized dist.
+        - cmd: '{{ if and (eq .Os "linux") (eq .Arch "arm64") }}python3 client/bch-desktop/scripts/release-manifests.py {{ .Version }} dist{{ else }}true{{ end }}'
+          output: true
 
 archives:
   - id: bch
@@ -45,6 +57,8 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+  extra_files:
+    - glob: "dist/backchannel-desktop_{{ .Version }}_*.zip"
 
 changelog:
   sort: asc
@@ -55,6 +69,8 @@ changelog:
       - "^ci:"
 
 release:
+  extra_files:
+    - glob: "dist/backchannel-desktop_{{ .Version }}_*.zip"
   github:
     owner: CinematicGenius007
     name: back-channel
