@@ -1,0 +1,40 @@
+{
+  "name": "typing indicators go to other members that listed the cap, at most one per 2 s",
+  "ref": "PROTOCOL.md §3b",
+  "steps": [
+    {"open": "o"},
+    {"send": "o", "frame": {"t": "hello", "v": 3, "caps": ["typing"], "device": "conf-o", "auth": {"user": "owner", "pass": "${owner_pass}"}}},
+    {"expect": "o", "frame": {"t": "ok", "user": "owner", "caps": ["typing"]}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u1", "name": "useradd", "args": {"name": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u1", "ok": true}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u2", "name": "useradd", "args": {"name": "bob", "pass": "conformance-pass-2"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u2", "ok": true}},
+    {"send": "o", "frame": {"t": "sub", "ch": "general", "since": 0}},
+    {"expect": "o", "frame": {"t": "synced", "ch": "general"}},
+
+    {"open": "b", "note": "bob does not list typing"},
+    {"send": "b", "frame": {"t": "hello", "v": 3, "device": "conf-b", "auth": {"user": "bob", "pass": "conformance-pass-2"}}},
+    {"expect": "b", "frame": {"t": "ok", "user": "bob"}},
+    {"send": "b", "frame": {"t": "sub", "ch": "general", "since": 0}},
+    {"expect": "b", "frame": {"t": "synced", "ch": "general"}},
+    {"open": "a"},
+    {"send": "a", "frame": {"t": "hello", "v": 3, "caps": ["typing"], "device": "conf-a", "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a", "frame": {"t": "ok", "user": "ann"}},
+    {"send": "a", "frame": {"t": "sub", "ch": "general", "since": 0}},
+    {"expect": "a", "frame": {"t": "synced", "ch": "general"}},
+
+    {"send": "a", "frame": {"t": "typing", "ch": "general"}},
+    {"expect": "o", "frame": {"t": "typing", "ch": "general", "from": "ann"}},
+    {"none": "b", "frame": {"t": "typing"}},
+    {"send": "a", "frame": {"t": "typing", "ch": "general"}, "note": "again within 2 s: dropped"},
+    {"none": "o", "frame": {"t": "typing"}},
+    {"none": "a", "frame": {"t": "typing"}, "note": "never echoed to the sender"},
+
+    {"open": "o2", "note": "typing is never replayed"},
+    {"send": "o2", "frame": {"t": "hello", "v": 3, "caps": ["typing"], "device": "conf-o2", "auth": {"user": "owner", "pass": "${owner_pass}"}}},
+    {"expect": "o2", "frame": {"t": "ok", "user": "owner"}},
+    {"send": "o2", "frame": {"t": "sub", "ch": "general", "since": 0}},
+    {"expect": "o2", "frame": {"t": "synced", "ch": "general"}},
+    {"none": "o2", "frame": {"t": "typing"}}
+  ]
+}

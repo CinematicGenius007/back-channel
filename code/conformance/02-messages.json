@@ -1,0 +1,46 @@
+{
+  "name": "channels, subscribe, messages, replay, read markers",
+  "ref": "PROTOCOL.md §2, §3, §6",
+  "steps": [
+    {"open": "o"},
+    {"send": "o", "frame": {"t": "hello", "v": 3, "caps": ["dm", "typing"], "device": "conf-o", "auth": {"user": "owner", "pass": "${owner_pass}"}}},
+    {"expect": "o", "frame": {"t": "ok", "user": "owner"}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u1", "name": "useradd", "args": {"name": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u1", "ok": true}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "c1", "name": "create", "args": {"name": "conf", "topic": "conformance"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "c1", "ok": true, "channels": [{"name": "conf", "role": "owner", "uid": "*"}]}, "save": {"uid": "channels.0.uid"}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "a1", "name": "add", "ch": "conf", "args": {"user": "ann"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "a1", "ok": true}},
+    {"send": "o", "frame": {"t": "sub", "ch": "conf", "since": 0}},
+    {"expect": "o", "frame": {"t": "synced", "ch": "conf"}},
+
+    {"open": "a"},
+    {"send": "a", "frame": {"t": "hello", "v": 3, "caps": ["dm", "typing"], "device": "conf-a", "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a", "frame": {"t": "ok", "user": "ann", "role": "user", "channels": [{"name": "conf", "role": "member", "uid": "${uid}", "topic": "conformance"}]}},
+    {"send": "a", "frame": {"t": "sub", "ch": "conf", "since": 0}},
+    {"expect": "a", "frame": {"t": "synced", "ch": "conf"}},
+    {"expect": "o", "frame": {"t": "join", "ch": "conf", "from": "ann"}},
+
+    {"send": "o", "frame": {"t": "msg", "ch": "conf", "text": "hello ann", "rid": "m1"}},
+    {"expect": "o", "frame": {"t": "msg", "ch": "conf", "from": "owner", "text": "hello ann", "id": "*", "ts": "*"}, "save": {"id1": "id"}},
+    {"expect": "a", "frame": {"t": "msg", "ch": "conf", "from": "owner", "text": "hello ann", "id": "#{id1}"}},
+    {"send": "a", "frame": {"t": "msg", "ch": "conf", "text": "hi owner"}},
+    {"expect": "o", "frame": {"t": "msg", "ch": "conf", "from": "ann", "text": "hi owner"}, "save": {"id2": "id"}},
+
+    {"open": "a2", "note": "a second device of ann: replay after id1 gives only the newer message"},
+    {"send": "a2", "frame": {"t": "hello", "v": 3, "device": "conf-a2", "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a2", "frame": {"t": "ok", "user": "ann"}},
+    {"send": "a2", "frame": {"t": "sub", "ch": "conf", "since": "#{id1}"}},
+    {"expect": "a2", "frame": {"t": "msg", "ch": "conf", "id": "#{id2}", "text": "hi owner", "hist": true}},
+    {"expect": "a2", "frame": {"t": "synced", "ch": "conf", "last": "#{id2}"}},
+
+    {"send": "a", "frame": {"t": "read", "ch": "conf", "id": "#{id2}"}, "note": "read markers reach the account's other sessions"},
+    {"expect": "a2", "frame": {"t": "read", "ch": "conf", "id": "#{id2}"}},
+
+    {"send": "a", "frame": {"t": "who", "ch": "conf"}},
+    {"expect": "a", "frame": {"t": "who", "ch": "conf", "users": ["ann", "owner"]}},
+
+    {"send": "a", "frame": {"t": "cmd", "rid": "t1", "name": "topic", "ch": "conf", "args": {"text": "mine now"}}, "note": "a member cannot change the topic"},
+    {"expect": "a", "frame": {"t": "res", "rid": "t1", "code": "perm", "ok": "!"}}
+  ]
+}

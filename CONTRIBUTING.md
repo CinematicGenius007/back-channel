@@ -74,6 +74,11 @@ matrix in `code/perms_test.go`. Hub behavior should use the loopback integration
 in `code/hub_test.go`. Crypto changes need both primitive tests and a relayed exchange
 test in `code/e2e_test.go`.
 
+A change to the wire protocol also needs a script in `code/conformance/` (format in its
+README), because other clients replay those scripts against the hub. A change to the e2e
+format needs new vectors: `go test -run TestE2EVectors -update-vectors .` rewrites
+`code/testdata/e2e-vectors.json`, and other clients must then open the new file.
+
 For concurrency changes, the race test is required. For crypto or syscall-adjacent
 changes, run the cross-build script as well.
 

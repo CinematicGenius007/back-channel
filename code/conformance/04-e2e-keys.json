@@ -1,0 +1,43 @@
+{
+  "name": "end-to-end channels: keyreq and keyshare are relayed live, ciphertext and epoch pass through",
+  "ref": "PROTOCOL.md §3, §3a",
+  "steps": [
+    {"open": "o"},
+    {"send": "o", "frame": {"t": "hello", "v": 3, "device": "conf-o", "pub": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "auth": {"user": "owner", "pass": "${owner_pass}"}}},
+    {"expect": "o", "frame": {"t": "ok", "user": "owner"}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u1", "name": "useradd", "args": {"name": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u1", "ok": true}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "c1", "name": "create", "args": {"name": "vault", "e2e": "on"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "c1", "ok": true, "channels": [{"name": "vault", "e2e": true, "epoch": 1}]}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "a1", "name": "add", "ch": "vault", "args": {"user": "ann"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "a1", "ok": true}},
+    {"send": "o", "frame": {"t": "sub", "ch": "vault", "since": 0}},
+    {"expect": "o", "frame": {"t": "synced", "ch": "vault"}},
+
+    {"open": "a"},
+    {"send": "a", "frame": {"t": "hello", "v": 3, "device": "conf-a", "pub": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a", "frame": {"t": "ok", "user": "ann", "channels": [{"name": "vault", "e2e": true, "epoch": 1}]}},
+    {"send": "a", "frame": {"t": "sub", "ch": "vault", "since": 0}},
+    {"expect": "a", "frame": {"t": "synced", "ch": "vault"}},
+    {"open": "a2"},
+    {"send": "a2", "frame": {"t": "hello", "v": 3, "device": "conf-a2", "pub": "DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a2", "frame": {"t": "ok", "user": "ann"}},
+    {"send": "a2", "frame": {"t": "sub", "ch": "vault", "since": 0}},
+    {"expect": "a2", "frame": {"t": "synced", "ch": "vault"}},
+
+    {"send": "o", "frame": {"t": "cmd", "rid": "p1", "name": "e2epeers", "ch": "vault"}},
+    {"expect": "o", "frame": {"t": "res", "rid": "p1", "ok": true, "peers": [{"user": "ann", "device": "conf-a", "pub": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}, {"user": "ann", "device": "conf-a2", "pub": "DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}},
+
+    {"send": "a", "frame": {"t": "keyreq", "ch": "vault", "epoch": 1}, "note": "the hub fills in who is asking"},
+    {"expect": "o", "frame": {"t": "keyreq", "ch": "vault", "epoch": 1, "from_user": "ann", "from_dev": "conf-a", "from_pub": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
+    {"send": "o", "frame": {"t": "keyshare", "ch": "vault", "epoch": 1, "to_user": "ann", "to_device": "conf-a", "from_pub": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "wrapped": "d3JhcHBlZA"}},
+    {"expect": "a", "frame": {"t": "keyshare", "ch": "vault", "epoch": 1, "from_pub": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "wrapped": "d3JhcHBlZA"}},
+    {"none": "a2", "frame": {"t": "keyshare"}, "note": "only the named device gets it"},
+
+    {"send": "a", "frame": {"t": "msg", "ch": "vault", "text": "Y2lwaGVydGV4dA", "epoch": 1}},
+    {"expect": "o", "frame": {"t": "msg", "ch": "vault", "from": "ann", "text": "Y2lwaGVydGV4dA", "epoch": 1}},
+
+    {"send": "o", "frame": {"t": "cmd", "rid": "r1", "name": "e2erotate", "ch": "vault"}},
+    {"expect": "o", "frame": {"t": "res", "rid": "r1", "ok": true, "channels": [{"name": "vault", "epoch": 2}]}}
+  ]
+}

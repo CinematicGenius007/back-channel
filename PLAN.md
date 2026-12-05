@@ -869,6 +869,24 @@ manifest entries in the GoReleaser config (published in 5.7).
 Done when: a Rust desktop client and a Go TUI client exchange messages, files and e2e keys
 in both directions in CI; `goreleaser release --snapshot` builds the desktop app too.
 
+Build order (set 2026-12-05):
+1. The contract, in Go. `code/conformance/*.json` are scripted exchanges with a hub, run
+   by `conformance_test.go`; the format is in `code/conformance/README.md`.
+   `code/testdata/e2e-vectors.json` holds keys, a wrapped key, a sealed message and a
+   sealed file, checked by `e2e_vectors_test.go`. Built.
+2. `client/` as a Cargo workspace and `bch-core`, part 1: frames, plain and pinned-TLS
+   connections, login and session resume, the conformance runner replaying every script
+   against `bch serve`, and the e2e module checked against the vectors. CI builds the
+   hub from the same commit and runs `cargo test`.
+3. `bch-core`, part 2: files over HTTP (with e2e sealing), keyreq and keyshare, secrets
+   through `keyring`, the local archive, the path race and the relay WebSocket, profile
+   sync.
+4. `bch-desktop`: the Tauri 2 shell and its front end, from the Paper boards.
+5. The cross-client test: the Go client and the Rust client exchange messages, files and
+   e2e keys in both directions, in CI.
+6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in
+   5.7).
+
 **Phase 5.4: extensions.**
 Packs in both clients; `bot` accounts and the reference bots; process extensions with the
 manifest, capabilities and lockfile; the Tailscale extension.
