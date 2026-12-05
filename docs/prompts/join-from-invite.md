@@ -43,7 +43,7 @@ it. Otherwise, tell me what to type and wait for the output.
 | After step | Look at | Expect |
 |---|---|---|
 | 1 | first line of output | no "not an invite link" error |
-| 4 | the status bar | `connected`, my username, the channel name |
+| 4 | the app's top row and message pane | my username and `online` in the top row, the channel name above the messages |
 | 4 | `bch secrets status` (in another terminal) | `session: yes`, `config.json: no secrets` |
 
 ## Never

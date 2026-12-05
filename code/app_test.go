@@ -423,3 +423,23 @@ func TestAppPasswordPromptIsMasked(t *testing.T) {
 		t.Fatal("ctrl-c should cancel a password prompt")
 	}
 }
+
+// The app shows a slash command above its output, with inline passwords masked.
+func TestAppEchoesCommands(t *testing.T) {
+	_, a := offlineClient(t, t.TempDir())
+	for in, want := range map[string]string{
+		"/admin stats":                                "› /admin stats",
+		"/admin useradd bob hunter2-pass":             "› /admin useradd bob ••••",
+		"/a adduser bob hunter2-pass":                 "› /a adduser bob ••••",
+		"/admin mod bob pass=hunter2-pass quota_mb=5": "› /admin mod bob pass=•••• quota_mb=5",
+		"/2":         "",
+		"/quit":      "",
+		"/find x":    "",
+		"/send f.go": "",
+		"hello":      "",
+	} {
+		if got := escRE.ReplaceAllString(a.echo(in), ""); got != want {
+			t.Errorf("echo(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

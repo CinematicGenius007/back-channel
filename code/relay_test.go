@@ -558,7 +558,7 @@ func TestRelayInviteLink(t *testing.T) {
 	if text := strings.Join(res.Lines, "\n"); !strings.Contains(text, "relay") || strings.Contains(text, "LAN addresses only") {
 		t.Fatalf("invite reply: %s", text)
 	}
-	if stats := strings.Join(mustOK(t, owner.cmd("stats", "", nil)).Lines, "\n"); !strings.Contains(stats, "relay: "+th.h.relay.url()+" · connected") {
+	if stats := strings.Join(mustOK(t, owner.cmd("stats", "", nil)).Lines, "\n"); !strings.Contains(stats, statRow("relay", th.h.relay.url()+" · connected")) {
 		t.Fatalf("stats: %s", stats)
 	}
 

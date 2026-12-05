@@ -426,7 +426,7 @@ roles of that day, even ones removed since. For a verified zip:
 
 ```
 /admin audit [N] [user=NAME] [ch=NAME]     last N entries (default 30)
-/admin stats                                users, channels, connections, storage, orphans, limits, relay and port mapping state
+/admin stats                                accounts, channels, connections, storage, unreferenced files, sign-up, relay and port mapping state (limits: /admin set)
 /admin status                               the same
 /admin prune                                delete files no message references any more
 ```

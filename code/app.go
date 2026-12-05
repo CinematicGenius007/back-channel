@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -544,12 +545,49 @@ func (a *app) submit(line string) {
 	}
 	a.histPos = len(a.hist)
 	a.scroll, a.unseen = 0, 0
+	if e := a.echo(line); e != "" {
+		c.addLine(c.active, e)
+	}
 	if a.appCommand(line) {
 		return
 	}
 	if !c.handleInput(line) {
 		a.quit = true
 	}
+}
+
+// noEcho are commands that move to another channel or screen, or quit; /send, whose
+// file line says it; and the ones a tap on a file line runs (an echo would move the line
+// under the finger).
+var noEcho = map[string]bool{"q": true, "quit": true, "exit": true, "c": true, "ch": true, "switch": true, "go": true,
+	"n": true, "next": true, "p": true, "prev": true, "clear": true, "manage": true, "join": true, "dm": true,
+	"find": true, "send": true, "s": true, "f": true, "get": true, "g": true, "open": true, "o": true}
+
+// echo is the line the app puts above a slash command's output, so the output says
+// what produced it ("" for none). The classic TUI needs none: the terminal keeps the
+// typed line. Passwords typed inline are masked.
+func (a *app) echo(line string) string {
+	f := fields(strings.TrimSpace(line))
+	if len(f) == 0 || !strings.HasPrefix(f[0], "/") || asFilePath(line) != "" {
+		return ""
+	}
+	name := strings.ToLower(f[0][1:])
+	if _, err := strconv.Atoi(name); err == nil || noEcho[name] {
+		return ""
+	}
+	if a.c.chanByName(name) != nil && !isBuiltin(name) {
+		return ""
+	}
+	for i, w := range f {
+		if k, _, ok := strings.Cut(w, "="); ok && (strings.EqualFold(k, "pass") || strings.EqualFold(k, "password")) {
+			f[i] = k + "=••••"
+		}
+	}
+	if (name == "admin" || name == "a") && len(f) >= 4 && (f[1] == "useradd" || f[1] == "adduser") {
+		f[3] = "••••" // /admin useradd NAME PASSWORD
+		f = f[:4]
+	}
+	return dim("›") + " " + bold(strings.Join(f, " "))
 }
 
 // appCommand handles the few commands that only exist in the app TUI.

@@ -209,19 +209,15 @@ func (a *app) drawMain(cv *canvas) [2]int {
 		stl = style{rev: true}
 	}
 	cv.fill(0, statusY, a.w, 1, stl)
-	hint := "PgUp/PgDn scroll · F1 help"
-	if a.mouse && a.w >= 100 {
-		hint = "Shift+drag selects text · " + hint
+	st, fg := a.status, a.th.copy
+	if c.online.Load() && strings.HasPrefix(st, "connected") {
+		st, fg = a.shortStatus(), a.th.muted
 	}
-	hw := 0
-	if a.w >= 70 {
-		hw = cv.textR(a.w-1, statusY, a.w/2, hint, style{fg: a.th.muted, bg: stl.bg, rev: stl.rev})
-	}
-	st := a.status
 	if a.typing != "" {
 		st += " · " + a.typing
+		fg = a.th.copy
 	}
-	cv.text(1, statusY, a.w-hw-3, clip(st, a.w-hw-3), style{fg: a.th.copy, bg: stl.bg, rev: stl.rev})
+	cv.text(1, statusY, a.w-2, clip(st, a.w-2), style{fg: fg, bg: stl.bg, rev: stl.rev})
 
 	var cur [2]int
 	if a.findOn {
@@ -234,6 +230,29 @@ func (a *app) drawMain(cv *canvas) [2]int {
 		a.drawSuggestions(cv, inputY)
 	}
 	return cur
+}
+
+// shortStatus is the status line while connected. The title row already shows the
+// account and hub, the message pane the channel and topic, and the info panel the
+// role, so this keeps only what is shown nowhere else.
+func (a *app) shortStatus() string {
+	c := a.c
+	s := "connected"
+	if p := c.pathName(); p != "" {
+		s += " · " + p
+	}
+	if ch := c.active; ch != nil && !c.legacy {
+		if a.infoWidth() == 0 && ch.role != "" && ch.kind != kindDM {
+			s += " · " + ch.role
+		}
+		if ch.expire > 0 {
+			s += " · 🔥 " + fmtExpire(ch.expire)
+		}
+	}
+	if c.clipOn.Load() {
+		s += " · 📋 sync"
+	}
+	return s
 }
 
 func (a *app) activeIndex() int {

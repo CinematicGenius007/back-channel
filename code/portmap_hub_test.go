@@ -124,7 +124,7 @@ func TestPortmapHubMapsAdvertisesRenewsAndUnmaps(t *testing.T) {
 
 	owner := ownerOf(t, th)
 	st := strings.Join(mustOK(t, owner.cmd("stats", "", nil)).Lines, "\n")
-	for _, want := range []string{"port mapping: 203.0.113.10", fmt.Sprintf("ports %d and %d via pcp", th.port, th.port+1), "expires "} {
+	for _, want := range []string{statRow("port mapping", "203.0.113.10"), fmt.Sprintf("ports %d and %d via pcp", th.port, th.port+1), "expires "} {
 		if !strings.Contains(st, want) {
 			t.Fatalf("stats lacks %q:\n%s", want, st)
 		}

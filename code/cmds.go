@@ -1001,23 +1001,28 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				orphanBytes += f.Size
 			}
 		}
-		L := h.lim()
+		dms := len(h.st.Channels) - h.channelCount()
 		lines := []string{
-			fmt.Sprintf("uptime %s · %d users (%d banned/disabled) · %d channels · %d DMs · %d connections online",
-				humanDur(time.Since(h.started)), len(h.st.Users), banned, h.channelCount(), len(h.st.Channels)-h.channelCount(), len(h.sessions)),
-			fmt.Sprintf("%d messages in memory · %d files, %s on disk · %d unreferenced files (%s) — /admin prune",
-				nmsg, len(h.st.Files), humanSize(h.totalBytes), orphans, humanSize(orphanBytes)),
-			fmt.Sprintf("registration=%s guest_access=%v allow_user_channels=%v default_channel=%s",
-				S.Registration, S.GuestAccess, S.AllowUserChannels, S.DefaultChannel),
-			fmt.Sprintf("limits: msg_rate=%g burst=%g max_msg_kb=%d upload_rate=%g/min max_file_mb=%d quota_mb=%d invite_rate=%g/h login_rate=%g/min conn_rate=%g/min sessions_max=%d conns_per_user=%d max_uploads=%d auto_mute=%d hits→%d min",
-				L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB, L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads, L.AutoMuteHits, L.AutoMuteMin),
+			statRow("uptime", humanDur(time.Since(h.started))),
+			statRow("accounts", fmt.Sprintf("%d (%d banned or disabled)", len(h.st.Users), banned)),
+			statRow("channels", fmt.Sprintf("%d · %s", h.channelCount(), plural(dms, "DM", ""))),
+			statRow("online", plural(len(h.sessions), "connection", "")),
+			statRow("messages", fmt.Sprintf("%d in memory", nmsg)),
+			statRow("files", fmt.Sprintf("%d, %s on disk", len(h.st.Files), humanSize(h.totalBytes))),
 		}
-		if line := h.relayLine(); line != "" {
-			lines = append(lines, line)
+		if orphans > 0 {
+			lines = append(lines, statRow("unreferenced", fmt.Sprintf("%s, %s — /admin prune", plural(orphans, "file", ""), humanSize(orphanBytes))))
 		}
-		if line := h.portmapLine(); line != "" {
-			lines = append(lines, line)
+		lines = append(lines,
+			statRow("sign-up", S.Registration+" · guests "+onOff(S.GuestAccess)+" · user channels "+onOff(S.AllowUserChannels)),
+			statRow("default", "#"+S.DefaultChannel),
+		)
+		for _, line := range []string{h.relayLine(), h.portmapLine()} {
+			if k, v, ok := strings.Cut(line, ": "); ok {
+				lines = append(lines, statRow(k, v))
+			}
 		}
+		lines = append(lines, statRow("limits", "/admin set"))
 		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
 
 	case "prune":
@@ -1126,15 +1131,49 @@ func (h *hub) channelCount() int {
 func (h *hub) settingsLines() []string {
 	S := h.st.Settings
 	L := S.Limits
-	return []string{
-		"server settings (/admin set KEY VALUE):",
-		fmt.Sprintf("  registration=%s   allow_user_channels=%v   default_channel=%s   guest_access=%v   legacy_token=%s", S.Registration, S.AllowUserChannels, S.DefaultChannel, S.GuestAccess, S.LegacyToken),
-		fmt.Sprintf("  max_users=%d   max_channels=%d   public_addr=%s   typing=%s   portmap=%s", S.MaxUsers, S.MaxChannels, orDash(S.PublicAddr), onOff(!S.NoTyping), onOff(h.portmapWanted())),
-		fmt.Sprintf("  msg_rate=%g   msg_burst=%g   max_msg_kb=%d   upload_rate=%g   max_file_mb=%d   quota_mb=%d", L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB),
-		fmt.Sprintf("  invite_rate=%g   login_rate=%g   conn_rate=%g   sessions_max=%d   conns_per_user=%d   max_uploads=%d", L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads),
-		fmt.Sprintf("  auto_mute_hits=%d   auto_mute_min=%d", L.AutoMuteHits, L.AutoMuteMin),
+	type row struct {
+		group string
+		kvs   []string
 	}
+	r := func(group string, kvs ...string) row { return row{group, kvs} }
+	g := func(f float64) string { return fmt.Sprintf("%g", f) }
+	d := func(n any) string { return fmt.Sprint(n) }
+	rows := []row{
+		r("access", "registration", S.Registration, "guest_access", fmt.Sprint(S.GuestAccess), "allow_user_channels", fmt.Sprint(S.AllowUserChannels)),
+		r("", "default_channel", S.DefaultChannel, "legacy_token", S.LegacyToken),
+		r("size", "max_users", d(S.MaxUsers), "max_channels", d(S.MaxChannels)),
+		r("network", "public_addr", orDash(S.PublicAddr), "portmap", onOff(h.portmapWanted()), "typing", onOff(!S.NoTyping)),
+		r("messages", "msg_rate", g(L.MsgRate), "msg_burst", g(L.MsgBurst), "max_msg_kb", d(L.MaxMsgKB)),
+		r("files", "upload_rate", g(L.UploadRate), "max_file_mb", d(L.MaxFileMB), "quota_mb", d(L.QuotaMB)),
+		r("", "max_uploads", d(L.MaxUploads)),
+		r("logins", "login_rate", g(L.LoginRate), "conn_rate", g(L.ConnRate), "invite_rate", g(L.InviteRate)),
+		r("", "sessions_max", d(L.SessionsMax), "conns_per_user", d(L.ConnsPerUser)),
+		r("auto-mute", "auto_mute_hits", d(L.AutoMuteHits), "auto_mute_min", d(L.AutoMuteMin)),
+	}
+	// each column as wide as its widest KEY=VALUE, so the columns line up
+	var width []int
+	for _, x := range rows {
+		for i := 0; i+1 < len(x.kvs); i += 2 {
+			if c := i / 2; c >= len(width) {
+				width = append(width, 0)
+			}
+			width[i/2] = max(width[i/2], len(x.kvs[i])+1+len(x.kvs[i+1]))
+		}
+	}
+	lines := []string{"server settings · change one with /admin set KEY VALUE"}
+	for _, x := range rows {
+		var b strings.Builder
+		for i := 0; i+1 < len(x.kvs); i += 2 {
+			fmt.Fprintf(&b, "%-*s", width[i/2]+3, x.kvs[i]+"="+x.kvs[i+1])
+		}
+		lines = append(lines, statRow(x.group, strings.TrimRight(b.String(), " ")))
+	}
+	return lines
 }
+
+// statRow is one "label  value" row of /admin stats and /admin settings, the labels
+// padded so the values line up.
+func statRow(label, value string) string { return fmt.Sprintf("%-13s %s", label, value) }
 
 // applySetting sets one server setting from a string; returns an error message or "".
 func (h *hub) applySetting(k, v string) string {

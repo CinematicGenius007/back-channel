@@ -61,7 +61,7 @@ the output.
 |---|---|---|
 | 4 | macOS `launchctl list \| grep backchannel`, Linux `systemctl status bch`, Windows `Get-ScheduledTask 'backchannel hub'` | loaded / active / Ready |
 | 4 | `bch discover` (same network) | the hub's address |
-| 6 | the app's status bar | `connected` and `owner` |
+| 6 | the app's top row | `owner@` and the hub address on the left, `online` on the right |
 | 7 | `/invite` | a line starting `link:` with `bch://join?c=` |
 | 7 | the invite reply | if it ends with "the link holds LAN addresses only", people elsewhere can't use it until `/admin set public_addr HOST` |
 

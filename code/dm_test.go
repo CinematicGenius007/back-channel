@@ -343,7 +343,7 @@ func TestDMInvisible(t *testing.T) {
 
 	// admin views: a count, never names
 	stats := strings.Join(mustOK(t, owner.cmd("stats", "", nil)).Lines, "\n")
-	if !strings.Contains(stats, "1 DMs") || strings.Contains(stats, dm) {
+	if !strings.Contains(stats, "1 DM") || strings.Contains(stats, dm) {
 		t.Errorf("stats:\n%s", stats)
 	}
 	audit := strings.Join(mustOK(t, owner.cmd("audit", "", map[string]string{"n": "200"})).Lines, "\n")
