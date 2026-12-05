@@ -881,10 +881,17 @@ Build order (set 2026-12-05):
    (`.github/workflows/client.yml`) has not run yet on Linux or Windows.
 3. `bch-core`, part 2: files over HTTP (with e2e sealing), keyreq and keyshare, secrets
    through `keyring`, the local archive, the path race and the relay WebSocket, profile
-   sync. Built. Left to the app: trust-on-first-use for a `tls://` address with no
-   fingerprint, and the reconnect loop's 30 s relay back-off.
+   sync. Built. The two items left to the app are done in step 4: setup shows the
+   fingerprint of a `tls://` address that came without one before pinning it, and the
+   session reconnects with a back-off from 1 s doubling to 30 s.
 4. `bch-desktop`: the Tauri 2 shell and its front end, from the Paper boards. The front
-   end is Svelte 5 with TypeScript (decided 2026-12-05).
+   end is Svelte 5 with TypeScript (decided 2026-12-05). Built: `bch-core`'s
+   `client.rs` session, setup with LAN discovery, sign-on, the main window (rooms, DMs,
+   messages, attachments, People, Files and Info), the New room, Invite and Verify
+   sheets, DM pop-out windows, and settings. Not built: clipboard sync (`bch-core` has
+   no clipboard transport), signed account export, and the settings boards' extra
+   controls (launch and reconnect options, saved hubs, notification rules, session
+   management, diagnostics). Appearance and notifications are local to the device.
 5. The cross-client test: the Go client and the Rust client exchange messages, files and
    e2e keys in both directions, in CI.
 6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in
