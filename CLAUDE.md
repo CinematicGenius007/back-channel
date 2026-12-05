@@ -104,6 +104,22 @@ mapping is wired in (`portmap=on|off`, `-portmap`; default on with `-public`, ne
 tested against fake gateways only, never a real router. PLAN.md §15 ("5.1 built
 differences") records what differs from the plan.
 
+**Phase 5.3 (2026-12-05): Rust core and desktop, built; CI has never run.**
+`client/` is a Cargo workspace: `bch-core` (wire types, pinned TLS, HTTP files, e2e
+`KeyRing`, sealed secrets via `keyring`, the Go-compatible archive, path race, relay
+WebSocket, profile sync, LAN discovery, join and DM links, and `client.rs`, a UI-agnostic
+session with events and a `ClientHandle`) and `bch-desktop` (Tauri 2, Svelte 5 + TS,
+screens from `client/bch-desktop/design/`). Tests replay `code/conformance/*.json`, check
+`code/testdata/e2e-vectors.json`, drive real hubs, and `tests/cross_client.rs` runs the Go
+classic TUI over pipes against a Rust session (messages, files, e2e keys, both ways). The
+desktop app keeps its own data dir; its secrets sit sealed in `private/`. Sealed file
+names write '/' as '_' in both clients (the hub keeps only what follows the last '/').
+`release.yml` builds the desktop ZIPs natively and a script writes the `backchannel` cask
+and Scoop manifest, because GoReleaser OSS cannot feed prebuilt files into those. Not
+built: desktop clipboard sync, signed account export, the settings boards' extra
+controls. The main window, sheets and pop-outs have not been checked by eye: synthetic
+input could not drive the app. PLAN.md 5.3 has the details.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
