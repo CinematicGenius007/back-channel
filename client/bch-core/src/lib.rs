@@ -1,8 +1,10 @@
 pub mod archive;
+pub mod client;
 pub mod conn;
 pub mod e2e;
 pub mod files;
 pub mod http;
+pub mod joinlink;
 pub mod keys;
 pub mod prefs;
 pub mod proto;

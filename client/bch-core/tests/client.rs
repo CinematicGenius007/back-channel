@@ -1,0 +1,279 @@
+mod common;
+
+use bch_core::{
+    client::{Client, ClientConfig, Event},
+    conn::Conn,
+    proto::{Auth, Msg},
+    secrets::MemoryKeyStore,
+};
+use common::Hub;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+// The Go harness picks two adjacent ports and releases them before starting the hub.
+static HUB_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn event(events: &mut mpsc::Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Event {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let item = events.recv().await.expect("session stopped");
+            if predicate(&item) {
+                return item;
+            }
+            if let Event::Error { code, text } = item {
+                panic!("unexpected session error {code}: {text}");
+            }
+        }
+    })
+    .await
+    .expect("expected session event")
+}
+
+async fn channels(events: &mut mpsc::Receiver<Event>, name: &str) {
+    event(events, |item| matches!(item, Event::Channels(channels) if channels.iter().any(|ch| ch.name == name))).await;
+}
+
+async fn login_owner(hub: &Hub) -> (Conn, String) {
+    let mut owner = Conn::connect(hub.addr(), hub.fingerprint.as_deref())
+        .await
+        .unwrap();
+    let ok = owner
+        .login(&Msg {
+            t: "hello".into(),
+            v: 3,
+            device: "owner-test".into(),
+            auth: Some(Auth {
+                user: "owner".into(),
+                pass: hub.password.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (
+        owner,
+        ok.channels.into_iter().find(|ch| ch.default).unwrap().name,
+    )
+}
+
+#[tokio::test]
+async fn invite_signup_message_and_resume() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&["-tls", "-public-addr", "127.0.0.1"]).unwrap();
+    let (mut owner, ch) = login_owner(&hub).await;
+    owner
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "invite".into(),
+            ch: ch.clone(),
+            rid: "invite".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let invite = timeout(Duration::from_secs(5), owner.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(invite.ok && invite.rid == "invite");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let (client, mut events) = Client::start_with_store(dir.path(), store.clone());
+    event(&mut events, |item| matches!(item, Event::NeedsSignIn)).await;
+    let code = client.apply_link(&invite.link).await.unwrap();
+    client
+        .sign_up(code, "tester", "test-pass-123")
+        .await
+        .unwrap();
+    channels(&mut events, &ch).await;
+    owner
+        .send(&Msg {
+            t: "msg".into(),
+            ch: ch.clone(),
+            text: "first message".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    event(
+        &mut events,
+        |item| matches!(item, Event::Message { msg, .. } if msg.text == "first message"),
+    )
+    .await;
+    let history = client.history(&ch).await.unwrap();
+    let config = ClientConfig::load(dir.path()).unwrap();
+    assert_eq!(config.last_ids[&ch], history.last().unwrap().id);
+    let json = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+    for secret in ["session", "e2e_priv", "e2e_keys", "test-pass-123"] {
+        assert!(!json.contains(secret));
+    }
+    client.shutdown().await.unwrap();
+
+    owner
+        .send(&Msg {
+            t: "msg".into(),
+            ch: ch.clone(),
+            text: "while away".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (resumed, mut events) = Client::start_with_store(dir.path(), store);
+    let item = event(&mut events, |item| {
+        matches!(
+            item,
+            Event::NeedsSignIn
+                | Event::State {
+                    connected: true,
+                    ..
+                }
+        )
+    })
+    .await;
+    assert!(matches!(item, Event::State { user, .. } if user == "tester"));
+    channels(&mut events, &ch).await;
+    event(
+        &mut events,
+        |item| matches!(item, Event::Message { msg, .. } if msg.text == "while away"),
+    )
+    .await;
+    let history = resumed.history(ch).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].hist);
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_room_replays_held_message_on_second_device() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let (owner, mut owner_events) = Client::start_with_store(a.path(), store.clone());
+    owner.set_hub(hub.addr(), None).await.unwrap();
+    owner.sign_in("owner", &hub.password).await.unwrap();
+    owner.create_channel("vault", true).await.unwrap();
+    channels(&mut owner_events, "vault").await;
+    let (mut admin, _) = login_owner(&hub).await;
+    admin
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "settings".into(),
+            ch: "vault".into(),
+            args: [("expire".into(), "10m".into())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    event(&mut owner_events, |item| {
+        matches!(item, Event::Channels(channels) if
+            channels.iter().any(|ch| ch.name == "vault" && ch.e2e && ch.expire == 600)
+        )
+    })
+    .await;
+    owner.send("VAULT", "private note").await.unwrap();
+    event(
+        &mut owner_events,
+        |item| matches!(item, Event::Message { msg, .. } if msg.text == "private note"),
+    )
+    .await;
+
+    let (device, mut events) = Client::start_with_store(b.path(), store.clone());
+    device.set_hub(hub.addr(), None).await.unwrap();
+    device.sign_in("owner", &hub.password).await.unwrap();
+    channels(&mut events, "vault").await;
+    let held = event(
+        &mut events,
+        |item| matches!(item, Event::Message { ch, msg } if ch == "vault" && msg.held),
+    )
+    .await;
+    let clear = event(&mut events, |item| matches!(item, Event::Message { ch, msg } if ch == "vault" && msg.text == "private note")).await;
+    assert!(
+        matches!((held, clear), (Event::Message { msg: held, .. }, Event::Message { msg: clear, .. }) if held.id == clear.id && held.text.is_empty())
+    );
+    assert_eq!(device.history("vault").await.unwrap().len(), 1);
+    device.shutdown().await.unwrap();
+
+    let (resumed, mut events) = Client::start_with_store(b.path(), store);
+    channels(&mut events, "vault").await;
+    resumed.send("vault", "key survived restart").await.unwrap();
+    event(
+        &mut owner_events,
+        |item| matches!(item, Event::Message { msg, .. } if msg.text == "key survived restart"),
+    )
+    .await;
+    resumed.shutdown().await.unwrap();
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnects_after_socket_drop() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = proxy.local_addr().unwrap().to_string();
+    let upstream = hub.addr();
+    let (cut, mut cutting) = oneshot::channel();
+    let forward = tokio::spawn(async move {
+        let (mut peer, _) = proxy.accept().await.unwrap();
+        let mut server = TcpStream::connect(&upstream).await.unwrap();
+        tokio::select! {
+            result = copy_bidirectional(&mut peer, &mut server) => { result.unwrap(); }
+            _ = &mut cutting => {}
+        }
+        drop((peer, server));
+        let (mut peer, _) = proxy.accept().await.unwrap();
+        let mut server = TcpStream::connect(&upstream).await.unwrap();
+        copy_bidirectional(&mut peer, &mut server).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (client, mut events) =
+        Client::start_with_store(dir.path(), Arc::new(MemoryKeyStore::default()));
+    client.set_hub(address, None).await.unwrap();
+    client.sign_in("owner", &hub.password).await.unwrap();
+    event(&mut events, |item| {
+        matches!(
+            item,
+            Event::State {
+                connected: true,
+                ..
+            }
+        )
+    })
+    .await;
+    cut.send(()).unwrap();
+    event(
+        &mut events,
+        |item| matches!(item, Event::Error { code, .. } if code == "connection"),
+    )
+    .await;
+    event(&mut events, |item| {
+        matches!(
+            item,
+            Event::State {
+                connected: false,
+                ..
+            }
+        )
+    })
+    .await;
+    event(&mut events, |item| {
+        matches!(
+            item,
+            Event::State {
+                connected: true,
+                ..
+            }
+        )
+    })
+    .await;
+    client.shutdown().await.unwrap();
+    forward.await.unwrap();
+}

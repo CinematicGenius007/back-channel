@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
 };
 
-pub trait KeyStore {
+pub trait KeyStore: Sync {
     fn get(&self, id: &str) -> io::Result<Option<[u8; 32]>>;
     fn set(&self, id: &str, key: &[u8; 32]) -> io::Result<()>;
     fn delete(&self, id: &str) -> io::Result<()>;
