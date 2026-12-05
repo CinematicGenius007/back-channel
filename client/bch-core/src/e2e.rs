@@ -93,6 +93,14 @@ pub fn encrypt_text(key: &[u8], ch: &str, epoch: i64, text: &str) -> Result<Stri
 pub fn decrypt_text(key: &[u8], ch: &str, epoch: i64, payload: &str) -> Result<String, Error> {
     Ok(String::from_utf8(gcm_open(key, payload, &aad(ch, epoch))?)?)
 }
+/// Seals a file name like text, then swaps '/' for '_'. The hub keeps only what follows
+/// the last '/' of an upload name, and standard base64 never contains '_'.
+pub fn encrypt_name(key: &[u8], ch: &str, epoch: i64, name: &str) -> Result<String, Error> {
+    Ok(encrypt_text(key, ch, epoch, name)?.replace('/', "_"))
+}
+pub fn decrypt_name(key: &[u8], ch: &str, epoch: i64, payload: &str) -> Result<String, Error> {
+    decrypt_text(key, ch, epoch, &payload.replace('_', "/"))
+}
 pub fn encrypt_file(key: &[u8], ch: &str, epoch: i64, data: &[u8]) -> Result<Vec<u8>, Error> {
     crypt(key, data, &aad(ch, epoch), true)
 }

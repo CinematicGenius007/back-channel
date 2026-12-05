@@ -74,3 +74,17 @@ fn go_vectors_and_round_trips() {
         key
     );
 }
+
+#[test]
+fn sealed_names_have_no_slash() {
+    let key = [7u8; 32];
+    let name = "quarterly report (final) — v2.pdf";
+    for _ in 0..200 {
+        let sealed = bch_core::e2e::encrypt_name(&key, "design", 1, name).unwrap();
+        assert!(!sealed.contains('/'), "{sealed}");
+        assert_eq!(
+            bch_core::e2e::decrypt_name(&key, "design", 1, &sealed).unwrap(),
+            name
+        );
+    }
+}

@@ -882,7 +882,8 @@ Build order (set 2026-12-05):
 3. `bch-core`, part 2: files over HTTP (with e2e sealing), keyreq and keyshare, secrets
    through `keyring`, the local archive, the path race and the relay WebSocket, profile
    sync.
-4. `bch-desktop`: the Tauri 2 shell and its front end, from the Paper boards.
+4. `bch-desktop`: the Tauri 2 shell and its front end, from the Paper boards. The front
+   end is Svelte 5 with TypeScript (decided 2026-12-05).
 5. The cross-client test: the Go client and the Rust client exchange messages, files and
    e2e keys in both directions, in CI.
 6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in

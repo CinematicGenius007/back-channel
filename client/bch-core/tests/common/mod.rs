@@ -57,7 +57,7 @@ fn binary() -> Result<PathBuf, String> {
 
 pub struct Hub {
     child: Option<Child>,
-    dir: PathBuf,
+    pub dir: PathBuf,
     pub port: u16,
     pub password: String,
     pub fingerprint: Option<String>,

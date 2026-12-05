@@ -90,7 +90,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
-trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 
 pub struct Conn {
@@ -99,46 +99,53 @@ pub struct Conn {
     replay: VecDeque<Vec<u8>>,
 }
 
+pub(crate) async fn connect_transport(
+    addr: impl ToSocketAddrs,
+    pin: Option<&str>,
+) -> Result<Box<dyn Transport>, Error> {
+    let tcp = TcpStream::connect(addr).await?;
+    Ok(if let Some(pin) = pin {
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = Arc::new(PinVerifier {
+            want: normalize_fp(pin),
+            mismatch: Mutex::new(None),
+            algorithms: provider.signature_verification_algorithms,
+        });
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+        // Using the peer IP avoids DNS-based SNI. The pin identifies the hub.
+        let server_name = ServerName::IpAddress(tcp.peer_addr()?.ip().into());
+        match TlsConnector::from(Arc::new(config))
+            .connect(server_name, tcp)
+            .await
+        {
+            Ok(tls) => Box::new(tls),
+            Err(err) => {
+                let got = verifier
+                    .mismatch
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
+                return Err(match got {
+                    Some(got) => Error::PinMismatch {
+                        want: pin.into(),
+                        got,
+                    },
+                    None => err.into(),
+                });
+            }
+        }
+    } else {
+        Box::new(tcp)
+    })
+}
+
 impl Conn {
     pub async fn connect(addr: impl ToSocketAddrs, pin: Option<&str>) -> Result<Self, Error> {
-        let tcp = TcpStream::connect(addr).await?;
-        let stream: Box<dyn Transport> = if let Some(pin) = pin {
-            let provider = rustls::crypto::ring::default_provider();
-            let verifier = Arc::new(PinVerifier {
-                want: normalize_fp(pin),
-                mismatch: Mutex::new(None),
-                algorithms: provider.signature_verification_algorithms,
-            });
-            let config = ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_protocol_versions(&[&rustls::version::TLS13])?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier.clone())
-                .with_no_client_auth();
-            // Using the peer IP avoids DNS-based SNI. The pin identifies the hub.
-            let server_name = ServerName::IpAddress(tcp.peer_addr()?.ip().into());
-            match TlsConnector::from(Arc::new(config))
-                .connect(server_name, tcp)
-                .await
-            {
-                Ok(tls) => Box::new(tls),
-                Err(err) => {
-                    let got = verifier
-                        .mismatch
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .take();
-                    return Err(match got {
-                        Some(got) => Error::PinMismatch {
-                            want: pin.into(),
-                            got,
-                        },
-                        None => err.into(),
-                    });
-                }
-            }
-        } else {
-            Box::new(tcp)
-        };
+        let stream = connect_transport(addr, pin).await?;
         Ok(Self {
             stream: BufReader::new(stream),
             pending: Vec::new(),

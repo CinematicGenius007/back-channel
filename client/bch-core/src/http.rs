@@ -1,0 +1,276 @@
+//! Minimal HTTP/1.1 transport for the hub's separate HTTP port.
+use crate::conn::{Error, connect_transport};
+use std::{collections::BTreeMap, io};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+
+pub struct HubHttp {
+    addr: String,
+    pin: Option<String>,
+    pub(crate) device: String,
+}
+
+pub struct Response {
+    pub status: u16,
+    /// Header names are lowercase.
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HubHttp {
+    /// Pass the HTTP address (usually the protocol port plus one).
+    pub fn new(addr: impl Into<String>, pin: Option<&str>) -> Self {
+        Self {
+            addr: addr.into(),
+            pin: pin.map(str::to_owned),
+            device: String::new(),
+        }
+    }
+
+    pub fn with_device(mut self, device: impl Into<String>) -> Self {
+        self.device = device.into();
+        self
+    }
+
+    /// A present body, including an empty slice, uses Expect: 100-continue.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        session: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Response, Error> {
+        if [method, path, &self.addr, session].iter().any(|s| {
+            s.bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        }) || !path.starts_with('/')
+        {
+            return Err(invalid("invalid HTTP request field").into());
+        }
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.addr
+        );
+        if !session.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {session}\r\n"));
+        }
+        if let Some(body) = body {
+            head.push_str(&format!(
+                "Content-Length: {}\r\nExpect: 100-continue\r\n",
+                body.len()
+            ));
+        }
+        head.push_str("\r\n");
+        let stream = connect_transport(self.addr.as_str(), self.pin.as_deref()).await?;
+        Ok(exchange(BufReader::new(stream), method, &head, body).await?)
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+async fn line(stream: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
+    let mut line = String::new();
+    stream.take(8192).read_line(&mut line).await?;
+    line.strip_suffix("\r\n")
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("incomplete or oversized HTTP line"))
+}
+
+async fn response_head(stream: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Response> {
+    let status_line = line(stream).await?;
+    let mut parts = status_line.split_ascii_whitespace();
+    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        return Err(invalid("invalid HTTP version"));
+    }
+    let status = parts
+        .next()
+        .filter(|s| s.len() == 3)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|s| (100..600).contains(s))
+        .ok_or_else(|| invalid("invalid HTTP status"))?;
+    let mut headers = BTreeMap::new();
+    loop {
+        let line = line(stream).await?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("invalid HTTP header"))?;
+        let name = name.to_ascii_lowercase();
+        if let Some(previous) = headers.insert(name.clone(), value.trim().to_owned())
+            && name == "content-length"
+            && previous != value.trim()
+        {
+            return Err(invalid("conflicting Content-Length headers"));
+        }
+    }
+    Ok(Response {
+        status,
+        headers,
+        body: Vec::new(),
+    })
+}
+
+async fn read_exact_body(
+    stream: &mut (impl AsyncBufRead + Unpin),
+    length: u64,
+    body: &mut Vec<u8>,
+) -> io::Result<()> {
+    if stream.take(length).read_to_end(body).await? as u64 != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated HTTP body",
+        ));
+    }
+    Ok(())
+}
+
+async fn exchange(
+    mut stream: impl AsyncBufRead + AsyncWrite + Unpin,
+    method: &str,
+    head: &str,
+    mut body: Option<&[u8]>,
+) -> io::Result<Response> {
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+    let mut response = loop {
+        let response = response_head(&mut stream).await?;
+        match response.status {
+            100 => {
+                if let Some(body) = body.take() {
+                    stream.write_all(body).await?;
+                    stream.flush().await?;
+                }
+            }
+            101 => return Err(invalid("HTTP upgrade is unsupported")),
+            102..=199 => {}
+            _ => break response,
+        }
+    };
+    if method == "HEAD" || matches!(response.status, 204 | 304) {
+        return Ok(response);
+    }
+    if let Some(encoding) = response.headers.get("transfer-encoding") {
+        if !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(invalid("unsupported transfer encoding"));
+        }
+        loop {
+            let size = line(&mut stream).await?;
+            let size = size.split(';').next().unwrap_or_default();
+            let size =
+                u64::from_str_radix(size, 16).map_err(|_| invalid("invalid HTTP chunk size"))?;
+            if size == 0 {
+                break;
+            }
+            read_exact_body(&mut stream, size, &mut response.body).await?;
+            if !line(&mut stream).await?.is_empty() {
+                return Err(invalid("invalid HTTP chunk ending"));
+            }
+        }
+    } else if let Some(length) = response.headers.get("content-length") {
+        let length = length
+            .parse()
+            .map_err(|_| invalid("invalid Content-Length"))?;
+        read_exact_body(&mut stream, length, &mut response.body).await?;
+    } else {
+        stream.read_to_end(&mut response.body).await?;
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn status_and_headers() {
+        let response =
+            response_head(&mut &b"HTTP/1.1 206 Partial Content\r\nX-Test:  a:b \r\n\r\n"[..])
+                .await
+                .unwrap();
+        assert_eq!(response.status, 206);
+        assert_eq!(response.headers["x-test"], "a:b");
+        for bad in [
+            "bogus 200 OK\r\n\r\n",
+            "HTTP/1.1 yes\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nmissing colon\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        ] {
+            assert!(response_head(&mut bad.as_bytes()).await.is_err(), "{bad:?}");
+        }
+    }
+
+    async fn scripted(reply: &'static [u8], upload: Option<&[u8]>) -> io::Result<Response> {
+        let (client, mut server) = duplex(1024);
+        let peer = async move {
+            let mut head = [0; 4];
+            server.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"head");
+            server.write_all(reply).await.unwrap();
+        };
+        let (response, ()) = tokio::join!(
+            exchange(BufReader::new(client), "GET", "head", upload),
+            peer
+        );
+        response
+    }
+
+    #[tokio::test]
+    async fn body_framing() {
+        let response = scripted(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcignored",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.body, b"abc");
+        let response = scripted(b"HTTP/1.1 200 OK\r\n\r\nabc", None).await.unwrap();
+        assert_eq!(response.body, b"abc");
+        let err = scripted(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc", None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn expect_continue_and_early_refusal() {
+        for permitted in [true, false] {
+            let (client, mut server) = duplex(1024);
+            let peer = async move {
+                let mut reader = BufReader::new(&mut server);
+                assert_eq!(line(&mut reader).await.unwrap(), "head");
+                assert!(reader.buffer().is_empty());
+                if permitted {
+                    reader
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut payload = [0; 3];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload, b"abc");
+                    reader
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    reader
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+                }
+            };
+            let (response, ()) = tokio::join!(
+                exchange(BufReader::new(client), "PUT", "head\r\n", Some(b"abc")),
+                peer
+            );
+            assert_eq!(response.unwrap().status, if permitted { 200 } else { 403 });
+        }
+    }
+}

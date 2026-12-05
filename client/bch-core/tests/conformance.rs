@@ -1,15 +1,11 @@
 mod common;
 
-use bch_core::conn::Conn;
+use bch_core::{conn::Conn, http::HubHttp};
 use common::Hub;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
+use tokio::time::{Instant, timeout_at};
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Vars = BTreeMap<String, String>;
@@ -259,73 +255,18 @@ impl Run {
         } else {
             &http.method
         };
-        let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        if !http.auth.is_empty() {
-            let auth = substitute_str(&http.auth, &self.vars)?;
-            request.push_str(&format!("Authorization: Bearer {auth}\r\n"));
-        }
-        request.push_str("\r\n");
-        request.push_str(&body);
-        let mut stream = TcpStream::connect(host).await?;
-        stream.write_all(request.as_bytes()).await?;
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        stream.read_line(&mut line).await?;
-        let status: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .ok_or("missing HTTP status")?
-            .parse()?;
-        let mut length = None;
-        let mut chunked = false;
-        loop {
-            line.clear();
-            if stream.read_line(&mut line).await? == 0 {
-                return Err("incomplete HTTP headers".into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').ok_or("malformed HTTP header")?;
-            if name.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse()?);
-            }
-            if name.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value.trim().eq_ignore_ascii_case("chunked");
-            }
-        }
-        let mut body = Vec::new();
-        if method != "HEAD" && !matches!(status, 100..=199 | 204 | 304) {
-            if chunked {
-                loop {
-                    line.clear();
-                    stream.read_line(&mut line).await?;
-                    let size = usize::from_str_radix(
-                        line.trim().split(';').next().ok_or("missing chunk size")?,
-                        16,
-                    )?;
-                    if size == 0 {
-                        break;
-                    }
-                    let start = body.len();
-                    body.resize(start + size, 0);
-                    stream.read_exact(&mut body[start..]).await?;
-                    let mut ending = [0; 2];
-                    stream.read_exact(&mut ending).await?;
-                    if ending != *b"\r\n" {
-                        return Err("missing HTTP chunk terminator".into());
-                    }
-                }
-            } else if let Some(length) = length {
-                body.resize(length, 0);
-                stream.read_exact(&mut body).await?;
-            } else {
-                stream.read_to_end(&mut body).await?;
-            }
-        }
+        let auth = substitute_str(&http.auth, &self.vars)?;
+        let response = HubHttp::new(host, None)
+            .request(
+                method,
+                &path,
+                &auth,
+                (method == "PUT" || method == "POST" || !body.is_empty())
+                    .then_some(body.as_bytes()),
+            )
+            .await?;
+        let status = response.status;
+        let body = response.body;
         let shown = String::from_utf8_lossy(&body);
         if status != http.status {
             return Err(format!("HTTP {status}, want {}: {shown}", http.status).into());
