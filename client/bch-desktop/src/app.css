@@ -38,8 +38,29 @@
   color: var(--ink);
 }
 
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark;
+    --surface: #1a1a1a;
+    --sidebar: #222;
+    --people: #202020;
+    --status: #262626;
+    --border: #3a3a3a;
+    --tabs: #303030;
+    --ink: #f7f7f5;
+    --muted: #a8a8a8;
+    --quiet: #a8a8a8;
+    --link: #93c1ff;
+    --badge: #243958;
+    --title: linear-gradient(#3a3a3a, #292929);
+    --pill: linear-gradient(#3a3a3a, #262626);
+    --own: #ffbc75;
+    --peer: #8fdac7;
+    --avatar: #533a23;
+    --error: #ff9992;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --surface: #1a1a1a;
     --sidebar: #222;
     --people: #202020;
@@ -204,3 +225,27 @@ i.online { background: #28c840; }
   .sidebar { width: 192px; }
   .people { width: 210px; }
 }
+
+.settings-screen { display: flex; flex: 1; min-height: 0; }
+.settings-screen nav { flex: 0 0 192px; padding: 16px 12px; background: var(--sidebar); border-right: 1px solid var(--border); overflow: auto; }
+.settings-screen nav h2 { margin: 8px 12px 16px; font-size: 15px; }
+.settings-content { flex: 1; min-width: 0; overflow: auto; padding: 24px 32px; }
+.settings-content header, .settings-key { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.settings-content header { margin-bottom: 24px; }
+.settings-content h1 { margin: 0; font-size: 22px; }
+.settings-content form { display: grid; max-width: 380px; gap: 12px; margin-bottom: 16px; }
+.settings-content form button { justify-self: start; }
+.settings-content input:not([type="checkbox"]) { margin-top: 5px; }
+.settings-content dt { font-weight: 600; }
+.settings-content dd { margin: 4px 0 16px; overflow-wrap: anywhere; }
+.settings-key { border-top: 1px solid var(--border); padding: 12px 0; }
+.account-info { white-space: pre-wrap; margin-bottom: 24px; }
+
+.popout .room-header { gap: 10px; padding-inline: 14px; }
+.popout .message { display: flex; flex-direction: column-reverse; align-items: flex-start; gap: 3px; }
+.popout .message > div { max-width: 85%; }
+.popout .message > div > strong { display: none; }
+.popout .message p { background: var(--tabs); border-radius: 10px; padding: 6px 10px; }
+.popout .message:has(.own) { align-items: flex-end; }
+.popout .message:has(.own) p { background: var(--blue); color: white; }
+.popout .message time { padding-inline: 6px; }

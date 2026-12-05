@@ -37,10 +37,11 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | `tauri-build` | 2.8.0 | Builds the application context and capability metadata. |
 | `tauri-plugin-dialog` | 2.8.4 | Native attachment picker with XDG Desktop Portal on Linux. |
 | `tauri-plugin-opener` | 2.7.3 | Reveals a saved download in the system file manager. |
+| `tauri-plugin-notification` | 2.3.3 | Native desktop notifications for new messages when the app is unfocused. |
 | `arboard` | 3.7.0 | Copies invite links to the system clipboard. |
 | `serde` | 1.0.229 | Serializes hub previews for Tauri commands. |
 | `tokio` | 1.54.1 | Coordinates frontend readiness and bounds the fingerprint probe and shutdown. |
-| `serde_json` | 1.0.154 | Checks the event wire contract in tests. |
+| `serde_json` | 1.0.154 | Reads secrets backend metadata and checks the event wire contract in tests. |
 
 npm packages, pinned exactly in `package.json` with `pnpm-lock.yaml` committed:
 

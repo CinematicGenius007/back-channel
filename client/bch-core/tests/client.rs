@@ -113,6 +113,41 @@ async fn invite_signup_message_and_resume() {
     for secret in ["session", "e2e_priv", "e2e_keys", "test-pass-123"] {
         assert!(!json.contains(secret));
     }
+    let dm = client.open_dm("@owner").await.unwrap();
+    assert_eq!(dm, "@owner+tester");
+    let listed = event(&mut events, |item| {
+        matches!(item, Event::Channels(infos) if infos.iter().any(|info| info.name == dm && info.e2e && info.epoch == 1))
+    }).await;
+    assert!(matches!(listed, Event::Channels(_)));
+    assert_eq!(client.key_status().await.unwrap(), vec![(dm.clone(), 1)]);
+    client.send(&dm, "private message").await.unwrap();
+    event(&mut events, |item| matches!(item, Event::Message { ch, msg } if ch == &dm && msg.text == "private message")).await;
+
+    owner
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "dmlink".into(),
+            rid: "dm-test-link".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let link = timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = owner.recv().await.unwrap();
+            if reply.rid == "dm-test-link" {
+                assert!(reply.ok);
+                break reply.link;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.redeem_dm_link(&link).await.unwrap(), dm);
+    assert!(client.redeem_dm_link(&link).await.is_err());
+    assert_eq!(client.key_status().await.unwrap(), vec![(dm.clone(), 1)]);
+    client.share_keys(&dm, true).await.unwrap();
+    assert_eq!(client.key_status().await.unwrap(), vec![(dm, 2)]);
     client.shutdown().await.unwrap();
 
     owner

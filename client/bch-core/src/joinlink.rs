@@ -31,6 +31,14 @@ fn decode(value: &str) -> Option<String> {
 }
 
 pub fn parse(input: &str) -> io::Result<JoinLink> {
+    parse_kind(input, false)
+}
+
+pub fn parse_dm(input: &str) -> io::Result<JoinLink> {
+    parse_kind(input, true)
+}
+
+fn parse_kind(input: &str, want_dm: bool) -> io::Result<JoinLink> {
     let bad = || invalid("not an invite link (expected bch://join?...)");
     let input = input.trim().trim_matches(['\'', '"', '<', '>']);
     if input.bytes().any(|byte| byte.is_ascii_control()) {
@@ -91,8 +99,12 @@ pub fn parse(input: &str) -> io::Result<JoinLink> {
             ))
         })?
     };
-    if dm {
-        return Err(invalid("this is a DM link: open bch, then type /dm LINK"));
+    if dm != want_dm {
+        return Err(invalid(if dm {
+            "this is a DM link: open bch, then type /dm LINK"
+        } else {
+            "this is an invite link: use setup to join"
+        }));
     }
     Ok(JoinLink {
         code,

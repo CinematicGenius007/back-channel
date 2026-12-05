@@ -11,6 +11,7 @@ use crate::{
     http::HubHttp,
     joinlink,
     keys::{KeyRing, key_request},
+    prefs::{PrefsConfig, Profile},
     proto::{Auth, ChanInfo, Msg},
     secrets::{KeyStore, SecretBlob, Secrets},
     storage::atomic_write,
@@ -40,6 +41,9 @@ pub struct ClientConfig {
     #[serde(flatten)]
     pub routes: RouteConfig,
     pub device: String,
+    pub desktop_theme: String,
+    pub desktop_notifications: bool,
+    pub profile: PrefsConfig,
     pub user: String,
     pub last_ids: BTreeMap<String, i64>,
     pub channel_uids: BTreeMap<String, String>,
@@ -172,6 +176,9 @@ enum Command {
     Device(String, Reply<()>),
     Send(Box<Msg>, Reply<()>),
     Request(Box<Msg>, Reply<Msg>),
+    KeyStatus(Reply<Vec<(String, i64)>>),
+    Config(Reply<ClientConfig>),
+    DesktopPrefs(String, bool, Reply<()>),
     File(String, Option<i64>, Reply<FileContext>),
     Fingerprint(Reply<String>),
     History(String, Reply<Vec<Message>>),
@@ -337,8 +344,105 @@ impl ClientHandle {
         Ok(())
     }
 
-    async fn request(&self, mut msg: Msg) -> Result<Msg, Error> {
-        msg.rid = format!("{}-{:032x}", msg.name, rand::rng().random::<u128>());
+    pub async fn config(&self) -> Result<ClientConfig, Error> {
+        self.call(Command::Config).await
+    }
+
+    pub async fn set_desktop_preferences(
+        &self,
+        theme: String,
+        notifications: bool,
+    ) -> Result<(), Error> {
+        self.call(|reply| Command::DesktopPrefs(theme, notifications, reply))
+            .await
+    }
+
+    pub async fn key_status(&self) -> Result<Vec<(String, i64)>, Error> {
+        self.call(Command::KeyStatus).await
+    }
+
+    pub async fn open_dm(&self, user: &str) -> Result<String, Error> {
+        self.dm("name", user.trim().trim_start_matches('@')).await
+    }
+
+    pub async fn redeem_dm_link(&self, link: &str) -> Result<String, Error> {
+        let link = joinlink::parse_dm(link)?;
+        let fingerprint = self.config().await?.routes.fingerprint;
+        if !fingerprint
+            .replace(':', "")
+            .eq_ignore_ascii_case(&link.fingerprint.replace(':', ""))
+        {
+            return Err(io::Error::other("that link is for another hub").into());
+        }
+        self.dm("link", &link.code).await
+    }
+
+    async fn dm(&self, key: &str, value: &str) -> Result<String, Error> {
+        let reply = self
+            .request(Msg {
+                name: "dm".into(),
+                args: [(key.into(), value.into())].into(),
+                ..frame("cmd", "")
+            })
+            .await?;
+        reply
+            .channels
+            .into_iter()
+            .find(|info| info.kind == "dm")
+            .map(|info| info.name)
+            .ok_or(Error::NoChannel)
+    }
+
+    pub async fn account_info(&self) -> Result<Vec<String>, Error> {
+        Ok(self
+            .request(Msg {
+                name: "me".into(),
+                ..frame("cmd", "")
+            })
+            .await?
+            .lines)
+    }
+
+    pub async fn change_password(&self, old: String, new: String, keep: bool) -> Result<(), Error> {
+        let mut args = BTreeMap::from([("old".into(), old), ("new".into(), new)]);
+        if keep {
+            args.insert("keep".into(), "on".into());
+        }
+        self.request(Msg {
+            name: "passwd".into(),
+            args,
+            ..frame("cmd", "")
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn share_keys(&self, ch: &str, rotate: bool) -> Result<(), Error> {
+        if rotate {
+            self.request(Msg {
+                name: "e2erotate".into(),
+                ..frame("cmd", ch)
+            })
+            .await?;
+        }
+        self.request_with_prefix(
+            Msg {
+                name: "e2epeers".into(),
+                ..frame("cmd", ch)
+            },
+            &format!("reshare-e2epeers-{ch}"),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn request(&self, msg: Msg) -> Result<Msg, Error> {
+        let prefix = msg.name.clone();
+        self.request_with_prefix(msg, &prefix).await
+    }
+
+    async fn request_with_prefix(&self, mut msg: Msg, prefix: &str) -> Result<Msg, Error> {
+        msg.rid = format!("{prefix}-{:032x}", rand::rng().random::<u128>());
         time::timeout(
             IO_TIMEOUT,
             self.call(|reply| Command::Request(Box::new(msg), reply)),
@@ -464,6 +568,7 @@ struct Session<'a> {
     role: String,
     typing_enabled: bool,
     typing_supported: bool,
+    profile: Profile,
 }
 
 type Login = (Conn, Msg, String, transport::Route);
@@ -587,6 +692,7 @@ impl<'a> Session<'a> {
             None => Secrets::open(&secret_dir)?,
         };
         let keys = KeyRing::from_blob(&blob)?;
+        let profile = Profile::from_config(config.profile.clone());
         Ok(Self {
             dir,
             config,
@@ -599,6 +705,7 @@ impl<'a> Session<'a> {
             role: String::new(),
             typing_enabled: false,
             typing_supported: false,
+            profile,
         })
     }
 
@@ -649,7 +756,7 @@ impl<'a> Session<'a> {
             v: 3,
             device: self.config.device.clone(),
             r#pub: self.keys.public_key(),
-            caps: ["dm", "typing", "relay"].map(str::to_owned).into(),
+            caps: ["dm", "typing", "relay", "prefs"].map(str::to_owned).into(),
             auth: Some(auth),
             ..Default::default()
         }
@@ -659,6 +766,8 @@ impl<'a> Session<'a> {
         self.blob = SecretBlob::default();
         self.keys = KeyRing::new();
         self.config.user.clear();
+        self.profile = Profile::new();
+        self.config.profile = self.profile.to_config();
         self.config.last_ids.clear();
         self.config.channel_uids.clear();
         self.clear_channels();
@@ -742,6 +851,20 @@ impl<'a> Session<'a> {
                     }
                     Some(Command::Fingerprint(reply)) => {
                         let _ = reply.send(Ok(key_fingerprint(&self.keys.public_key())));
+                    }
+                    Some(Command::Config(reply)) => {
+                        let _ = reply.send(Ok(self.config.clone()));
+                    }
+                    Some(Command::DesktopPrefs(theme, notifications, reply)) => {
+                        self.config.desktop_theme = theme;
+                        self.config.desktop_notifications = notifications;
+                        let _ = reply.send(self.save_config().map_err(Error::from));
+                    }
+                    Some(Command::KeyStatus(reply)) => {
+                        let keys = self.infos.iter().filter(|info| info.e2e)
+                            .filter_map(|info| self.keys.latest(&info.name).map(|(epoch, _)| (info.name.clone(), epoch)))
+                            .collect();
+                        let _ = reply.send(Ok(keys));
                     }
                     Some(Command::File(ch, id, reply)) => {
                         let result = if conn.is_some() { self.file_context(&ch, id) } else { Err(Error::Disconnected) };
@@ -944,6 +1067,14 @@ impl<'a> Session<'a> {
         route: transport::Route,
     ) -> Result<(), Error> {
         self.config.routes.learn_route(&ok, &route);
+        if self.config.user != ok.user {
+            self.profile = Profile::new();
+            self.config.profile = self.profile.to_config();
+        }
+        self.profile.apply_welcome(&ok);
+        if ok.caps.iter().any(|cap| cap == "prefs") {
+            write(conn, &self.profile.begin_get("desktop-prefs-get")).await?;
+        }
         self.config.user = ok.user;
         self.role = ok.role;
         self.typing_supported = ok.caps.iter().any(|cap| cap == "typing");
@@ -1024,6 +1155,9 @@ impl<'a> Session<'a> {
     async fn send_frame(&mut self, conn: Option<&mut Conn>, mut msg: Msg) -> Result<(), Error> {
         let conn = conn.ok_or(Error::Disconnected)?;
         if msg.t == "typing" {
+            if self.profile.effective().typing == "off" {
+                return Ok(());
+            }
             let Some(state) = self.channels.get_mut(&msg.ch) else {
                 return Ok(());
             };
@@ -1069,9 +1203,7 @@ impl<'a> Session<'a> {
                 text: msg.text,
             })
         } else {
-            if msg.rid.starts_with("create-")
-                && let Err(err) = self.incoming(conn, msg.clone()).await
-            {
+            if let Err(err) = self.apply_command_reply(conn, &msg).await {
                 let _ = reply.send(Err(io::Error::other(err.to_string()).into()));
                 return Err(err);
             }
@@ -1081,9 +1213,62 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    async fn apply_command_reply(&mut self, conn: &mut Conn, msg: &Msg) -> Result<(), Error> {
+        if msg.rid.starts_with("create-") || msg.rid.starts_with("dm-") {
+            self.incoming(conn, msg.clone()).await?;
+        } else if msg.rid.starts_with("e2erotate-") {
+            for update in &msg.channels {
+                if let Some(prior) = self.infos.iter().find(|info| info.name == update.name) {
+                    let mut info = prior.clone();
+                    info.epoch = update.epoch;
+                    self.keys.rotate(info.clone());
+                    info.epoch = prior.epoch.max(update.epoch);
+                    self.update_channel(info);
+                }
+            }
+            self.save_keys()?;
+            self.emit(Event::Channels(self.infos.clone())).await;
+        } else if msg.rid.starts_with("reshare-e2epeers-")
+            && let Some(ch) = msg
+                .rid
+                .strip_prefix("reshare-e2epeers-")
+                .and_then(|tail| tail.rsplit_once('-'))
+                .map(|(ch, _)| ch)
+            && let Some(info) = self.infos.iter().find(|info| info.name == ch)
+            && self.keys.chan_key(ch, info.epoch).is_some()
+        {
+            for share in self.keys.reshare(
+                ch,
+                info.epoch,
+                &msg.peers,
+                (&self.config.user, &self.config.device),
+            ) {
+                write(conn, &share).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn incoming(&mut self, conn: &mut Conn, msg: Msg) -> Result<(), Error> {
         let ch = msg.ch.clone();
         match msg.t.as_str() {
+            "prefs" | "res" if msg.t == "prefs" || msg.rid == "desktop-prefs-get" => {
+                let result = if msg.t == "prefs" {
+                    self.profile.on_push(&msg)
+                } else {
+                    self.profile.on_get(&msg)
+                };
+                match result {
+                    Ok(frames) => {
+                        self.config.profile = self.profile.to_config();
+                        self.save_config()?;
+                        for frame in frames {
+                            write(conn, &frame).await?;
+                        }
+                    }
+                    Err(err) => self.emit(error_event("prefs", err.to_string())).await,
+                }
+            }
             "msg" | "file" => self.receive_message(conn, msg).await?,
             "keyreq" => {
                 if self.channels.contains_key(&ch)
@@ -1094,7 +1279,14 @@ impl<'a> Session<'a> {
             }
             "keyshare" if self.infos.iter().any(|info| info.name == ch && info.e2e) => {
                 if self.keys.on_keyshare(&msg)? {
+                    if let Some(info) = self.infos.iter_mut().find(|info| info.name == ch)
+                        && msg.epoch > info.epoch
+                    {
+                        info.epoch = msg.epoch;
+                        self.keys.update_channel(info.clone());
+                    }
                     self.save_keys()?;
+                    self.emit(Event::Channels(self.infos.clone())).await;
                     let mut released = Vec::new();
                     if let Some(state) = self.channels.get_mut(&ch) {
                         state.requested.remove(&msg.epoch);
@@ -1141,9 +1333,13 @@ impl<'a> Session<'a> {
                 }
             }
             "invited" | "res"
-                if msg.t == "invited" || (msg.ok && msg.rid.starts_with("create-")) =>
+                if msg.t == "invited"
+                    || (msg.ok
+                        && (msg.rid.starts_with("create-") || msg.rid.starts_with("dm-"))) =>
             {
-                let created = msg.t == "res";
+                let created = msg.rid.starts_with("create-")
+                    || (msg.rid.starts_with("dm-")
+                        && msg.args.get("created").is_some_and(|value| value == "on"));
                 for info in msg.channels {
                     let subscribe = !self.channels.contains_key(&info.name) || created;
                     self.update_channel(info.clone());

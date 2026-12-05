@@ -3,12 +3,14 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 
 use bch_core::{
-    client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Message},
+    client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Event, Message},
     conn::{Conn, Error as ConnError},
     joinlink, transport,
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::{sync::oneshot, time::timeout};
 
@@ -17,6 +19,24 @@ struct Desktop {
     data_dir: PathBuf,
     ready: Mutex<Option<oneshot::Sender<()>>>,
     clipboard: Mutex<Option<arboard::Clipboard>>,
+    windows: Mutex<Windows>,
+    next_window: AtomicUsize,
+    notifications: AtomicBool,
+}
+
+#[derive(Default)]
+struct Windows {
+    state: Option<Event>,
+    channels: Vec<bch_core::proto::ChanInfo>,
+    dms: BTreeMap<String, (String, String)>,
+}
+
+#[derive(serde::Serialize)]
+struct Startup {
+    hub: String,
+    channel: Option<String>,
+    events: Vec<Event>,
+    theme: String,
 }
 
 fn error(err: impl std::fmt::Display) -> String {
@@ -24,15 +44,38 @@ fn error(err: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
-fn start_events(state: State<'_, Desktop>) -> Result<String, String> {
-    let hub = ClientConfig::load(&state.data_dir)
-        .map_err(error)?
-        .routes
-        .hub;
+fn start_events(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+) -> Result<Startup, String> {
+    let config = ClientConfig::load(&state.data_dir).map_err(error)?;
+    let windows = state.windows.lock().map_err(error)?;
+    let channel = windows.dms.get(window.label()).map(|(ch, _)| ch.clone());
+    if window.label() != "main" && channel.is_none() {
+        return Err("Direct message window is no longer available".into());
+    }
+    let events = windows
+        .state
+        .iter()
+        .cloned()
+        .chain(std::iter::once(Event::Channels(
+            windows
+                .channels
+                .iter()
+                .filter(|info| channel.as_ref().is_none_or(|ch| &info.name == ch))
+                .cloned()
+                .collect(),
+        )))
+        .collect();
     if let Some(ready) = state.ready.lock().map_err(error)?.take() {
         let _ = ready.send(());
     }
-    Ok(hub)
+    Ok(Startup {
+        hub: config.routes.hub,
+        channel,
+        events,
+        theme: config.desktop_theme,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -241,26 +284,248 @@ async fn verify_device(
     state.client.verify_info(&ch, &user).await.map_err(error)
 }
 
+#[tauri::command]
+async fn open_dm(state: State<'_, Desktop>, target: String) -> Result<String, String> {
+    if target
+        .trim_start_matches([' ', '<', '"', '\''])
+        .to_ascii_lowercase()
+        .starts_with("bch://")
+    {
+        state.client.redeem_dm_link(&target).await.map_err(error)
+    } else {
+        state.client.open_dm(&target).await.map_err(error)
+    }
+}
+
+#[tauri::command]
+async fn pop_out(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    ch: String,
+    title: String,
+) -> Result<(), String> {
+    let label = {
+        let mut windows = state.windows.lock().map_err(error)?;
+        if let Some(window) = windows
+            .dms
+            .iter()
+            .find(|(_, (name, _))| name == &ch)
+            .and_then(|(label, _)| app.get_webview_window(label))
+        {
+            drop(windows);
+            return window.set_focus().map_err(error);
+        }
+        let uid = windows
+            .channels
+            .iter()
+            .find(|info| info.name == ch && info.kind == "dm")
+            .ok_or("No such direct message")?
+            .uid
+            .clone();
+        let label = format!("dm-{}", state.next_window.fetch_add(1, Ordering::Relaxed));
+        windows.dms.insert(label.clone(), (ch, uid));
+        label
+    };
+    let result =
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title(title)
+            .inner_size(520., 560.)
+            .min_inner_size(360., 360.)
+            .build();
+    match result {
+        Ok(window) => {
+            let label = label.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed)
+                    && let Ok(mut windows) = app.state::<Desktop>().windows.lock()
+                {
+                    windows.dms.remove(&label);
+                }
+            });
+            Ok(())
+        }
+        Err(err) => {
+            state.windows.lock().map_err(error)?.dms.remove(&label);
+            Err(error(err))
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SettingsInfo {
+    device: String,
+    theme: String,
+    notifications: bool,
+    data_folder: PathBuf,
+    secrets_backend: String,
+}
+
+#[tauri::command]
+async fn settings_info(state: State<'_, Desktop>) -> Result<SettingsInfo, String> {
+    let config = state.client.config().await.map_err(error)?;
+    let backend = std::fs::read(state.data_dir.join("private/config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|meta| meta["secrets"].as_str().map(str::to_owned));
+    Ok(SettingsInfo {
+        device: config.device,
+        theme: config.desktop_theme,
+        notifications: config.desktop_notifications,
+        data_folder: state.data_dir.clone(),
+        secrets_backend: backend.unwrap_or_else(|| "Unavailable".into()),
+    })
+}
+
+#[tauri::command]
+async fn save_preferences(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    theme: String,
+    notifications: bool,
+) -> Result<(), String> {
+    if !matches!(theme.as_str(), "system" | "light" | "dark") {
+        return Err("Unknown appearance".into());
+    }
+    state
+        .client
+        .set_desktop_preferences(theme.clone(), notifications)
+        .await
+        .map_err(error)?;
+    state.notifications.store(notifications, Ordering::Relaxed);
+    app.emit("desktop://theme", theme).map_err(error)
+}
+
+#[tauri::command]
+async fn account_info(state: State<'_, Desktop>) -> Result<Vec<String>, String> {
+    state.client.account_info().await.map_err(error)
+}
+
+#[tauri::command]
+async fn change_password(
+    state: State<'_, Desktop>,
+    old: String,
+    new: String,
+    keep: bool,
+) -> Result<(), String> {
+    state
+        .client
+        .change_password(old, new, keep)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn key_status(state: State<'_, Desktop>) -> Result<Vec<(String, i64)>, String> {
+    state.client.key_status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn share_keys(state: State<'_, Desktop>, ch: String, rotate: bool) -> Result<(), String> {
+    state.client.share_keys(&ch, rotate).await.map_err(error)
+}
+
+#[tauri::command]
+fn open_data_folder(app: tauri::AppHandle, state: State<'_, Desktop>) -> Result<(), String> {
+    app.opener()
+        .open_path(state.data_dir.to_string_lossy(), None::<&str>)
+        .map_err(error)
+}
+
+fn deliver(app: &tauri::AppHandle, event: Event) {
+    let desktop = app.state::<Desktop>();
+    let Ok(mut windows) = desktop.windows.lock() else {
+        return;
+    };
+    match &event {
+        Event::State { .. } => windows.state = Some(event.clone()),
+        Event::Channels(channels) => windows.channels.clone_from(channels),
+        Event::NeedsSignIn => windows.channels.clear(),
+        _ => {}
+    }
+    let _ = app.emit_to("main", "hub://event", &event);
+    let mut close = Vec::new();
+    for (label, (channel, uid)) in &windows.dms {
+        let outgoing = match &event {
+            Event::Channels(channels) => {
+                let matching: Vec<_> = channels
+                    .iter()
+                    .filter(|info| &info.name == channel && &info.uid == uid)
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    close.push(label.clone());
+                }
+                Some(Event::Channels(matching))
+            }
+            Event::NeedsSignIn => {
+                close.push(label.clone());
+                Some(event.clone())
+            }
+            Event::State { .. } => Some(event.clone()),
+            Event::Message { ch, .. }
+            | Event::Presence { ch, .. }
+            | Event::Typing { ch, .. }
+            | Event::RemovedMessages { ch, .. }
+                if ch == channel =>
+            {
+                Some(event.clone())
+            }
+            _ => None,
+        };
+        if let Some(outgoing) = outgoing {
+            let _ = app.emit_to(label, "hub://event", outgoing);
+        }
+    }
+    let notify = desktop.notifications.load(Ordering::Relaxed)
+        && matches!(&event, Event::Message { msg, .. } if !msg.hist && !msg.held
+            && matches!(&windows.state, Some(Event::State { user, .. }) if user != &msg.from));
+    drop(windows);
+    for label in close {
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.close();
+        }
+    }
+    if notify
+        && app
+            .webview_windows()
+            .values()
+            .all(|window| !window.is_focused().unwrap_or(true))
+        && let Event::Message { msg, .. } = event
+    {
+        let _ = app
+            .notification()
+            .builder()
+            .title("backchannel")
+            .body(format!("New message from {}", msg.from))
+            .show();
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let (client, mut events) =
                 tauri::async_runtime::block_on(async { Client::start(data_dir.clone()) });
             let (ready, subscribed) = oneshot::channel();
+            let config = ClientConfig::load(&data_dir).unwrap_or_default();
             app.manage(Desktop {
                 client,
                 data_dir,
                 ready: Mutex::new(Some(ready)),
                 clipboard: Mutex::new(None),
+                windows: Mutex::new(Windows::default()),
+                next_window: AtomicUsize::new(0),
+                notifications: AtomicBool::new(config.desktop_notifications),
             });
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if subscribed.await.is_ok() {
                     while let Some(event) = events.recv().await {
-                        let _ = app.emit("hub://event", event);
+                        deliver(&app, event);
                     }
                 }
             });
@@ -286,7 +551,16 @@ fn main() {
             invite_people,
             device_fingerprint,
             copy_invite,
-            verify_device
+            verify_device,
+            open_dm,
+            pop_out,
+            settings_info,
+            save_preferences,
+            account_info,
+            change_password,
+            key_status,
+            share_keys,
+            open_data_folder
         ])
         .build(tauri::generate_context!())
         .expect("could not initialize backchannel")

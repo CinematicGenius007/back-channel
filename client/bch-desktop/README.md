@@ -33,3 +33,20 @@ permission. In an encrypted room, Verify shows fingerprints for the peer's
 online devices so you can compare them out of band.
 
 The Linux attachment picker uses XDG Desktop Portal.
+
+Use **+** next to Buddies to open a DM by username or to redeem a
+`bch://dm` link from the connected hub. The hub encrypts new DMs end to end
+by default. **Pop out** opens the conversation in a second window using the
+same connection. Closing it leaves the conversation in Buddies.
+
+Settings is available from the sidebar and sign-on. Sign out before renaming
+this device. Switch hubs through the existing setup and fingerprint check.
+Devices & keys shows the locally held epoch for each encrypted channel.
+Rotate creates a new key where the hub permits it. Reshare sends the current
+key to devices online in that channel.
+
+Appearance and native notifications are stored on this desktop. Notifications
+start off and show the sender only, when no backchannel window is focused.
+On hubs that support profile sync, bch-core loads the account profile and
+honors its outgoing typing preference. Clipboard sync and account export
+are unavailable in the desktop client.
