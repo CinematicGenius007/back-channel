@@ -277,3 +277,84 @@ async fn reconnects_after_socket_drop() {
     client.shutdown().await.unwrap();
     forward.await.unwrap();
 }
+
+#[tokio::test]
+async fn attachment_round_trips_and_device_comparison() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&["-tls"]).unwrap();
+    let (_, plain) = login_owner(&hub).await;
+    let owner_dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let path = source.path().join("meeting notes.txt");
+    let bytes = b"attachment contents\0\xff";
+    std::fs::write(&path, bytes).unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let (owner, mut owner_events) = Client::start_with_store(owner_dir.path(), store.clone());
+    owner
+        .set_hub(hub.addr(), hub.fingerprint.as_deref())
+        .await
+        .unwrap();
+    owner.sign_in("owner", &hub.password).await.unwrap();
+    owner.create_channel("vault", true).await.unwrap();
+    assert!(owner.create_channel("vault", true).await.is_err());
+    let link = owner.invite("vault", Default::default()).await.unwrap();
+    let (peer, mut peer_events) = Client::start_with_store(peer_dir.path(), store);
+    let code = peer.apply_link(&link).await.unwrap();
+    peer.sign_up(code, "tester", "test-pass-123").await.unwrap();
+    channels(&mut peer_events, "vault").await;
+    event(&mut owner_events, |item| matches!(item, Event::Presence { ch, peers } if ch == "vault" && peers.iter().any(|user| user == "tester"))).await;
+    let devices = owner.verify_info("vault", "TESTER").await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(
+        devices[0].fingerprint,
+        peer.device_fingerprint().await.unwrap()
+    );
+    assert_ne!(
+        devices[0].fingerprint,
+        owner.device_fingerprint().await.unwrap()
+    );
+    assert!(
+        owner
+            .verify_info("vault", "offline")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(owner.verify_info(&plain, "tester").await.is_err());
+
+    for (room, encrypted) in [(plain.as_str(), false), ("vault", true)] {
+        let reply = owner.upload(room, &path).await.unwrap();
+        assert_eq!(reply.name == "meeting notes.txt", !encrypted);
+        assert_eq!(reply.size > bytes.len() as u64, encrypted);
+        let (receiver, events) = if encrypted {
+            (&peer, &mut peer_events)
+        } else {
+            (&owner, &mut owner_events)
+        };
+        let item = event(events, |item| {
+            matches!(item,
+            Event::Message { ch, msg } if ch == room && msg.fid == reply.fid && !msg.held)
+        })
+        .await;
+        let Event::Message { msg, .. } = item else {
+            unreachable!()
+        };
+        assert_eq!(msg.text, "meeting notes.txt");
+        assert_eq!(msg.size as u64, reply.size);
+        let saved = receiver
+            .download(room, msg.id, downloads.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        let expected = if encrypted {
+            "meeting notes (1).txt"
+        } else {
+            "meeting notes.txt"
+        };
+        assert_eq!(saved.file_name().unwrap(), expected);
+    }
+    peer.shutdown().await.unwrap();
+    owner.shutdown().await.unwrap();
+}

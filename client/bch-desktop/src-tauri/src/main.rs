@@ -1,19 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 
 use bch_core::{
-    client::{Client, ClientConfig, ClientHandle, Message},
+    client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Message},
     conn::{Conn, Error as ConnError},
     joinlink, transport,
 };
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use tokio::{sync::oneshot, time::timeout};
 
 struct Desktop {
     client: ClientHandle,
     data_dir: PathBuf,
     ready: Mutex<Option<oneshot::Sender<()>>>,
+    clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 fn error(err: impl std::fmt::Display) -> String {
@@ -141,8 +144,107 @@ async fn set_device_name(state: State<'_, Desktop>, device: String) -> Result<()
     state.client.set_device_name(device).await.map_err(error)
 }
 
+#[tauri::command]
+async fn discover_hubs() -> Result<Vec<String>, String> {
+    bch_core::discovery::discover().await.map_err(error)
+}
+
+#[tauri::command]
+async fn attach(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    ch: String,
+) -> Result<(), String> {
+    let path =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_file())
+            .await
+            .map_err(error)?;
+    if let Some(path) = path {
+        state
+            .client
+            .upload(&ch, &path.into_path().map_err(error)?)
+            .await
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn upload_files(
+    state: State<'_, Desktop>,
+    ch: String,
+    paths: Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for path in paths {
+        if let Err(err) = state.client.upload(&ch, &path).await {
+            failures.push(format!("{}: {err}", path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+#[tauri::command]
+async fn download_file(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    ch: String,
+    id: i64,
+) -> Result<(), String> {
+    let dir = app.path().download_dir().map_err(error)?;
+    let path = state.client.download(&ch, id, &dir).await.map_err(error)?;
+    app.opener().reveal_item_in_dir(&path).map_err(|err| {
+        format!(
+            "Saved to {}. Could not reveal the file: {err}",
+            path.display()
+        )
+    })
+}
+
+#[tauri::command]
+async fn invite_people(
+    state: State<'_, Desktop>,
+    ch: String,
+    args: BTreeMap<String, String>,
+) -> Result<String, String> {
+    state.client.invite(&ch, args).await.map_err(error)
+}
+
+#[tauri::command]
+async fn device_fingerprint(state: State<'_, Desktop>) -> Result<String, String> {
+    state.client.device_fingerprint().await.map_err(error)
+}
+
+#[tauri::command]
+fn copy_invite(state: State<'_, Desktop>, link: String) -> Result<(), String> {
+    let mut clipboard = state.clipboard.lock().map_err(error)?;
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new().map_err(error)?);
+    }
+    clipboard
+        .as_mut()
+        .ok_or("Clipboard unavailable")?
+        .set_text(link)
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn verify_device(
+    state: State<'_, Desktop>,
+    ch: String,
+    user: String,
+) -> Result<Vec<DeviceFingerprint>, String> {
+    state.client.verify_info(&ch, &user).await.map_err(error)
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let (client, mut events) =
@@ -152,6 +254,7 @@ fn main() {
                 client,
                 data_dir,
                 ready: Mutex::new(Some(ready)),
+                clipboard: Mutex::new(None),
             });
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -175,7 +278,15 @@ fn main() {
             typing,
             history,
             create_channel,
-            set_device_name
+            set_device_name,
+            discover_hubs,
+            attach,
+            upload_files,
+            download_file,
+            invite_people,
+            device_fingerprint,
+            copy_invite,
+            verify_device
         ])
         .build(tauri::generate_context!())
         .expect("could not initialize backchannel")
@@ -206,6 +317,8 @@ mod tests {
             hist: true,
             kind: "msg".into(),
             fid: String::new(),
+            size: 0,
+            epoch: 0,
         };
         let cases = [
             (
@@ -230,7 +343,7 @@ mod tests {
                     ch: "general".into(),
                     msg: sample,
                 },
-                json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","text":"hello","held":false,"hist":true,"kind":"msg","fid":""}}}),
+                json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","text":"hello","held":false,"hist":true,"kind":"msg","fid":"","size":0,"epoch":0}}}),
             ),
             (
                 Event::Presence {

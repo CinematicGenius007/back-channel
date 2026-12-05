@@ -10,6 +10,9 @@ tauri-build = { version = "=2.8.0", features = [] }
 bch-core = { path = "../../bch-core", version = "=0.1.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 tauri = { version = "=2.13.0", features = [] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false, features = ["xdg-portal"] }
+tauri-plugin-opener = "=2.7.3"
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 tokio = { version = "=1.54.1", features = ["sync", "time"] }
 
 [dev-dependencies]

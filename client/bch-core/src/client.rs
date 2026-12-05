@@ -6,6 +6,9 @@
 //! populates history with messages received after that cursor.
 use crate::{
     conn::{self, Conn},
+    e2e::key_fingerprint,
+    files,
+    http::HubHttp,
     joinlink,
     keys::{KeyRing, key_request},
     proto::{Auth, ChanInfo, Msg},
@@ -18,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs, io,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -66,6 +70,22 @@ pub struct Message {
     pub hist: bool,
     pub kind: String,
     pub fid: String,
+    pub size: i64,
+    pub epoch: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceFingerprint {
+    pub user: String,
+    pub device: String,
+    pub fingerprint: String,
+}
+
+struct FileContext {
+    http: HubHttp,
+    session: String,
+    key: Option<([u8; 32], i64)>,
+    message: Option<Message>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,6 +111,10 @@ pub enum Event {
         ch: String,
         user: String,
     },
+    RemovedMessages {
+        ch: String,
+        ids: Vec<i64>,
+    },
     Error {
         code: String,
         text: String,
@@ -108,6 +132,10 @@ pub enum Error {
     NoHub,
     #[error("no such channel")]
     NoChannel,
+    #[error("file message is no longer available")]
+    NoFile,
+    #[error(transparent)]
+    File(#[from] files::Error),
     #[error("TLS hub requires a pinned fingerprint")]
     MissingPin,
     #[error("device name cannot be empty")]
@@ -143,6 +171,9 @@ enum Command {
     Setup(RouteConfig, Reply<()>),
     Device(String, Reply<()>),
     Send(Box<Msg>, Reply<()>),
+    Request(Box<Msg>, Reply<Msg>),
+    File(String, Option<i64>, Reply<FileContext>),
+    Fingerprint(Reply<String>),
     History(String, Reply<Vec<Message>>),
     Shutdown(Reply<()>),
 }
@@ -296,14 +327,111 @@ impl ClientHandle {
             ("e2e".into(), if encrypted { "on" } else { "off" }.into()),
         ]
         .into();
-        self.submit(Msg {
+        self.request(Msg {
             t: "cmd".into(),
             name: "create".into(),
-            rid: "create-channel".into(),
             args,
             ..Default::default()
         })
-        .await
+        .await?;
+        Ok(())
+    }
+
+    async fn request(&self, mut msg: Msg) -> Result<Msg, Error> {
+        msg.rid = format!("{}-{:032x}", msg.name, rand::rng().random::<u128>());
+        time::timeout(
+            IO_TIMEOUT,
+            self.call(|reply| Command::Request(Box::new(msg), reply)),
+        )
+        .await?
+    }
+
+    pub async fn invite(&self, ch: &str, args: BTreeMap<String, String>) -> Result<String, Error> {
+        let res = self
+            .request(Msg {
+                name: "invite".into(),
+                args,
+                ..frame("cmd", ch)
+            })
+            .await?;
+        Ok(res.link)
+    }
+
+    pub async fn device_fingerprint(&self) -> Result<String, Error> {
+        self.call(Command::Fingerprint).await
+    }
+
+    pub async fn verify_info(&self, ch: &str, user: &str) -> Result<Vec<DeviceFingerprint>, Error> {
+        let res = self
+            .request(Msg {
+                name: "e2epeers".into(),
+                ..frame("cmd", ch)
+            })
+            .await?;
+        Ok(res
+            .peers
+            .into_iter()
+            .filter(|peer| peer.user.eq_ignore_ascii_case(user))
+            .map(|peer| DeviceFingerprint {
+                fingerprint: key_fingerprint(&peer.r#pub),
+                user: peer.user,
+                device: peer.device,
+            })
+            .collect())
+    }
+
+    pub async fn upload(&self, ch: &str, path: &Path) -> Result<files::UploadReply, Error> {
+        let FileContext {
+            http, session, key, ..
+        } = self
+            .call(|reply| Command::File(ch.into(), None, reply))
+            .await?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid attachment name")
+            })?;
+        if !tokio::fs::metadata(path).await?.is_file() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "choose a regular file").into(),
+            );
+        }
+        let bytes = tokio::fs::read(path).await?;
+        Ok(files::upload(
+            &http,
+            &session,
+            ch,
+            name,
+            &bytes,
+            key.as_ref().map(|(key, epoch)| (key, *epoch)),
+        )
+        .await?)
+    }
+
+    /// Download into an existing directory, preserving any file already there.
+    pub async fn download(&self, ch: &str, msg_id: i64, dest: &Path) -> Result<PathBuf, Error> {
+        let FileContext {
+            http,
+            session,
+            key,
+            message,
+        } = self
+            .call(|reply| Command::File(ch.into(), Some(msg_id), reply))
+            .await?;
+        let message = message.ok_or(Error::NoFile)?;
+        let (_, bytes) = files::download(
+            &http,
+            &session,
+            &message.fid,
+            key.as_ref().map(|(key, epoch)| (ch, key, *epoch)),
+        )
+        .await?;
+        let dest = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || save_download(&dest, &message.text, &bytes))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(Error::from)
     }
 
     async fn submit(&self, msg: Msg) -> Result<(), Error> {
@@ -355,11 +483,93 @@ fn error_event(code: &str, error: impl ToString) -> Event {
     }
 }
 
+fn save_download(dest: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    let name = if name.is_empty() { "attachment" } else { name };
+    let name = Path::new(name);
+    let stem = name
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .unwrap_or("attachment");
+    let extension = name
+        .extension()
+        .and_then(|part| part.to_str())
+        .map(|part| format!(".{part}"))
+        .unwrap_or_default();
+    let mut part = tempfile::NamedTempFile::new_in(dest)?;
+    part.write_all(bytes)?;
+    let mut path = dest.join(name);
+    for n in 1.. {
+        match part.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                part = err.file;
+                path = dest.join(format!("{stem} ({n}){extension}"));
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+    Err(io::Error::other("no available download filename"))
+}
+
 async fn write(conn: &mut Conn, msg: &Msg) -> Result<(), Error> {
     Ok(time::timeout(IO_TIMEOUT, conn.send(msg)).await??)
 }
 
 impl<'a> Session<'a> {
+    fn file_context(&self, ch: &str, id: Option<i64>) -> Result<FileContext, Error> {
+        let info = self
+            .infos
+            .iter()
+            .find(|info| info.name == ch)
+            .ok_or(Error::NoChannel)?;
+        let message = id
+            .map(|id| {
+                self.channels
+                    .get(ch)
+                    .into_iter()
+                    .flat_map(|state| &state.messages)
+                    .find(|(msg, _)| msg.id == id && msg.kind == "file")
+                    .map(|(msg, _)| msg.clone())
+                    .ok_or(Error::NoFile)
+            })
+            .transpose()?;
+        let epoch = message.as_ref().map_or(info.epoch, |msg| msg.epoch);
+        let key = (if id.is_some() { epoch > 0 } else { info.e2e })
+            .then(|| {
+                self.keys
+                    .chan_key(ch, epoch)
+                    .copied()
+                    .map(|key| (key, epoch))
+                    .ok_or_else(|| crate::keys::Error::Missing {
+                        channel: ch.into(),
+                        epoch,
+                    })
+            })
+            .transpose()?;
+        let routes = &self.config.routes;
+        let http = HubHttp::from_routes(
+            transport::candidates_for(routes, transport::Service::File),
+            (!routes.fingerprint.is_empty()).then_some(routes.fingerprint.as_str()),
+        )
+        .with_device(self.config.device.clone());
+        Ok(FileContext {
+            http,
+            session: self.blob.session.clone(),
+            key,
+            message,
+        })
+    }
     fn open(
         dir: PathBuf,
         store: Option<&'a dyn KeyStore>,
@@ -484,6 +694,7 @@ impl<'a> Session<'a> {
 
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         let mut conn: Option<Conn> = None;
+        let mut pending: HashMap<String, Reply<Msg>> = HashMap::new();
         let mut auth: Option<(Auth, Reply<()>)> = None;
         let mut dialing = None;
         let mut backoff = 1;
@@ -528,6 +739,31 @@ impl<'a> Session<'a> {
                         let messages = self.channels.get(&ch).into_iter().flat_map(|state| &state.messages)
                             .map(|(msg, _)| msg.clone()).collect();
                         let _ = reply.send(Ok(messages));
+                    }
+                    Some(Command::Fingerprint(reply)) => {
+                        let _ = reply.send(Ok(key_fingerprint(&self.keys.public_key())));
+                    }
+                    Some(Command::File(ch, id, reply)) => {
+                        let result = if conn.is_some() { self.file_context(&ch, id) } else { Err(Error::Disconnected) };
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::Request(msg, reply)) => {
+                        pending.retain(|_, reply| !reply.is_closed());
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let rid = msg.rid.clone();
+                        match self.send_frame(conn.as_mut(), *msg).await {
+                            Ok(()) => { pending.insert(rid, reply); }
+                            Err(err) => {
+                                if matches!(err, Error::Connection(_) | Error::Timeout(_)) {
+                                    drop(conn.take());
+                                    self.disconnected().await;
+                                    retry_at = retry_time(&mut backoff);
+                                }
+                                let _ = reply.send(Err(err));
+                            }
+                        }
                     }
                     Some(Command::Device(device, reply)) => {
                         let result = if conn.is_some() || auth.is_some() || !self.blob.session.is_empty() {
@@ -651,6 +887,9 @@ impl<'a> Session<'a> {
                     }
                 }, if conn.is_some() => {
                     let result = match (incoming, conn.as_mut()) {
+                        (Ok(msg), Some(conn)) if msg.t == "res" => {
+                            self.command_reply(conn, msg, &mut pending).await
+                        }
                         (Ok(msg), Some(conn)) => self.incoming(conn, msg).await,
                         (Err(conn::Error::Json(_)), _) => Ok(()),
                         (Err(err), _) => Err(err.into()),
@@ -665,6 +904,11 @@ impl<'a> Session<'a> {
                             retry_at = retry_time(&mut backoff);
                         }
                     }
+                }
+            }
+            if conn.is_none() {
+                for (_, reply) in pending.drain() {
+                    let _ = reply.send(Err(Error::Disconnected));
                 }
             }
         }
@@ -810,6 +1054,33 @@ impl<'a> Session<'a> {
         write(conn, &msg).await
     }
 
+    async fn command_reply(
+        &mut self,
+        conn: &mut Conn,
+        msg: Msg,
+        pending: &mut HashMap<String, Reply<Msg>>,
+    ) -> Result<(), Error> {
+        let Some(reply) = pending.remove(&msg.rid) else {
+            return self.incoming(conn, msg).await;
+        };
+        let result = if !msg.ok {
+            Err(Error::Rejected {
+                code: msg.code,
+                text: msg.text,
+            })
+        } else {
+            if msg.rid.starts_with("create-")
+                && let Err(err) = self.incoming(conn, msg.clone()).await
+            {
+                let _ = reply.send(Err(io::Error::other(err.to_string()).into()));
+                return Err(err);
+            }
+            Ok(msg)
+        };
+        let _ = reply.send(result);
+        Ok(())
+    }
+
     async fn incoming(&mut self, conn: &mut Conn, msg: Msg) -> Result<(), Error> {
         let ch = msg.ch.clone();
         match msg.t.as_str() {
@@ -869,8 +1140,10 @@ impl<'a> Session<'a> {
                     self.emit(Event::Channels(self.infos.clone())).await;
                 }
             }
-            "invited" | "res" if msg.t == "invited" || (msg.ok && msg.rid == "create-channel") => {
-                let created = msg.t == "res" && msg.ok && msg.rid == "create-channel";
+            "invited" | "res"
+                if msg.t == "invited" || (msg.ok && msg.rid.starts_with("create-")) =>
+            {
+                let created = msg.t == "res";
                 for info in msg.channels {
                     let subscribe = !self.channels.contains_key(&info.name) || created;
                     self.update_channel(info.clone());
@@ -947,6 +1220,11 @@ impl<'a> Session<'a> {
                         .messages
                         .retain(|(item, _)| item.id != msg.id && !msg.ids.contains(&item.id));
                     self.save_config()?;
+                    let mut ids = msg.ids;
+                    if msg.id > 0 {
+                        ids.push(msg.id);
+                    }
+                    self.emit(Event::RemovedMessages { ch, ids }).await;
                 }
             }
             "err" => self.emit(error_event(&msg.code, msg.text)).await,
@@ -1018,6 +1296,8 @@ fn display_message(raw: &Msg, keys: &KeyRing) -> Result<Message, Error> {
         hist: raw.hist,
         kind: raw.t.clone(),
         fid: raw.fid.clone(),
+        size: raw.size,
+        epoch: raw.epoch,
     })
 }
 

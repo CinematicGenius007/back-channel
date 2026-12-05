@@ -25,6 +25,7 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | futures-util | 0.3.34 | `Stream` and `Sink` traits needed to adapt `tokio-tungstenite`'s `WebSocketStream` into an `AsyncRead + AsyncWrite` byte stream. |
 | keyring | 3.6.3 | Stores the wrap key in the OS credential store. Uses `apple-native`, `windows-native`, and `sync-secret-service`, with `crypto-rust` for encrypted Secret Service sessions and `vendored` to build D-Bus on Linux without system headers. |
 | tempfile | 3.23.0 | Creates private same-directory temporary files and atomically replaces the destination after syncing. |
+| if-addrs | 0.15.0 | Enumerates IPv4 broadcast addresses for one-shot LAN hub discovery. |
 | chrono | 0.4.42 | Converts Unix milliseconds to UTC month names and computes calendar month boundaries for retention. Only the `std` feature is enabled. |
 
 ## bch-desktop
@@ -34,6 +35,9 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | `bch-core` | path | Hub sessions, protocol, transport, and local account storage. |
 | `tauri` | 2.13.0 | Native desktop window, application lifecycle, and webview IPC. |
 | `tauri-build` | 2.8.0 | Builds the application context and capability metadata. |
+| `tauri-plugin-dialog` | 2.8.4 | Native attachment picker with XDG Desktop Portal on Linux. |
+| `tauri-plugin-opener` | 2.7.3 | Reveals a saved download in the system file manager. |
+| `arboard` | 3.7.0 | Copies invite links to the system clipboard. |
 | `serde` | 1.0.229 | Serializes hub previews for Tauri commands. |
 | `tokio` | 1.54.1 | Coordinates frontend readiness and bounds the fingerprint probe and shutdown. |
 | `serde_json` | 1.0.154 | Checks the event wire contract in tests. |

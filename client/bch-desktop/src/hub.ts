@@ -22,6 +22,8 @@ export type Message = {
   hist: boolean;
   kind: string;
   fid: string;
+  size: number;
+  epoch: number;
 };
 
 type State = { connected: boolean; path: string; fingerprint: string; user: string; role: string };
@@ -32,6 +34,7 @@ export type HubEvent =
   | { type: "Message"; data: { ch: string; msg: Message } }
   | { type: "Presence"; data: { ch: string; peers: string[] } }
   | { type: "Typing"; data: { ch: string; user: string } }
+  | { type: "RemovedMessages"; data: { ch: string; ids: number[] } }
   | { type: "Error"; data: { code: string; text: string } }
   | { type: "NeedsSignIn" };
 
@@ -88,6 +91,12 @@ export function receive(event: HubEvent) {
         model.messages.set(ch, mergeMessages(model.messages.get(ch) ?? [], [msg]));
         break;
       }
+      case "RemovedMessages": {
+        const { ch, ids } = event.data;
+        const removed = new Set(ids);
+        model.messages.set(ch, (model.messages.get(ch) ?? []).filter(({ id }) => !removed.has(id)));
+        break;
+      }
       case "Presence": {
         const { ch, peers } = event.data;
         const before = model.presence.get(ch);
@@ -102,7 +111,7 @@ export function receive(event: HubEvent) {
           let messages = model.messages.get(ch) ?? [];
           for (const text of lines) {
             messages = mergeMessages(messages, [
-              { id: 0, ts: Date.now(), from: "", text, kind: "system", fid: "", held: false, hist: false },
+              { id: 0, ts: Date.now(), from: "", text, kind: "system", fid: "", held: false, hist: false, size: 0, epoch: 0 },
             ]);
           }
           model.messages.set(ch, messages);
@@ -152,5 +161,5 @@ export function mergeMessages(older: Message[], newer: Message[]): Message[] {
   }
   return [...identified.values(), ...system]
     .sort((a, b) => a.ts - b.ts || a.id - b.id)
-    .slice(-1000);
+    .slice(-2000);
 }
