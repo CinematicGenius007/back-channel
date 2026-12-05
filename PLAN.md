@@ -881,7 +881,8 @@ Build order (set 2026-12-05):
    (`.github/workflows/client.yml`) has not run yet on Linux or Windows.
 3. `bch-core`, part 2: files over HTTP (with e2e sealing), keyreq and keyshare, secrets
    through `keyring`, the local archive, the path race and the relay WebSocket, profile
-   sync.
+   sync. Built. Left to the app: trust-on-first-use for a `tls://` address with no
+   fingerprint, and the reconnect loop's 30 s relay back-off.
 4. `bch-desktop`: the Tauri 2 shell and its front end, from the Paper boards. The front
    end is Svelte 5 with TypeScript (decided 2026-12-05).
 5. The cross-client test: the Go client and the Rust client exchange messages, files and

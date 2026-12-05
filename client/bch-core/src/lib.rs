@@ -4,6 +4,7 @@ pub mod e2e;
 pub mod files;
 pub mod http;
 pub mod keys;
+pub mod prefs;
 pub mod proto;
 pub mod secrets;
 mod storage;
