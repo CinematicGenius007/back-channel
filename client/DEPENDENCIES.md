@@ -17,9 +17,12 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | thiserror | 2.0.21 | Error enums without hand-written `Display` impls. |
 | hex | 0.4.3 | Fingerprint formatting and the hex fields of the e2e test vectors. |
 | serde_json | 1.0.154 | Encodes and decodes protocol frames and reads the shared test vectors and conformance scripts. |
-| tokio | 1.54.1 | Provides async TCP, buffered I/O, and timeouts for protocol connections and conformance tests. |
-| rustls | 0.23.46 | Verifies pinned hub certificates and negotiates TLS 1.3 using the ring provider. |
-| tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio TCP streams. |
+| tokio | 1.54.1 | Provides async TCP, buffered I/O, channels, and timeouts for protocol connections, route racing, and conformance tests. |
+| rustls | 0.23.46 | Verifies pinned hub certificates with TLS 1.3 and relay certificates with CA roots using the ring provider. |
+| tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio streams. |
+| webpki-roots | 1.0.12 | Mozilla root CA bundle used by rustls to verify `wss://` relay certificates without platform TLS libraries. |
+| tokio-tungstenite | 0.30.0 | RFC 6455 WebSocket upgrade and framing over Tokio TCP and rustls streams for the relay transport (`handshake` only, keeping the ring-only rustls setup). |
+| futures-util | 0.3.34 | `Stream` and `Sink` traits needed to adapt `tokio-tungstenite`'s `WebSocketStream` into an `AsyncRead + AsyncWrite` byte stream. |
 | keyring | 3.6.3 | Stores the wrap key in the OS credential store. Uses `apple-native`, `windows-native`, and `sync-secret-service`, with `crypto-rust` for encrypted Secret Service sessions and `vendored` to build D-Bus on Linux without system headers. |
 | tempfile | 3.23.0 | Creates private same-directory temporary files and atomically replaces the destination after syncing. |
 | chrono | 0.4.42 | Converts Unix milliseconds to UTC month names and computes calendar month boundaries for retention. Only the `std` feature is enabled. |

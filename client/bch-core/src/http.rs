@@ -1,13 +1,28 @@
 //! Minimal HTTP/1.1 transport for the hub's separate HTTP port.
-use crate::conn::{Error, connect_transport};
-use std::{collections::BTreeMap, io};
+use crate::{
+    conn::{Error, Transport, connect_transport},
+    transport::{Route, Service, race},
+};
+use std::{collections::BTreeMap, io, sync::Mutex};
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
+enum Endpoint {
+    Direct {
+        addr: String,
+        pin: Option<String>,
+    },
+    Stream(Mutex<Option<Box<dyn Transport>>>),
+    Routes {
+        routes: Vec<Route>,
+        pin: Option<String>,
+    },
+}
+
 pub struct HubHttp {
-    addr: String,
-    pin: Option<String>,
+    host: String,
+    endpoint: Endpoint,
     pub(crate) device: String,
 }
 
@@ -21,9 +36,49 @@ pub struct Response {
 impl HubHttp {
     /// Pass the HTTP address (usually the protocol port plus one).
     pub fn new(addr: impl Into<String>, pin: Option<&str>) -> Self {
+        let addr = addr.into();
         Self {
-            addr: addr.into(),
-            pin: pin.map(str::to_owned),
+            host: addr.clone(),
+            endpoint: Endpoint::Direct {
+                addr,
+                pin: pin.map(str::to_owned),
+            },
+            device: String::new(),
+        }
+    }
+
+    /// Construct a single-request HTTP client over an already-connected stream
+    /// (for example one returned by [`crate::transport::race`] with `svc=file`).
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            host: "hub.local".into(),
+            endpoint: Endpoint::Stream(Mutex::new(Some(Box::new(stream)))),
+            device: String::new(),
+        }
+    }
+
+    /// Construct an HTTP client that races `routes` (using `svc=file` on relay routes)
+    /// for each HTTP request.
+    pub fn from_routes(routes: Vec<Route>, pin: Option<&str>) -> Self {
+        let routes = routes
+            .into_iter()
+            .map(|r| match r {
+                Route::Relay { url, .. } => Route::Relay {
+                    url,
+                    svc: Service::File,
+                },
+                other => other,
+            })
+            .collect();
+        Self {
+            host: "hub.local".into(),
+            endpoint: Endpoint::Routes {
+                routes,
+                pin: pin.map(str::to_owned),
+            },
             device: String::new(),
         }
     }
@@ -41,7 +96,7 @@ impl HubHttp {
         session: &str,
         body: Option<&[u8]>,
     ) -> Result<Response, Error> {
-        if [method, path, &self.addr, session].iter().any(|s| {
+        if [method, path, &self.host, session].iter().any(|s| {
             s.bytes()
                 .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         }) || !path.starts_with('/')
@@ -50,7 +105,7 @@ impl HubHttp {
         }
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            self.addr
+            self.host
         );
         if !session.is_empty() {
             head.push_str(&format!("Authorization: Bearer {session}\r\n"));
@@ -62,7 +117,22 @@ impl HubHttp {
             ));
         }
         head.push_str("\r\n");
-        let stream = connect_transport(self.addr.as_str(), self.pin.as_deref()).await?;
+        let stream: Box<dyn Transport> = match &self.endpoint {
+            Endpoint::Direct { addr, pin } => {
+                connect_transport(addr.as_str(), pin.as_deref()).await?
+            }
+            Endpoint::Stream(slot) => slot
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotConnected, "HTTP stream already consumed")
+                })?,
+            Endpoint::Routes { routes, pin } => {
+                let (raced, _) = race(routes, pin.as_deref()).await?;
+                Box::new(raced)
+            }
+        };
         Ok(exchange(BufReader::new(stream), method, &head, body).await?)
     }
 }
