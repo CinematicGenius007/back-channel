@@ -26,3 +26,21 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | keyring | 3.6.3 | Stores the wrap key in the OS credential store. Uses `apple-native`, `windows-native`, and `sync-secret-service`, with `crypto-rust` for encrypted Secret Service sessions and `vendored` to build D-Bus on Linux without system headers. |
 | tempfile | 3.23.0 | Creates private same-directory temporary files and atomically replaces the destination after syncing. |
 | chrono | 0.4.42 | Converts Unix milliseconds to UTC month names and computes calendar month boundaries for retention. Only the `std` feature is enabled. |
+
+## bch-desktop
+
+| Crate | Version | Why |
+| --- | --- | --- |
+| `bch-core` | path | Hub sessions, protocol, transport, and local account storage. |
+| `tauri` | 2.13.0 | Native desktop window, application lifecycle, and webview IPC. |
+| `tauri-build` | 2.8.0 | Builds the application context and capability metadata. |
+| `serde` | 1.0.229 | Serializes hub previews for Tauri commands. |
+| `tokio` | 1.54.1 | Coordinates frontend readiness and bounds the fingerprint probe and shutdown. |
+| `serde_json` | 1.0.154 | Checks the event wire contract in tests. |
+
+npm packages, pinned exactly in `package.json` with `pnpm-lock.yaml` committed:
+
+- `svelte`, `vite`, and `@sveltejs/vite-plugin-svelte` compile and bundle the interface.
+- `@tauri-apps/api` connects the interface to Tauri commands and events. `@tauri-apps/cli` builds the desktop app and generates platform icons.
+- `typescript`, `svelte-check`, and `@types/node` check the UI and Vite configuration.
+- `geist` supplies the two bundled SIL OFL fonts.

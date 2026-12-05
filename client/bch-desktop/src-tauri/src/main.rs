@@ -1,0 +1,264 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::{path::PathBuf, sync::Mutex, time::Duration};
+
+use bch_core::{
+    client::{Client, ClientConfig, ClientHandle, Message},
+    conn::{Conn, Error as ConnError},
+    joinlink, transport,
+};
+use tauri::{Emitter, Manager, State};
+use tokio::{sync::oneshot, time::timeout};
+
+struct Desktop {
+    client: ClientHandle,
+    data_dir: PathBuf,
+    ready: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+fn error(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+fn start_events(state: State<'_, Desktop>) -> Result<String, String> {
+    let hub = ClientConfig::load(&state.data_dir)
+        .map_err(error)?
+        .routes
+        .hub;
+    if let Some(ready) = state.ready.lock().map_err(error)?.take() {
+        let _ = ready.send(());
+    }
+    Ok(hub)
+}
+
+#[derive(serde::Serialize)]
+struct HubPreview {
+    address: String,
+    fingerprint: String,
+}
+
+#[tauri::command]
+async fn preview_hub(input: String, is_link: bool) -> Result<HubPreview, String> {
+    let (address, mut fingerprint) = if is_link {
+        let link = joinlink::parse(&input).map_err(error)?;
+        (link.addrs[0].clone(), link.fingerprint)
+    } else {
+        (input, String::new())
+    };
+    let (dial_address, _, tls) = transport::split_hub(&address, 7777);
+    if tls && fingerprint.is_empty() {
+        if is_link {
+            return Err("This TLS invite has no fingerprint. Ask for a new invite.".into());
+        }
+        // Force a certificate mismatch before sending any application data.
+        fingerprint = match timeout(
+            Duration::from_secs(8),
+            Conn::connect(dial_address, Some("probe")),
+        )
+        .await
+        {
+            Ok(Err(ConnError::PinMismatch { got, .. })) => got,
+            Ok(Err(err)) => return Err(error(err)),
+            Err(err) => return Err(error(err)),
+            Ok(_) => return Err("Could not read the hub fingerprint".into()),
+        };
+    }
+    Ok(HubPreview {
+        address,
+        fingerprint,
+    })
+}
+
+#[tauri::command]
+async fn setup_link(state: State<'_, Desktop>, link: String) -> Result<String, String> {
+    state.client.apply_link(&link).await.map_err(error)
+}
+
+#[tauri::command]
+async fn setup_hub(
+    state: State<'_, Desktop>,
+    addr: String,
+    fp: Option<String>,
+) -> Result<(), String> {
+    state
+        .client
+        .set_hub(addr, fp.as_deref())
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn sign_in(state: State<'_, Desktop>, user: String, pass: String) -> Result<(), String> {
+    state.client.sign_in(user, pass).await.map_err(error)
+}
+
+#[tauri::command]
+async fn sign_up(
+    state: State<'_, Desktop>,
+    code: String,
+    user: String,
+    pass: String,
+) -> Result<(), String> {
+    state.client.sign_up(code, user, pass).await.map_err(error)
+}
+
+#[tauri::command]
+async fn sign_out(state: State<'_, Desktop>) -> Result<(), String> {
+    state.client.sign_out().await.map_err(error)
+}
+
+#[tauri::command]
+async fn send(state: State<'_, Desktop>, ch: String, text: String) -> Result<(), String> {
+    state.client.send(ch, text).await.map_err(error)
+}
+
+#[tauri::command]
+async fn typing(state: State<'_, Desktop>, ch: String) -> Result<(), String> {
+    state.client.typing(ch).await.map_err(error)
+}
+
+#[tauri::command]
+async fn history(state: State<'_, Desktop>, ch: String) -> Result<Vec<Message>, String> {
+    state.client.history(ch).await.map_err(error)
+}
+
+#[tauri::command]
+async fn create_channel(
+    state: State<'_, Desktop>,
+    name: String,
+    encrypted: bool,
+) -> Result<(), String> {
+    state
+        .client
+        .create_channel(name, encrypted)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn set_device_name(state: State<'_, Desktop>, device: String) -> Result<(), String> {
+    state.client.set_device_name(device).await.map_err(error)
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let (client, mut events) =
+                tauri::async_runtime::block_on(async { Client::start(data_dir.clone()) });
+            let (ready, subscribed) = oneshot::channel();
+            app.manage(Desktop {
+                client,
+                data_dir,
+                ready: Mutex::new(Some(ready)),
+            });
+            let app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if subscribed.await.is_ok() {
+                    while let Some(event) = events.recv().await {
+                        let _ = app.emit("hub://event", event);
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            start_events,
+            preview_hub,
+            setup_link,
+            setup_hub,
+            sign_in,
+            sign_up,
+            sign_out,
+            send,
+            typing,
+            history,
+            create_channel,
+            set_device_name
+        ])
+        .build(tauri::generate_context!())
+        .expect("could not initialize backchannel")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<Desktop>();
+                tauri::async_runtime::block_on(async {
+                    let _ = timeout(Duration::from_secs(2), state.client.shutdown()).await;
+                });
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bch_core::client::Event;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn hub_event_matches_the_frontend_wire_contract() {
+        let sample = Message {
+            id: 1,
+            ts: 2,
+            from: "sam".into(),
+            text: "hello".into(),
+            held: false,
+            hist: true,
+            kind: "msg".into(),
+            fid: String::new(),
+        };
+        let cases = [
+            (
+                Event::State {
+                    connected: true,
+                    path: "direct".into(),
+                    fingerprint: "fp".into(),
+                    user: "sam".into(),
+                    role: "owner".into(),
+                },
+                json!({"type":"State","data":{"connected":true,"path":"direct","fingerprint":"fp","user":"sam","role":"owner"}}),
+            ),
+            (
+                Event::Channels(vec![bch_core::proto::ChanInfo {
+                    name: "general".into(),
+                    ..Default::default()
+                }]),
+                json!({"type":"Channels","data":[{"name":"general"}]}),
+            ),
+            (
+                Event::Message {
+                    ch: "general".into(),
+                    msg: sample,
+                },
+                json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","text":"hello","held":false,"hist":true,"kind":"msg","fid":""}}}),
+            ),
+            (
+                Event::Presence {
+                    ch: "general".into(),
+                    peers: vec!["sam".into()],
+                },
+                json!({"type":"Presence","data":{"ch":"general","peers":["sam"]}}),
+            ),
+            (
+                Event::Typing {
+                    ch: "general".into(),
+                    user: "sam".into(),
+                },
+                json!({"type":"Typing","data":{"ch":"general","user":"sam"}}),
+            ),
+            (
+                Event::Error {
+                    code: "auth".into(),
+                    text: "Sign in".into(),
+                },
+                json!({"type":"Error","data":{"code":"auth","text":"Sign in"}}),
+            ),
+            (Event::NeedsSignIn, json!({"type":"NeedsSignIn"})),
+        ];
+        let types = include_str!("../../src/hub.ts");
+        for (event, expected) in cases {
+            assert_eq!(to_value(event).unwrap(), expected);
+            assert!(types.contains(&format!("type: {}", expected["type"])));
+        }
+    }
+}
