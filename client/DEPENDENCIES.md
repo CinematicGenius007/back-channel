@@ -16,9 +16,7 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | rand | 0.10.4 | OS randomness for nonces, channel keys and device keys. |
 | thiserror | 2.0.21 | Error enums without hand-written `Display` impls. |
 | hex | 0.4.3 | Fingerprint formatting and the hex fields of the e2e test vectors. |
-
-Dev-only:
-
-| Crate | Version | Why |
-| --- | --- | --- |
-| serde_json | 1.0.154 | Round-trip tests of the wire types and reading `code/testdata/e2e-vectors.json`. Becomes a normal dependency with the connection module. |
+| serde_json | 1.0.154 | Encodes and decodes protocol frames and reads the shared test vectors and conformance scripts. |
+| tokio | 1.54.1 | Provides async TCP, buffered I/O, and timeouts for protocol connections and conformance tests. |
+| rustls | 0.23.46 | Verifies pinned hub certificates and negotiates TLS 1.3 using the ring provider. |
+| tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio TCP streams. |

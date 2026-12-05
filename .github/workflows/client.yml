@@ -1,0 +1,33 @@
+name: Rust client
+
+on:
+  push:
+    paths: ['client/**', 'code/**', '.github/workflows/client.yml']
+  pull_request:
+    paths: ['client/**', 'code/**', '.github/workflows/client.yml']
+
+jobs:
+  client:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: code/go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

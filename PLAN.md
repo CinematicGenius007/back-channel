@@ -877,7 +877,8 @@ Build order (set 2026-12-05):
 2. `client/` as a Cargo workspace and `bch-core`, part 1: frames, plain and pinned-TLS
    connections, login and session resume, the conformance runner replaying every script
    against `bch serve`, and the e2e module checked against the vectors. CI builds the
-   hub from the same commit and runs `cargo test`.
+   hub from the same commit and runs `cargo test`. Built. CI
+   (`.github/workflows/client.yml`) has not run yet on Linux or Windows.
 3. `bch-core`, part 2: files over HTTP (with e2e sealing), keyreq and keyshare, secrets
    through `keyring`, the local archive, the path race and the relay WebSocket, profile
    sync.
