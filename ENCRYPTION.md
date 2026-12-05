@@ -200,7 +200,9 @@ the later key, as above.
   limit, so very long messages in an e2e channel hit that ceiling slightly sooner than
   in a plain one.
 - **Files**: the same AES-256-GCM construction over the whole file in one seal, plus the
-  file name sealed the same way as a short text message. **The whole file is held in
+  file name sealed the same way as a short text message, with each `/` of the base64
+  replaced by `_` (the hub keeps only what follows the last `/` of an upload name;
+  standard base64 never contains `_`, so the receiver swaps it back). **The whole file is held in
   memory on both ends** while this happens — simpler and still fully correct (AES-GCM's
   safe limit for one seal is far beyond anything this tool's `max_file_mb` allows), at
   the cost of not streaming a huge encrypted upload byte-by-byte the way a plain-channel

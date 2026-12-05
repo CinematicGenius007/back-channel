@@ -729,7 +729,7 @@ func (c *client) upload(chName, path string) error {
 		if err != nil {
 			return err
 		}
-		encName, err := encryptText(key, ch.name, ch.epoch, name)
+		encName, err := encryptName(key, ch.name, ch.epoch, name)
 		if err != nil {
 			return err
 		}
@@ -790,7 +790,7 @@ func (c *client) download(m Msg) (string, error) {
 			return "", fmt.Errorf("decryption failed (wrong key, or the file was tampered with): %w", err)
 		}
 		name := m.Name
-		if dn, err := decryptText(key, ch.name, m.Epoch, m.Name); err == nil {
+		if dn, err := decryptName(key, ch.name, m.Epoch, m.Name); err == nil {
 			name = dn
 		}
 		return saveDownload(filepath.Join(dir, sanitizeName(name)), bytes.NewReader(plain))
@@ -1620,7 +1620,7 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 				return
 			}
 			text = pt
-		} else if dn, err := decryptText(key, ch.name, m.Epoch, m.Name); err == nil {
+		} else if dn, err := decryptName(key, ch.name, m.Epoch, m.Name); err == nil {
 			displayName = dn
 		}
 	}

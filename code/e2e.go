@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // genDeviceKey creates a new X25519 identity for this device.
@@ -113,6 +114,18 @@ func decryptText(key []byte, ch string, epoch int, payload string) (string, erro
 		return "", err
 	}
 	return string(pt), nil
+}
+
+// encryptName / decryptName seal a file name like text, then swap '/' for '_'. The hub
+// keeps only what follows the last '/' of an upload name (sanitizeName), and standard
+// base64 never contains '_', so the swap is lossless.
+func encryptName(key []byte, ch string, epoch int, name string) (string, error) {
+	s, err := encryptText(key, ch, epoch, name)
+	return strings.ReplaceAll(s, "/", "_"), err
+}
+
+func decryptName(key []byte, ch string, epoch int, payload string) (string, error) {
+	return decryptText(key, ch, epoch, strings.ReplaceAll(payload, "_", "/"))
 }
 
 // encryptFile / decryptFile seal whole file contents in one AES-256-GCM call. AES-GCM's

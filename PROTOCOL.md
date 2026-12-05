@@ -263,7 +263,7 @@ curl -T spec.pdf -H "Authorization: Bearer $S" -H "Expect: 100-continue" \
 # → {"fid":"a3b1acb38b0c3398","size":1234,"name":"spec.pdf","sha256":"…"}
 #
 # into an end-to-end channel: name and body are ciphertext the client sealed itself, and
-# &epoch=N says which key. The hub does not know or care; it is one more query parameter.
+# &epoch=N says which key. The sealed name is base64 with every '/' written as '_'. The hub does not know or care; it is one more query parameter.
 
 # download (you must be a member of a channel containing a message that references the file)
 curl -H "Authorization: Bearer $S" http://hub:7778/f/a3b1acb38b0c3398 -o spec.pdf

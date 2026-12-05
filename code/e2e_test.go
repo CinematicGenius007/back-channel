@@ -309,3 +309,22 @@ func readFileBytes(t *testing.T, path string) ([]byte, error) {
 	t.Helper()
 	return os.ReadFile(path)
 }
+
+// A sealed file name must survive the hub's sanitizeName unchanged. Plain base64 often
+// holds a '/', after which the hub kept only the tail and the name no longer opened.
+func TestE2ESealedNameSurvivesHub(t *testing.T) {
+	key := make([]byte, 32)
+	name := "quarterly report (final) — v2.pdf"
+	for range 200 {
+		sealed, err := encryptName(key, "design", 1, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sanitizeName(sealed); got != sealed {
+			t.Fatalf("hub changed sealed name %q to %q", sealed, got)
+		}
+		if got, err := decryptName(key, "design", 1, sealed); err != nil || got != name {
+			t.Fatalf("decryptName = %q, %v", got, err)
+		}
+	}
+}
