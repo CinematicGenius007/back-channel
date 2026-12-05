@@ -1,7 +1,9 @@
 use crate::{
     e2e,
     proto::{ChanInfo, Msg, Peer},
+    secrets::SecretBlob,
 };
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use rand::RngExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use x25519_dalek::StaticSecret;
@@ -12,6 +14,8 @@ pub enum Error {
     Crypto(#[from] e2e::Error),
     #[error("missing key for {channel} at epoch {epoch}")]
     Missing { channel: String, epoch: i64 },
+    #[error("invalid persisted device or channel key")]
+    PersistedKey,
 }
 
 pub struct KeyRing {
@@ -28,6 +32,68 @@ impl Default for KeyRing {
 }
 
 impl KeyRing {
+    pub fn from_blob(blob: &SecretBlob) -> Result<Self, Error> {
+        let decode = |encoded: &str| -> Result<[u8; 32], Error> {
+            let mut key = [0; 32];
+            if STANDARD_NO_PAD.decode_slice(encoded, &mut key).ok() != Some(32) {
+                return Err(Error::PersistedKey);
+            }
+            Ok(key)
+        };
+        let mut ring = Self::new();
+        if !blob.e2e_priv.is_empty() {
+            ring.identity = StaticSecret::from(decode(&blob.e2e_priv)?);
+        }
+        for (slot, epochs) in &blob.e2e_keys {
+            for (&epoch, key) in epochs {
+                ring.keys
+                    .entry(slot.clone())
+                    .or_default()
+                    .insert(epoch, decode(key)?);
+            }
+        }
+        if let Some(channels) = blob.extra.get("keyring_channels") {
+            let channels: Vec<ChanInfo> =
+                serde_json::from_value(channels.clone()).map_err(|_| Error::PersistedKey)?;
+            for channel in channels {
+                ring.update_channel(channel);
+            }
+        }
+        Ok(ring)
+    }
+
+    pub fn to_blob(&self, blob: &mut SecretBlob) -> serde_json::Result<()> {
+        let channels = self
+            .channels
+            .values()
+            .filter(|info| info.e2e || !info.uid.is_empty())
+            .map(|info| ChanInfo {
+                name: info.name.clone(),
+                uid: info.uid.clone(),
+                epoch: info.epoch,
+                e2e: info.e2e,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        blob.extra
+            .insert("keyring_channels".into(), serde_json::to_value(channels)?);
+        blob.e2e_priv = STANDARD_NO_PAD.encode(self.identity.to_bytes());
+        blob.e2e_keys = self
+            .keys
+            .iter()
+            .map(|(slot, epochs)| {
+                (
+                    slot.clone(),
+                    epochs
+                        .iter()
+                        .map(|(&epoch, key)| (epoch, STANDARD_NO_PAD.encode(key)))
+                        .collect(),
+                )
+            })
+            .collect();
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             identity: e2e::gen_device_key(),

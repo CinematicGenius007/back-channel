@@ -20,3 +20,6 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | tokio | 1.54.1 | Provides async TCP, buffered I/O, and timeouts for protocol connections and conformance tests. |
 | rustls | 0.23.46 | Verifies pinned hub certificates and negotiates TLS 1.3 using the ring provider. |
 | tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio TCP streams. |
+| keyring | 3.6.3 | Stores the wrap key in the OS credential store. Uses `apple-native`, `windows-native`, and `sync-secret-service`, with `crypto-rust` for encrypted Secret Service sessions and `vendored` to build D-Bus on Linux without system headers. |
+| tempfile | 3.23.0 | Creates private same-directory temporary files and atomically replaces the destination after syncing. |
+| chrono | 0.4.42 | Converts Unix milliseconds to UTC month names and computes calendar month boundaries for retention. Only the `std` feature is enabled. |
