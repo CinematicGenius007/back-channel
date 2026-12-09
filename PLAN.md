@@ -3,7 +3,8 @@
 This is the build plan for everything after the app TUI (Phase 4). It records what the
 owner decided on 2026-12-04, the research behind each choice, the architecture, every
 change to the hub and the clients, and the order of work with a test for "done" at each
-step. Phases 5.0 and 5.2 are built (§3.2, §4.2 and §15 say what differs from this plan); the rest are not.
+step. §15 records what has shipped, including Go terminal packs in Phase 5.4b,
+and what still needs verification.
 
 External facts (prices, limits, versions) were checked on 2026-12-04. They change, so each
 one names where to check it again.
@@ -377,8 +378,8 @@ Sharing:
 
 - `bch config export [-profile] [-device]` writes JSON with no secrets. `bch config import
   FILE` applies it and lists what changed.
-- A **preset** is an exported profile saved as a file. Presets are a data-only pack (§9),
-  so they can be shared in a git repository like themes.
+- A **preset** is a data pack (§9) that bundles settings. The Go client applies
+  the mouse and typing preferences on request, as described in §15.
 - A hub can attach a recommended profile to its invites (`p=` parameter with a short hash).
   New members are asked once whether to apply it. Nothing is applied without asking.
 
@@ -919,6 +920,15 @@ manifest, capabilities and lockfile; the Tailscale extension.
 Python reference bots. The hub marks senders on delivery and looks up the current
 account flag on replay. The examples use plain TCP on trusted networks and ordinary
 channels. The desktop interface does not display the marker.
+
+**5.4b built.** The Go terminal client installs Tier 1 packs from local
+directories or GitHub commits and tags. A pack can declare one `kind` or
+several `kinds`, with one conventionally named JSON file per kind.
+`packs.lock` is separate from the planned process-extension lock. Aliases
+target a small set of built-in commands, snippets go to the draft, and
+presets explicitly apply mouse and typing preferences to the current device.
+The Go client validates sound names and keeps their files for future desktop
+support. See [EXTENSIONS.md](EXTENSIONS.md) for the format and examples.
 
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.

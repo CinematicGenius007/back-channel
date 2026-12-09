@@ -65,36 +65,17 @@ func (c *client) handleInput(line string) bool {
 	if line == "" {
 		return true
 	}
+	line = c.expandPackAlias(line)
+	if screen, ok := c.ui.(interface{ appCommand(string) bool }); ok && screen.appCommand(line) {
+		return true
+	}
 	// drop-in: a bare path to an existing file gets sent as a file
 	if p := asFilePath(line); p != "" {
 		go c.sendFile(p)
 		return true
 	}
 	if !strings.HasPrefix(line, "/") {
-		if c.active == nil || c.active.name == "…" {
-			c.sys("not in a channel — /join CODE first")
-			return true
-		}
-		if len(line) > int(c.maxMsg.Load()) {
-			c.sys(fmt.Sprintf("too long for one message (hub limit %s) — send it as a file", humanSize(c.maxMsg.Load())))
-			return true
-		}
-		text, epoch, ok := c.encryptForSend(c.active, line)
-		if !ok {
-			c.sys("no channel key yet for #" + c.active.name + " — /e2e status")
-			return true
-		}
-		ch := ""
-		if !c.legacy {
-			ch = c.active.name
-		}
-		if !c.online.Load() {
-			c.sys("offline — not sent, and not queued (you are reading the archive until the hub answers): " + line)
-			return true
-		}
-		if err := c.write(Msg{T: "msg", Ch: ch, Text: text, Epoch: epoch}); err != nil {
-			c.sys("not sent (offline): " + line)
-		}
+		c.sendTypedText(line)
 		return true
 	}
 	cmd, arg, _ := strings.Cut(line[1:], " ")
@@ -113,6 +94,10 @@ func (c *client) handleInput(line string) bool {
 	}
 
 	switch cmd {
+	case "pack":
+		c.packCommand(f)
+	case "snippet":
+		c.packSnippet(arg)
 	case "q", "quit", "exit":
 		return false
 	case "help", "h", "?":
@@ -787,7 +772,7 @@ var builtins = map[string]bool{}
 func isBuiltin(cmd string) bool { return builtins[cmd] }
 
 func init() {
-	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export") {
+	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet") {
 		builtins[k] = true
 	}
 }

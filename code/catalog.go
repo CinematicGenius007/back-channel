@@ -61,6 +61,8 @@ var catalog = []cmdInfo{
 
 	{"manage", "", "open Manage: channels, people, invites, devices, appearance", "app"},
 	{"theme", "[NAME|reset] [device]", "change the colour theme (device: this device only)", "app"},
+	{"pack", "list | remove ID | apply ID", "list, remove or apply installed packs", "app"},
+	{"snippet", "NAME", "put a saved snippet in the message input", "app"},
 	{"mouse", "on|off|reset [device]", "mouse and touch input (off allows normal text selection)", "app"},
 	{"notify", "on|desktop|off|test|reset [device]", "bell, desktop notifications, or neither", "app"},
 	{"typing", "on|off|reset [device]", "send and show typing indicators, or neither", "app"},

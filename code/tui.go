@@ -20,6 +20,7 @@ import (
 // macOS Terminal/iTerm, Windows Terminal, and Linux without any raw-mode dependency.
 // The one concession is turning echo off for password prompts (term_*.go).
 type tui struct {
+	draft  string
 	mu     sync.Mutex
 	rows   int
 	cols   int
@@ -187,6 +188,11 @@ func (t *tui) resetInput() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	fmt.Fprintf(t.out, "\x1b[%d;1H\x1b[2K\x1b[%d;1H\x1b[2K%s", t.rows, t.rows-1, t.prompt)
+}
+
+func (t *tui) insertDraft(text string) {
+	t.draft = text
+	t.setPrompt("> " + text)
 }
 
 func (t *tui) bell() { fmt.Fprint(t.out, "\a") }

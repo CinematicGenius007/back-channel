@@ -24,6 +24,7 @@ PUBLIC-SERVER.md internet-facing hub: TLS/pinning, VPS, systemd, firewall, threa
 PROTOCOL.md      wire protocol v2 + HTTP file API, for scripting
 CLIPBOARD.md     clipboard sync: behaviour, guarantees, platform notes
 ENCRYPTION.md    end-to-end encrypted channels: design, key exchange, threat model
+EXTENSIONS.md    data packs: commands, manifest, supported content, locks and examples
 WINDOWS-SETUP.md Windows client install
 PHASE2-DESIGN.md the design spec; §15 = what the built code does differently and why
 PLAN.md          Phase 5 onwards: decisions, architecture, phases (5.0, 5.2 built; 5.1 built, not verified on real networks)
@@ -244,6 +245,7 @@ input could not drive the app. PLAN.md 5.3 has the details.
 | `app_main.go` | frame render + row diff, main screen layout (responsive), `/` suggestions, palette, channel picker, help, key handling |
 | `app_manage.go`, `app_setup.go` | Manage sections + forms; first-run setup flow (hub → device → account → look → ready) |
 | `input.go`, `editor.go`, `canvas.go`, `theme.go`, `catalog.go` | escape-sequence parser, line editor, cell canvas (widths, wrapping, SGR, 256-colour fallback), themes, command catalog |
+| `packs.go`, `packs_store.go`, `packs_client.go` | validate data packs, install and verify pinned copies, register themes and handle shortcuts and presets. Format and commands in [EXTENSIONS.md](EXTENSIONS.md) |
 | `rawterm_*.go` | entering/leaving raw mode per platform |
 | `*_test.go` | permission matrix, end-to-end hub tests, expiry tests, e2e crypto + full hub-relayed key exchange |
 
@@ -274,7 +276,8 @@ Open questions to settle before building:
 It depends on a client-side message archive, which does not exist today: clients hold
 history in memory only.
 
-**Phase 5 onwards is planned in PLAN.md** (written 2026-12-04; 5.0 and 5.2 built, 5.1 built but not verified on real networks, the rest not).
+**Phase 5 onwards is planned in PLAN.md.** See §15 for what has shipped,
+including Go terminal packs in Phase 5.4b, and what still needs verification.
 Read it before starting any of it. Decisions the owner made that the plan rests on:
 - **Hybrid.** The hub and the TUI stay Go, stdlib only, in `code/`. New graphical clients
   are Rust: `bch-core` plus a Tauri 2 desktop app in `client/`, with crates allowed there

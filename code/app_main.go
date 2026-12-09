@@ -154,9 +154,7 @@ func (a *app) mainKeybar() []kbItem {
 		{"? Help", "?", "F1", func() { a.ov, a.help = ovHelp, 0 }},
 		{"↵ Send", "↵", "", func() {
 			if a.c != nil && !a.in.empty() {
-				line := a.in.String()
-				a.in.set("")
-				a.submit(line)
+				a.submitEditor()
 			}
 		}},
 	}
@@ -539,7 +537,7 @@ func (a *app) drawInput(cv *canvas, y int) [2]int {
 // suggestions shows matching commands while the input is "/word" with no space yet.
 func (a *app) suggestions() []cmdInfo {
 	s := a.in.String()
-	if a.hidden || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \n") {
+	if a.hidden || a.hasLiteralDraft() || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \n") {
 		return nil
 	}
 	m := matchCommands(s[1:])
@@ -716,6 +714,7 @@ func (a *app) mainKey(ev event) {
 		return
 	}
 	sug := a.suggestions()
+	literal := a.hasLiteralDraft()
 	before := a.in.String()
 	if ev.key != keyTab {
 		a.comp = nil
@@ -729,9 +728,7 @@ func (a *app) mainKey(ev event) {
 			a.pickSuggestion(sug[a.sugSel], true)
 			return
 		}
-		line := a.in.String()
-		a.in.set("")
-		a.submit(line)
+		a.submitEditor()
 	case ev.key == keyTab:
 		if len(sug) > 0 {
 			a.pickSuggestion(sug[a.sugSel], false)
@@ -777,6 +774,9 @@ func (a *app) mainKey(ev event) {
 		a.scroll, a.unseen = 0, 0
 	case ev.key == keyEsc:
 		switch {
+		case literal:
+			delete(a.literalDrafts, c.active.name)
+			a.in.set("")
 		case len(sug) > 0:
 			a.in.set("")
 		case a.scroll > 0:

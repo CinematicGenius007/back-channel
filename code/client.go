@@ -201,6 +201,7 @@ type client struct {
 	legacySince atomic.Int64
 	events      chan Msg
 	ui          ui
+	packs       []*pack
 	quietWho    map[string]bool // channels whose next who reply only updates presence (app TUI)
 
 	chans     []*chanState
@@ -958,11 +959,14 @@ func (c *client) sysIn(ch *chanState, s string) { c.addLine(ch, dim("— "+s)) }
 func runClient(args []string) {
 	debug.SetGCPercent(50) // this process idles 99% of the time; trade CPU for heap
 	cfg, dir, f := parseClientFlags(binName, args)
-	if !f.classic && cfg.UI != "classic" && os.Getenv("BCH_CLASSIC") == "" && runApp(cfg, dir, f) {
+	packs := clientPacks(dir, func(s string) { fmt.Fprintln(os.Stderr, s) })
+	setPackThemes(packs)
+	if !f.classic && cfg.UI != "classic" && os.Getenv("BCH_CLASSIC") == "" && runApp(cfg, dir, f, packs...) {
 		return
 	}
 	ensureHub(&cfg, dir)
 	c := newClient(cfg, dir)
+	c.packs = packs
 	c.bootstrapAuth(f)
 	c.clipOn.Store(c.snapshot().ClipSync)
 
@@ -1005,6 +1009,7 @@ func runClient(args []string) {
 
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
+	var draftChannel *chanState
 	for {
 		select {
 		case <-sig:
@@ -1025,8 +1030,22 @@ func runClient(args []string) {
 				c.feedPrompt(line)
 				continue
 			}
+			if t.draft != "" {
+				draft := t.draft
+				t.draft = ""
+				t.setPrompt("> ")
+				if c.active != draftChannel {
+					c.sys("snippet discarded because the active channel changed")
+				} else if line != "/cancel" {
+					c.sendTypedText(strings.TrimSpace(draft + line))
+				}
+				continue
+			}
 			if !c.handleInput(line) {
 				return
+			}
+			if t.draft != "" {
+				draftChannel = c.active
 			}
 		}
 	}

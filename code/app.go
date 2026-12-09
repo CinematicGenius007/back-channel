@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,6 +35,7 @@ type ui interface {
 	setBar(s string)
 	setPrompt(p string)
 	resetInput()
+	insertDraft(string)
 	bell()
 	secret(on bool) // hide what is typed (passwords)
 	flush()         // draw pending changes (called once per main-loop turn)
@@ -88,16 +90,17 @@ type app struct {
 	dirty  bool
 	closed bool
 
-	mode    screenMode
-	ov      overlay
-	status  string
-	typing  string // typing indicator shown after the status text
-	prompt  string
-	hidden  bool
-	in      editor
-	hist    []string
-	histPos int
-	draft   string
+	mode          screenMode
+	ov            overlay
+	status        string
+	typing        string // typing indicator shown after the status text
+	prompt        string
+	hidden        bool
+	in            editor
+	hist          []string
+	histPos       int
+	draft         string
+	literalDrafts map[string]bool
 
 	scroll   int // rows scrolled up from the bottom of the message pane
 	msgTotal int // wrapped message rows in the last frame
@@ -424,7 +427,7 @@ func abs(v int) int {
 
 // runApp runs the client with the app TUI. It returns false, having touched nothing,
 // when the terminal can't do raw mode; the caller then uses the classic TUI.
-func runApp(cfg Config, dir string, f clientFlags) bool {
+func runApp(cfg Config, dir string, f clientFlags, packs ...*pack) bool {
 	if !isTerminal() || os.Getenv("TERM") == "dumb" {
 		return false
 	}
@@ -463,6 +466,7 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		c = newClient(cfg, dir)
 	}
 	a.c = c
+	c.packs = packs
 	c.ui = a
 	a.mode = scrMain
 	a.setThemeID(c.snapshot().Theme)
@@ -548,12 +552,33 @@ func (a *app) submit(line string) {
 	if e := a.echo(line); e != "" {
 		c.addLine(c.active, e)
 	}
-	if a.appCommand(line) {
-		return
-	}
 	if !c.handleInput(line) {
 		a.quit = true
 	}
+}
+
+func (a *app) hasLiteralDraft() bool {
+	return a.c != nil && a.c.active != nil && a.c.pending == nil && a.literalDrafts[a.c.active.name]
+}
+
+func (a *app) submitEditor() {
+	line := a.in.String()
+	a.in.set("")
+	if a.hasLiteralDraft() {
+		delete(a.literalDrafts, a.c.active.name)
+		a.c.sendTypedText(strings.TrimSpace(line))
+		return
+	}
+	a.submit(line)
+}
+
+func (a *app) insertDraft(text string) {
+	a.in.set(text)
+	if a.literalDrafts == nil {
+		a.literalDrafts = map[string]bool{}
+	}
+	a.literalDrafts[a.c.active.name] = true
+	a.comp, a.dirty = nil, true
 }
 
 // noEcho are commands that move to another channel or screen, or quit; /send, whose
@@ -611,7 +636,7 @@ func (a *app) appCommand(line string) bool {
 			return true
 		}
 		for _, t := range themes {
-			if strings.EqualFold(t.id, name) || strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), name) {
+			if strings.EqualFold(t.id, name) || (slices.Contains(builtinThemes, t) && strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), name)) {
 				scope := a.c.setPref("theme", t.id, device)
 				a.c.sys("theme: " + t.name + " (" + scope + ")")
 				return true
@@ -666,10 +691,7 @@ func (a *app) appCommand(line string) bool {
 
 // applyTheme is /theme ID from Manage and the palette: it sets the account's theme.
 func (a *app) applyTheme(id string) {
-	a.setThemeID(id)
-	if a.c != nil {
-		a.c.setPref("theme", id, false)
-	}
+	a.submit("/theme " + id)
 }
 
 // applyMouse is /mouse on|off from Manage and the palette: it sets the account's value.

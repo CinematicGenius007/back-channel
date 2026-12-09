@@ -104,6 +104,12 @@ func main() {
 		case "config":
 			runConfigCmd(args[1:])
 			return
+		case "pack":
+			if err := runPackCLI(args[1:], os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "discover":
 			for _, h := range discover(1500) {
 				fmt.Println(h)
@@ -139,6 +145,8 @@ func usage() {
   bch secrets [status|migrate]               where this device keeps its session and keys
   bch config export [-profile] [-device] [-o FILE]   settings as JSON (never secrets)
   bch config import FILE                     device settings now; profile on the next connect
+  bch pack add PATH|URL@REF [-y]              install a data pack
+  bch pack list | remove ID | update ID      manage installed data packs
 
 Inside the app:
   type to chat · drag a file into the window and press Enter to send it
