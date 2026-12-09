@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Local mirror of .github/workflows/test.yml and client.yml.
 #
-#   scripts/ci-local.sh              # lint, go, site, client
+#   scripts/ci-local.sh              # lint, go, site, client, windows
 #   scripts/ci-local.sh go site      # only the named jobs
 #   scripts/ci-local.sh linux        # Go tests on Linux with CI's Go version (Docker)
+#   scripts/ci-local.sh windows      # clippy for bch-core's Windows code
 #
-# Not covered here: the Windows runner, and the Rust client on Linux.
+# Not covered here: running anything on Windows, the desktop crate on Windows, and
+# the Rust client on Linux.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -59,8 +61,18 @@ job_client() {
 	cargo test --locked
 }
 
+job_windows() {
+	# Type-checks the cfg(windows) code in bch-core. Needs once:
+	#   (cd client && rustup target add x86_64-pc-windows-msvc)
+	cd "$root/client"
+	CC_x86_64_pc_windows_msvc="$root/scripts/stub-cc.sh" \
+		AR_x86_64_pc_windows_msvc="$root/scripts/stub-cc.sh" \
+		cargo clippy -p bch-core --all-targets --locked \
+		--target x86_64-pc-windows-msvc --target-dir target/windows-check -- -D warnings
+}
+
 jobs=("$@")
-[ ${#jobs[@]} -gt 0 ] || jobs=(lint go site client)
+[ ${#jobs[@]} -gt 0 ] || jobs=(lint go site client windows)
 for job in "${jobs[@]}"; do
 	echo "== $job"
 	# A subshell per job keeps each job's cd local; set -e still stops the script.

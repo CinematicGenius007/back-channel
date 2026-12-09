@@ -19,12 +19,14 @@ project values boring, inspectable code over framework-heavy abstractions.
 Run the CI jobs on your machine before you push:
 
 ```sh
-scripts/ci-local.sh            # workflow lint, Go, site, Rust client
+scripts/ci-local.sh            # workflow lint, Go, site, Rust client, Windows type check
 scripts/ci-local.sh go         # one job
 scripts/ci-local.sh linux      # Go tests on Linux with CI's Go version (needs Docker)
 ```
 
-The Windows runner and the Rust client on Linux run only on GitHub. Batch commits
+The `windows` job type-checks `bch-core` for Windows; run
+`rustup target add x86_64-pc-windows-msvc` in `client/` once. Windows tests, the desktop
+crate on Windows and the Rust client on Linux run only on GitHub. Batch commits
 before pushing, so one push covers them all.
 
 `code/build.sh` writes the six release binaries (macOS, Windows and Linux, each arm64

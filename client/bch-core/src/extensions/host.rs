@@ -466,7 +466,7 @@ fn executable_names(program: &str) -> Vec<String> {
         }) {
             return vec![program.into()];
         }
-        return extensions.iter().map(|e| format!("{program}{e}")).collect();
+        extensions.iter().map(|e| format!("{program}{e}")).collect()
     }
     #[cfg(not(windows))]
     vec![program.into()]
