@@ -209,12 +209,24 @@ lowercase letter and use lowercase letters, digits, underscores or hyphens.
 Use `/help COMMAND` to see a registered command's help text.
 The client can drop message events when an extension falls behind.
 
-For `transport`, the host sends `{"type":"routes"}` and waits up to two seconds
+For `transport`, the host sends
+`{"type":"routes","hub_addrs":["hub.example.com:7777"]}` and waits up to two seconds
 for `{"op":"routes","addrs":["host:7777"]}`. Addresses are appended to the
 connection race and must pass the same pinned TLS handshake as the other
 candidates. Providers become available after an initial connection establishes
 the hub policy. A provider that times out is restarted, subject to the same
 restart limit.
+
+`hub_addrs` contains up to eight configured and learned hub TCP endpoints, with
+the configured endpoint first. The host also sends this field on `command`
+events for extensions with `transport`. It contains only host:port addresses.
+
+### Known extensions
+
+This list is for discovery. Listing does not imply endorsement.
+
+- [Tailscale](examples/extensions/tailscale/README.md) matches local tailnet
+  peers to hub addresses and adds the `/tailscale` status command.
 
 ### Minimal Python extension
 

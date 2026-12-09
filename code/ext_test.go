@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -331,6 +332,70 @@ func TestExtensionRoutesUsePin(t *testing.T) {
 	_, err = dialRoute(context.Background(), r, false, c.snapshot().FP)
 	if !errors.As(err, &mismatch) {
 		t.Fatalf("expected fingerprint refusal on the extension route, got %v", err)
+	}
+}
+
+func TestTailscaleExtension(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI uses Unix executable scripts")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	for _, tc := range []struct {
+		name, output, status string
+		routes               []string
+	}{
+		{"running", `{"BackendState":"Running","TailscaleIPs":["100.64.0.1"],"Peer":{"hub":{"HostName":"hub","DNSName":"hub.example.ts.net.","TailscaleIPs":["100.64.0.2","fd7a:115c:a1e0::2"]},"other":{"HostName":"other","TailscaleIPs":["100.64.0.3"]}}}`,
+			"Device IP: 100.64.0.1. Matching hub peers: hub.", []string{"100.64.0.2:7787", "[fd7a:115c:a1e0::2]:7787"}},
+		{"logged out", `{"BackendState":"NeedsLogin","Peer":null}`, "This device is not connected to a tailnet.", nil},
+		{"malformed", "{", "Tailscale returned invalid status JSON.", nil},
+		{"missing", "", "Tailscale CLI not found.", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			launcher := filepath.Join(bin, "python3")
+			if tc.name == "missing" {
+				// Hide the macOS app-bundle fallback without touching the installed app.
+				wrapper := "#!/bin/sh\nexec '" + strings.ReplaceAll(python, "'", "'\"'\"'") + "' -c 'import runpy, sys; sys.platform = \"linux\"; runpy.run_path(sys.argv[1], run_name=\"__main__\")' \"$@\"\n"
+				if err := os.WriteFile(launcher, []byte(wrapper), 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Symlink(python, launcher); err != nil {
+					t.Fatal(err)
+				}
+				fake := "#!/bin/sh\n[ \"$*\" = 'status --json' ] || exit 1\nprintf '%s\\n' '" + tc.output + "'\n"
+				if err := os.WriteFile(filepath.Join(bin, "tailscale"), []byte(fake), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			extCLI(t, dir, "", "add", "../examples/extensions/tailscale", "-y")
+			c := extensionTestClient(t, dir)
+			c.tcpAddr = "hub.example.ts.net:7787"
+			c.extensions.configure("any")
+			awaitExtension(t, c, func() bool { return len(c.extensions.commandHelp("tailscale")) == 1 })
+			addrs := c.extensions.routes()
+			if !slices.Equal(addrs, tc.routes) {
+				t.Fatalf("routes = %v, want %v", addrs, tc.routes)
+			}
+			baseline := routeCandidates(c.snapshot(), c.tcpAddr)
+			for _, pin := range []string{"", strings.Repeat("a", 64)} {
+				candidates := appendExtensionRoutes(slices.Clone(baseline), addrs, pin)
+				for _, addr := range tc.routes {
+					if slices.ContainsFunc(candidates, func(r route) bool { return r.addr == addr }) != (pin != "") {
+						t.Fatalf("unexpected candidate list with pin %q: %v", pin, candidates)
+					}
+				}
+			}
+			c.handleInput("/tailscale")
+			awaitExtension(t, c, func() bool {
+				return slices.ContainsFunc(c.active.lines, func(l line) bool { return strings.Contains(l.text, tc.status) })
+			})
+		})
 	}
 }
 

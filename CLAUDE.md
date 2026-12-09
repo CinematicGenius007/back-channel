@@ -137,6 +137,8 @@ input could not drive the app. PLAN.md 5.3 has the details.
 - **The relay secret lives only in its file.** `state.json` holds the path. It is never
   logged or shown. Relayed connections have the address `relay`; any new per-IP limit
   must give that pool its size with `relayShare`.
+- **Run CI locally.** `scripts/ci-local.sh` mirrors the workflows (`linux` runs the Go
+  tests in Docker with CI's Go version). Check there first and batch pushes.
 - **Stay stdlib-only.** Adding a module dependency is a design change; ask first. E2E
   crypto stayed inside this rule: `crypto/ecdh` (X25519, Go 1.20+) and `crypto/aes` +
   `crypto/cipher` (AES-256-GCM) cover it without `golang.org/x/crypto`.

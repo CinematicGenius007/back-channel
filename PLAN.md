@@ -232,9 +232,10 @@ Tailscale (`tsnet`) was rejected: it is a large dependency, it would break the s
 rule, every user would need a Tailscale account, and the Rust client would need the
 `libtailscale` C library.
 
-Instead, a transport extension (§9) on the hub runs `tailscale ip -4` and
-`tailscale status --json`, and adds the hub's tailnet address to invites
-(`a=100.x.y.z:7777`). On the client it reports whether this device is on the same tailnet.
+The hub operator advertises the address from `tailscale ip -4` in invites
+(`a=100.x.y.z:7777`) using `public_addr`. The Go terminal client can run a
+transport extension (§9) that reads `tailscale status --json` and matches
+visible peers to known hub endpoints.
 The Personal plan allows six users with unlimited devices, non-commercial use only
 (tailscale.com/pricing, checked 2026-12-04). That is the extension's documented limit, not
 the product's.
@@ -532,7 +533,7 @@ Three tiers, from safest to most capable. None runs code inside the hub process.
 |---|---|---|---|
 | 1. Packs | Data: themes, presets (§5), command aliases, snippets, notification sounds | No | Both clients |
 | 2. Bots | Programs that log in as an account and use the normal protocol | Yes, outside the hub | Anywhere |
-| 3. Process extensions | A local program the client starts and talks to over stdin/stdout | Yes, as the user | Client, and transport extensions on the hub |
+| 3. Process extensions | A local program the client starts and talks to over stdin/stdout | Yes, as the user | Client |
 
 **Packs.** A directory or git repo with `pack.json` (id, version, kind, files). Themes use
 the same token names as `theme.go`. Packs cannot do anything but change how the client
@@ -938,8 +939,18 @@ the first successful hub connection before starting. Routes supplement later
 pinned TLS attempts. Wildcard reads exclude encrypted text, and the host API
 excludes DMs. File access lists visible message IDs and `ui:panel` is reserved.
 The Python stand-in checks that `read:#a` never gets `#b` and that wildcard reads
-exclude encrypted plaintext. The desktop host and Tailscale provider remain
-planned. See [EXTENSIONS.md](EXTENSIONS.md).
+exclude encrypted plaintext. The desktop host remains planned.
+See [EXTENSIONS.md](EXTENSIONS.md).
+
+**5.4d built.** The [Tailscale extension](examples/extensions/tailscale/README.md)
+uses the local CLI to report status and supply peer IPs to the Go terminal
+client's pinned connection race. The host adds `hub_addrs` to transport
+requests and command events so the extension can identify matching peers and
+reuse the hub's port. The existing `public_addr` setting already puts an
+explicit tailnet IP in invites, so the hub needs only the operator setup in
+[PUBLIC-SERVER.md](PUBLIC-SERVER.md#hosting-over-tailscale). The integration
+test installs the local example and uses a fake CLI. A real tailnet and a
+pinned Git distribution of the example remain unverified.
 
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.

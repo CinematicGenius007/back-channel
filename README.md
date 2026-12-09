@@ -544,6 +544,8 @@ in their channels, subject to their channel role. See the
 The Go terminal client can run local programs for slash commands, channel events,
 and pinned TLS routes. Install with `bch ext add PATH` and manage them with
 `/ext`. See [EXTENSIONS.md](EXTENSIONS.md) for the manifest and capability rules.
+The [Tailscale example](examples/extensions/tailscale/README.md) adds
+`/tailscale` and finds alternate addresses for the hub on your tailnet.
 
 ### From scripts / other terminals (no TUI)
 

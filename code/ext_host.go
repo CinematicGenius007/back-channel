@@ -435,7 +435,11 @@ func (h *extHost) command(name, args, channel string) bool {
 	if r == nil || r.ctx.Err() != nil {
 		return false
 	}
-	if !r.queue(extFrame{"type": "command", "name": name, "args": args, "channel": channel}) {
+	frame := extFrame{"type": "command", "name": name, "args": args, "channel": channel}
+	if r.has("transport") {
+		frame["hub_addrs"] = h.hubAddresses()
+	}
+	if !r.queue(frame) {
 		h.c.sys("extension command could not be delivered")
 	}
 	return true
@@ -473,15 +477,20 @@ func validExtensionRoutes(addrs []string) []string {
 	return valid
 }
 
+func (h *extHost) hubAddresses() []string {
+	return append([]string{}, validExtensionRoutes(append([]string{h.c.tcpAddr}, h.c.snapshot().HubAddrs...))...)
+}
+
 func (h *extHost) routes() []string {
 	h.routesMu.Lock()
 	defer h.routesMu.Unlock()
+	frame := extFrame{"type": "routes", "hub_addrs": h.hubAddresses()}
 	h.mu.Lock()
 	var waiting []*extRun
 	for _, id := range slices.Sorted(maps.Keys(h.processes)) {
 		p := h.processes[id]
 		if r := p.run; r != nil && r.ctx.Err() == nil && r.has("transport") && r.awaiting.CompareAndSwap(false, true) {
-			if r.queue(extFrame{"type": "routes"}) {
+			if r.queue(frame) {
 				waiting = append(waiting, r)
 			} else {
 				r.awaiting.Store(false)

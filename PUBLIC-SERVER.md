@@ -229,6 +229,27 @@ traffic from whoever has the address, your upload bandwidth becomes the hub's do
 bandwidth for everyone, and it's down when the Mac sleeps. Fine for a few trusted people;
 a VPS is better for anything larger.
 
+### Hosting over Tailscale
+
+On the hub machine, connect Tailscale and run `tailscale ip -4`. Start the hub
+with that IP as the advertised address, for example:
+
+```sh
+bch serve -public -portmap off -public-addr 100.64.0.2:7777
+```
+
+For an existing TLS hub, use `/admin set public_addr 100.64.0.2:7777` to
+advertise the address in new invites. `/invite` puts it first in the link's
+`a=` list and includes the hub certificate fingerprint. Allow the intended
+tailnet clients to reach TCP 7777 for chat and 7778 for files, using the
+corresponding ports if you changed the defaults. The hub listens on all
+interfaces, so use the host firewall to restrict access if you want
+tailnet-only connections.
+
+Clients can join from the invite directly. The optional
+[Tailscale extension](examples/extensions/tailscale/README.md) adds status
+and peer-derived routes in the Go terminal client after its first connection.
+
 ## 7. Threat checklist
 
 | Threat | Covered by |
