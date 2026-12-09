@@ -16,23 +16,20 @@ project values boring, inspectable code over framework-heavy abstractions.
 
 ## Local checks
 
-Run these from `code/`:
+Run the CI jobs on your machine before you push:
 
 ```sh
-go test ./...
-go test -race .
-go vet ./...
-go build -trimpath -o bch .
-./build.sh
+scripts/ci-local.sh            # workflow lint, Go, site, Rust client
+scripts/ci-local.sh go         # one job
+scripts/ci-local.sh linux      # Go tests on Linux with CI's Go version (needs Docker)
 ```
 
-The build script writes six release binaries to `code/dist/`:
+The Windows runner and the Rust client on Linux run only on GitHub. Batch commits
+before pushing, so one push covers them all.
 
-- macOS: arm64 and amd64
-- Windows: arm64 and amd64
-- Linux: arm64 and amd64
-
-The generated directory is ignored and must not be committed.
+`code/build.sh` writes the six release binaries (macOS, Windows and Linux, each arm64
+and amd64) to `code/dist/`. The directory is ignored and must not be committed. The
+`go` job above compiles the same targets without writing them.
 
 ## Releases
 
