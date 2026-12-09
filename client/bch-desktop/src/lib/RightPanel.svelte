@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { nickColor } from "../packs";
   import { hub } from "../hub";
   import type { Channel, Message } from "../hub";
   import type { Snippet } from "svelte";
@@ -33,7 +34,7 @@
       <section class="people-list">
         <div class="section-label">Here now · {peers.length}{#if canInvite}<button aria-label="Invite people" title="Invite people" onclick={() => openSheet("invite")}>+</button>{/if}</div>
         {#each peers as peer (peer)}
-          <div class="person"><span class="avatar">{peer[0]}</span><strong>{peer}</strong>{#if peer === $hub.state.user}<code>{active?.role || $hub.state.role}</code>{:else if active?.e2e}<button class="link" onclick={() => openSheet("verify", peer)}>Verify</button>{/if}</div>
+          <div class="person"><span class="avatar">{peer[0]}</span><strong style:--nick={nickColor(peer)}>{peer}</strong>{#if active && $hub.bots.get(active.name)?.includes(peer)}<span class="bot-tag">bot</span>{/if}{#if peer === $hub.state.user}<code>{active?.role || $hub.state.role}</code>{:else if active?.e2e}<button class="link" onclick={() => openSheet("verify", peer)}>Verify</button>{/if}</div>
         {/each}
       </section>
       {#if active}

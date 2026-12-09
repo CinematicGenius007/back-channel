@@ -1,6 +1,7 @@
 <script lang="ts">
   import Sidebar from "./lib/Sidebar.svelte";
   import MessageList from "./lib/MessageList.svelte";
+  import { packs, loadPacks, applyAppearance } from "./packs";
   import Composer from "./lib/Composer.svelte";
   import RightPanel from "./lib/RightPanel.svelte";
   import Setup from "./lib/Setup.svelte";
@@ -100,6 +101,8 @@
 
   onMount(() => {
     let stopped = false;
+    const packSubscription = listen("desktop://packs", () => void loadPacks());
+    void packSubscription.then(() => loadPacks(), (err) => { error = String(err); });
     const themeSubscription = listen<string>("desktop://theme", ({ payload }) => applyTheme(payload));
     const subscription = listen<HubEvent>("hub://event", ({ payload }) => receive(payload));
     const drop = getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -131,6 +134,7 @@
     return () => {
       stopped = true;
       void subscription.then((unlisten) => unlisten(), () => {});
+      void packSubscription.then((unlisten) => unlisten(), () => {});
       void themeSubscription.then((unlisten) => unlisten(), () => {});
       void drop.then((unlisten) => unlisten(), () => {});
     };
@@ -262,7 +266,9 @@
     finally { transferring = false; }
   }
 
-  function applyTheme(theme: string) { document.documentElement.dataset.theme = theme || "system"; }
+  let appearance = $state("system");
+  function applyTheme(theme: string) { appearance = theme || "system"; }
+  $effect(() => applyAppearance(appearance, $packs));
 
   function fileSize(size: number) {
     if (size < 1024) return `${size} B`;

@@ -1,0 +1,269 @@
+[
+  {
+    "name": "all-kinds",
+    "accepted": true,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kinds\":[\"theme\",\"aliases\",\"preset\",\"snippets\",\"sounds\"],\"files\":[\"theme.json\",\"aliases.json\",\"preset.json\",\"snippets.json\",\"sounds.json\",\"audio/Q.OGG\"]}",
+      "theme.json": "{\"bg\":\"#AABBCC\",\"sigInk\":\"#000000\",\"nicks\":[\"#000000\",\"#111111\",\"#222222\",\"#333333\",\"#444444\",\"#555555\",\"#666666\",\"#777777\"]}",
+      "aliases.json": "{\"daily\":\"/snippet daily\"}",
+      "snippets.json": "{\"daily\":\"<b>Text</b>\"}",
+      "preset.json": "{\"typing\":\"off\",\"mouse\":\"on\"}",
+      "sounds.json": "{\"notification\":\"audio/Q.OGG\"}",
+      "audio/Q.OGG": "opaque bytes"
+    }
+  },
+  {
+    "name": "case-insensitive-manifest",
+    "accepted": true,
+    "files": {
+      "pack.json": "{\"ID\":\"sample\",\"NAME\":\"Sample\",\"Version\":\"1.0.0\",\"Kind\":\"theme\",\"Kinds\":null,\"Files\":[\"theme.json\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "empty-map",
+    "accepted": true,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{}"
+    }
+  },
+  {
+    "name": "utf16-escapes",
+    "accepted": true,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{\"lone\":\"\\ud800\",\"pair\":\"\\ud83d\\udc08\",\"literal\":\"\\\\ud800\"}"
+    }
+  },
+  {
+    "name": "duplicate-manifest-field",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"ID\":\"sample\",\"name\":\"Sample\",\"version\":\"1.0.0\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "duplicate-map-key",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{\"bg\":\"#123456\",\"BG\":\"#123456\"}"
+    }
+  },
+  {
+    "name": "unknown-theme-token",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{\"accent\":\"#123456\"}"
+    }
+  },
+  {
+    "name": "invalid-color",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{\"sig\":\"url(https://example.org)\"}"
+    }
+  },
+  {
+    "name": "short-nick-palette",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{\"nicks\":[\"#000000\"]}"
+    }
+  },
+  {
+    "name": "null-map",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"aliases\",\"files\":[\"aliases.json\"]}",
+      "aliases.json": "null"
+    }
+  },
+  {
+    "name": "null-value",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{\"note\":null}"
+    }
+  },
+  {
+    "name": "duplicate-snippet",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{\"note\":\"one\",\"NOTE\":\"two\"}"
+    }
+  },
+  {
+    "name": "format-character",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{\"note\":\"one\\u202etwo\"}"
+    }
+  },
+  {
+    "name": "newline",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"snippets\",\"files\":[\"snippets.json\"]}",
+      "snippets.json": "{\"note\":\"one\\ntwo\"}"
+    }
+  },
+  {
+    "name": "alias-shadow",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"aliases\",\"files\":[\"aliases.json\"]}",
+      "aliases.json": "{\"find\":\"/who\"}"
+    }
+  },
+  {
+    "name": "numeric-alias",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"aliases\",\"files\":[\"aliases.json\"]}",
+      "aliases.json": "{\"42\":\"/who\"}"
+    }
+  },
+  {
+    "name": "alias-chain",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"aliases\",\"files\":[\"aliases.json\"]}",
+      "aliases.json": "{\"other\":\"/daily\"}"
+    }
+  },
+  {
+    "name": "invalid-preset",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"preset\",\"files\":[\"preset.json\"]}",
+      "preset.json": "{\"theme\":\"on\"}"
+    }
+  },
+  {
+    "name": "missing-audio",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"sounds\",\"files\":[\"sounds.json\"]}",
+      "sounds.json": "{\"notification\":\"ding.wav\"}"
+    }
+  },
+  {
+    "name": "trailing-value",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{} {}"
+    }
+  },
+  {
+    "name": "reserved-theme",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"terminal-colours\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "unknown-field",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"],\"script\":\"run\"}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "numeric-prerelease",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.0.0-01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "mixed-kind",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\"],\"kinds\":[\"theme\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "duplicate-kind",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kinds\":[\"theme\",\"theme\"],\"files\":[\"theme.json\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "case-colliding-file",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\",\"THEME.JSON\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "traversal",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\",\"../outside\"]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "unused-file",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[\"theme.json\",\"extra\"]}",
+      "theme.json": "{}",
+      "extra": ""
+    }
+  },
+  {
+    "name": "unlisted-kind-file",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"theme\",\"files\":[]}",
+      "theme.json": "{}"
+    }
+  },
+  {
+    "name": "size-per-file",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"sounds\",\"files\":[\"sounds.json\",\"ding.wav\"]}",
+      "sounds.json": "{\"ding\":\"ding.wav\"}"
+    },
+    "sizes": {
+      "ding.wav": 262145
+    }
+  },
+  {
+    "name": "total-size",
+    "accepted": false,
+    "files": {
+      "pack.json": "{\"id\":\"sample\",\"version\":\"1.2.3-rc.1+xyz.01\",\"name\":\"Sample\",\"kind\":\"sounds\",\"files\":[\"sounds.json\",\"0.wav\",\"1.wav\",\"2.wav\",\"3.wav\",\"4.wav\",\"5.wav\",\"6.wav\",\"7.wav\"]}",
+      "sounds.json": "{\"0\": \"0.wav\", \"1\": \"1.wav\", \"2\": \"2.wav\", \"3\": \"3.wav\", \"4\": \"4.wav\", \"5\": \"5.wav\", \"6\": \"6.wav\", \"7\": \"7.wav\"}"
+    },
+    "sizes": {
+      "0.wav": 262144,
+      "1.wav": 262144,
+      "2.wav": 262144,
+      "3.wav": 262144,
+      "4.wav": 262144,
+      "5.wav": 262144,
+      "6.wav": 262144,
+      "7.wav": 262144
+    }
+  }
+]

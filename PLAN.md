@@ -952,6 +952,15 @@ explicit tailnet IP in invites, so the hub needs only the operator setup in
 test installs the local example and uses a fake CLI. A real tailnet and a
 pinned Git distribution of the example remain unverified.
 
+**5.4e built.** The Rust desktop client reviews and installs Tier 1 packs
+from folders and GitHub commit or tag refs, verifies files against the shared
+`packs.lock` format, and offers removal and Git updates in Settings. The
+desktop applies pack themes over the selected built-in appearance, inserts
+snippets from the composer, and applies the `typing` preset locally. Aliases
+and the `mouse` preset are terminal-only. Sound files are validated and
+stored without playback. Message rows and People show a bot marker.
+Shared fixtures run against both pack loaders. See [EXTENSIONS.md](EXTENSIONS.md).
+
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.
 

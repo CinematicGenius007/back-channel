@@ -17,6 +17,7 @@ export type Message = {
   id: number;
   ts: number;
   from: string;
+  bot?: boolean;
   text: string;
   held: boolean;
   hist: boolean;
@@ -32,7 +33,7 @@ export type HubEvent =
   | { type: "State"; data: State }
   | { type: "Channels"; data: Channel[] }
   | { type: "Message"; data: { ch: string; msg: Message } }
-  | { type: "Presence"; data: { ch: string; peers: string[] } }
+  | { type: "Presence"; data: { ch: string; peers: string[]; bots: string[] } }
   | { type: "Typing"; data: { ch: string; user: string } }
   | { type: "RemovedMessages"; data: { ch: string; ids: number[] } }
   | { type: "Error"; data: { code: string; text: string } }
@@ -43,6 +44,7 @@ export const hub = writable({
   channels: [] as Channel[],
   messages: new Map<string, Message[]>(),
   presence: new Map<string, string[]>(),
+  bots: new Map<string, string[]>(),
   typing: new Map<string, Set<string>>(),
   needsSignIn: false,
   error: "",
@@ -68,6 +70,7 @@ export function receive(event: HubEvent) {
           model.error = "";
         } else {
           model.presence.clear();
+          model.bots.clear();
           model.typing.clear();
           for (const timer of typingExpiry.values()) clearTimeout(timer);
           typingExpiry.clear();
@@ -80,6 +83,7 @@ export function receive(event: HubEvent) {
           if (event.data.some((channel) => channel.name === name && channel.uid === uid)) continue;
           model.messages.delete(name);
           model.presence.delete(name);
+          model.bots.delete(name);
           for (const user of model.typing.get(name) ?? []) clearTyping(model.typing, name, user);
           model.typing.delete(name);
         }
@@ -98,7 +102,8 @@ export function receive(event: HubEvent) {
         break;
       }
       case "Presence": {
-        const { ch, peers } = event.data;
+        const { ch, peers, bots } = event.data;
+        model.bots.set(ch, bots);
         const before = model.presence.get(ch);
         if (before) {
           const lines = [
@@ -141,6 +146,7 @@ export function receive(event: HubEvent) {
         model.needsSignIn = true;
         model.messages.clear();
         model.presence.clear();
+        model.bots.clear();
         model.channels = [];
         break;
     }

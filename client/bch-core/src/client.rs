@@ -43,6 +43,8 @@ pub struct ClientConfig {
     pub device: String,
     pub desktop_theme: String,
     pub desktop_notifications: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_typing: Option<bool>,
     pub profile: PrefsConfig,
     pub user: String,
     pub last_ids: BTreeMap<String, i64>,
@@ -69,6 +71,7 @@ pub struct Message {
     pub id: i64,
     pub ts: i64,
     pub from: String,
+    pub bot: bool,
     pub text: String,
     pub held: bool,
     pub hist: bool,
@@ -110,6 +113,7 @@ pub enum Event {
     Presence {
         ch: String,
         peers: Vec<String>,
+        bots: Vec<String>,
     },
     Typing {
         ch: String,
@@ -179,6 +183,7 @@ enum Command {
     KeyStatus(Reply<Vec<(String, i64)>>),
     Config(Reply<ClientConfig>),
     DesktopPrefs(String, bool, Reply<()>),
+    DeviceTyping(bool, Reply<()>),
     File(String, Option<i64>, Reply<FileContext>),
     Fingerprint(Reply<String>),
     History(String, Reply<Vec<Message>>),
@@ -354,6 +359,11 @@ impl ClientHandle {
         notifications: bool,
     ) -> Result<(), Error> {
         self.call(|reply| Command::DesktopPrefs(theme, notifications, reply))
+            .await
+    }
+
+    pub async fn set_device_typing(&self, enabled: bool) -> Result<(), Error> {
+        self.call(|reply| Command::DeviceTyping(enabled, reply))
             .await
     }
 
@@ -551,6 +561,7 @@ impl ClientHandle {
 struct Channel {
     messages: VecDeque<(Message, Option<Msg>)>,
     peers: BTreeSet<String>,
+    bots: BTreeSet<String>,
     typing: HashMap<String, Instant>,
     last_typing: Option<Instant>,
     requested: BTreeSet<i64>,
@@ -860,6 +871,10 @@ impl<'a> Session<'a> {
                         self.config.desktop_notifications = notifications;
                         let _ = reply.send(self.save_config().map_err(Error::from));
                     }
+                    Some(Command::DeviceTyping(enabled, reply)) => {
+                        self.config.desktop_typing = Some(enabled);
+                        let _ = reply.send(self.save_config().map_err(Error::from));
+                    }
                     Some(Command::KeyStatus(reply)) => {
                         let keys = self.infos.iter().filter(|info| info.e2e)
                             .filter_map(|info| self.keys.latest(&info.name).map(|(epoch, _)| (info.name.clone(), epoch)))
@@ -1046,6 +1061,7 @@ impl<'a> Session<'a> {
                 cleared.push(ch.clone());
             }
             state.peers.clear();
+            state.bots.clear();
             state.typing.clear();
             state.requested.clear();
             state.last_typing = None;
@@ -1054,6 +1070,7 @@ impl<'a> Session<'a> {
             self.emit(Event::Presence {
                 ch,
                 peers: Vec::new(),
+                bots: Vec::new(),
             })
             .await;
         }
@@ -1155,7 +1172,11 @@ impl<'a> Session<'a> {
     async fn send_frame(&mut self, conn: Option<&mut Conn>, mut msg: Msg) -> Result<(), Error> {
         let conn = conn.ok_or(Error::Disconnected)?;
         if msg.t == "typing" {
-            if self.profile.effective().typing == "off" {
+            if !self
+                .config
+                .desktop_typing
+                .unwrap_or_else(|| self.profile.effective().typing != "off")
+            {
                 return Ok(());
             }
             let Some(state) = self.channels.get_mut(&msg.ch) else {
@@ -1359,16 +1380,30 @@ impl<'a> Session<'a> {
             "who" | "join" | "part" => {
                 if let Some(state) = self.channels.get_mut(&ch) {
                     match msg.t.as_str() {
-                        "who" => state.peers = msg.users.into_iter().collect(),
+                        "who" => {
+                            state.peers = msg.users.into_iter().collect();
+                            state.bots = msg
+                                .bot_users
+                                .into_iter()
+                                .filter(|user| state.peers.contains(user))
+                                .collect();
+                        }
                         "join" => {
                             state.peers.insert(msg.from.clone());
+                            if msg.bot {
+                                state.bots.insert(msg.from.clone());
+                            } else {
+                                state.bots.remove(&msg.from);
+                            }
                         }
                         _ => {
                             state.peers.remove(&msg.from);
+                            state.bots.remove(&msg.from);
                             state.typing.remove(&msg.from);
                         }
                     }
                     let peers = state.peers.iter().cloned().collect();
+                    let bots = state.bots.iter().cloned().collect();
                     let retry: Vec<_> =
                         if msg.t == "join" && !msg.from.eq_ignore_ascii_case(&self.config.user) {
                             std::mem::take(&mut state.requested).into_iter().collect()
@@ -1378,6 +1413,7 @@ impl<'a> Session<'a> {
                     self.emit(Event::Presence {
                         ch: ch.clone(),
                         peers,
+                        bots,
                     })
                     .await;
                     for epoch in retry {
@@ -1487,6 +1523,7 @@ fn display_message(raw: &Msg, keys: &KeyRing) -> Result<Message, Error> {
         id: raw.id,
         ts: raw.ts,
         from: raw.from.clone(),
+        bot: raw.bot,
         text,
         held,
         hist: raw.hist,

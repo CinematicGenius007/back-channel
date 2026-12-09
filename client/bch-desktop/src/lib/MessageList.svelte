@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { nickColor } from "../packs";
   import { hub } from "../hub";
   import type { Message } from "../hub";
   import type { Snippet } from "svelte";
@@ -17,7 +18,7 @@
           {:else}
             <article class="message">
               <time datetime={msg.ts ? new Date(msg.ts).toISOString() : undefined}>{msg.ts ? timeFormat.format(msg.ts) : ""}</time>
-              <div><strong class:own={msg.from === $hub.state.user}>{msg.from}</strong>
+              <div><strong class:own={msg.from === $hub.state.user} style:--nick={nickColor(msg.from)}>{msg.from}</strong>{#if msg.bot} <span class="bot-tag">bot</span>{/if}
                 {#if msg.kind === "file"}{@render fileCard(msg, false)}
                 {:else if msg.held}<p class="muted">waiting for key</p>
                 {:else}<p>{msg.text}</p>{/if}

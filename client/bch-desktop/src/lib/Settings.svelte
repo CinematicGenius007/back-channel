@@ -1,8 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import Packs from "./Packs.svelte";
+  import { packs } from "../packs";
   import { hub } from "../hub";
 
-  const sections = ["General", "Account", "Hubs", "Appearance", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
+  const sections = ["General", "Account", "Hubs", "Appearance", "Packs", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
   type Section = (typeof sections)[number];
   type Info = { device: string; theme: string; notifications: boolean; data_folder: string; secrets_backend: string };
 
@@ -15,6 +17,8 @@
   let keys = $state<[string, number][]>([]);
   let device = $state("");
   let theme = $state("system");
+  const baseTheme = $derived(theme.split(":")[0]);
+  const selectedTheme = $derived(theme.includes(":") && !$packs.some((p) => p.id === theme.split(":")[1] && p.content?.theme) ? baseTheme : theme);
   let notifications = $state(false);
   let busy = $state(false);
   let error = $state("");
@@ -127,13 +131,18 @@
       <button class="pill" onclick={switchHub}>Switch hub…</button>
     {:else if section === "Appearance"}
       <label>Theme
-        <select value={theme} disabled={!info || busy} onchange={(event) => save(event.currentTarget.value, notifications)}>
+        <select value={selectedTheme} disabled={!info || busy} onchange={(event) => save(event.currentTarget.value, notifications)}>
           <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+          {#each $packs.filter((pack) => pack.content?.theme) as pack (pack.id)}
+            <option value={`${baseTheme}:${pack.id}`}>{pack.manifest?.name} ({pack.id})</option>
+          {/each}
         </select>
       </label>
+    {:else if section === "Packs"}
+      <Packs />
     {:else if section === "Notifications"}
       <label><input type="checkbox" checked={notifications} disabled={!info || busy}
-        onchange={(event) => save(theme, event.currentTarget.checked)} /> Desktop notifications</label>
+        onchange={(event) => save(selectedTheme, event.currentTarget.checked)} /> Desktop notifications</label>
       <small>Show a notification for new messages when backchannel is unfocused.</small>
     {:else if section === "Clipboard"}
       <p>Clipboard sync is unavailable on desktop.</p>

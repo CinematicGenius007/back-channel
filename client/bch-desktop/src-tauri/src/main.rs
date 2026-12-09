@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 use bch_core::{
     client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Event, Message},
     conn::{Conn, Error as ConnError},
-    joinlink, transport,
+    joinlink, packs, transport,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::{Emitter, Manager, State};
@@ -22,6 +22,7 @@ struct Desktop {
     windows: Mutex<Windows>,
     next_window: AtomicUsize,
     notifications: AtomicBool,
+    pack_reviews: Mutex<BTreeMap<String, (usize, packs::Candidate)>>,
 }
 
 #[derive(Default)]
@@ -376,6 +377,125 @@ async fn settings_info(state: State<'_, Desktop>) -> Result<SettingsInfo, String
     })
 }
 
+async fn pack_entries(dir: PathBuf) -> Result<Vec<packs::Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || packs::list(&dir))
+        .await
+        .map_err(error)?
+}
+
+#[tauri::command]
+async fn list_packs(state: State<'_, Desktop>) -> Result<Vec<packs::Entry>, String> {
+    pack_entries(state.data_dir.clone()).await
+}
+
+#[derive(serde::Serialize)]
+struct PackReview {
+    ticket: usize,
+    manifest: packs::Manifest,
+    commit: String,
+}
+
+#[tauri::command]
+async fn review_pack(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    git: Option<String>,
+    update: Option<String>,
+) -> Result<Option<PackReview>, String> {
+    let dir = state.data_dir.clone();
+    let app = window.app_handle().clone();
+    let candidate = tauri::async_runtime::spawn_blocking(move || match (git, update) {
+        (Some(source), None) => packs::Candidate::git(&source).map(Some),
+        (None, Some(id)) => packs::Candidate::update(&dir, &id).map(Some),
+        (None, None) => app
+            .dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|path| packs::Candidate::local(&path.into_path().map_err(error)?))
+            .transpose(),
+        _ => Err("Choose one pack source".into()),
+    })
+    .await
+    .map_err(error)??;
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    let ticket = state.next_window.fetch_add(1, Ordering::Relaxed);
+    let review = PackReview {
+        ticket,
+        manifest: candidate.pack.manifest.clone(),
+        commit: candidate.pin.commit.clone(),
+    };
+    state
+        .pack_reviews
+        .lock()
+        .map_err(error)?
+        .insert(window.label().into(), (ticket, candidate));
+    Ok(Some(review))
+}
+
+#[tauri::command]
+async fn finish_pack_review(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    ticket: usize,
+    install: bool,
+) -> Result<(), String> {
+    let candidate = {
+        let mut reviews = state.pack_reviews.lock().map_err(error)?;
+        if !reviews
+            .get(window.label())
+            .is_some_and(|(current, _)| *current == ticket)
+        {
+            return Err("Pack review expired".into());
+        }
+        reviews
+            .remove(window.label())
+            .expect("review checked under lock")
+            .1
+    };
+    if install {
+        let dir = state.data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || candidate.install(&dir))
+            .await
+            .map_err(error)??;
+        window
+            .app_handle()
+            .emit("desktop://packs", ())
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_pack(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    id: String,
+) -> Result<(), String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || packs::remove(&dir, &id))
+        .await
+        .map_err(error)??;
+    app.emit("desktop://packs", ()).map_err(error)
+}
+
+#[tauri::command]
+async fn apply_pack_preset(state: State<'_, Desktop>, id: String) -> Result<(), String> {
+    let typing = pack_entries(state.data_dir.clone())
+        .await?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| entry.content)
+        .and_then(|content| content.preset.get("typing").cloned())
+        .ok_or("Pack has no desktop preset settings")?;
+    state
+        .client
+        .set_device_typing(typing == "on")
+        .await
+        .map_err(error)
+}
+
 #[tauri::command]
 async fn save_preferences(
     app: tauri::AppHandle,
@@ -383,8 +503,19 @@ async fn save_preferences(
     theme: String,
     notifications: bool,
 ) -> Result<(), String> {
-    if !matches!(theme.as_str(), "system" | "light" | "dark") {
-        return Err("Unknown appearance".into());
+    let builtin = |value: &str| matches!(value, "system" | "light" | "dark");
+    if !builtin(&theme) {
+        let (base, id) = theme.split_once(':').ok_or("Unknown appearance")?;
+        if !builtin(base)
+            || !pack_entries(state.data_dir.clone())
+                .await?
+                .iter()
+                .any(|entry| {
+                    entry.id == id && entry.content.as_ref().is_some_and(|p| p.theme.is_some())
+                })
+        {
+            return Err("Unknown appearance".into());
+        }
     }
     state
         .client
@@ -520,6 +651,7 @@ fn main() {
                 windows: Mutex::new(Windows::default()),
                 next_window: AtomicUsize::new(0),
                 notifications: AtomicBool::new(config.desktop_notifications),
+                pack_reviews: Mutex::new(BTreeMap::new()),
             });
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -556,6 +688,11 @@ fn main() {
             pop_out,
             settings_info,
             save_preferences,
+            list_packs,
+            review_pack,
+            finish_pack_review,
+            remove_pack,
+            apply_pack_preset,
             account_info,
             change_password,
             key_status,
@@ -586,6 +723,7 @@ mod tests {
             id: 1,
             ts: 2,
             from: "sam".into(),
+            bot: true,
             text: "hello".into(),
             held: false,
             hist: true,
@@ -617,14 +755,15 @@ mod tests {
                     ch: "general".into(),
                     msg: sample,
                 },
-                json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","text":"hello","held":false,"hist":true,"kind":"msg","fid":"","size":0,"epoch":0}}}),
+                json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","bot":true,"text":"hello","held":false,"hist":true,"kind":"msg","fid":"","size":0,"epoch":0}}}),
             ),
             (
                 Event::Presence {
                     ch: "general".into(),
                     peers: vec!["sam".into()],
+                    bots: vec!["sam".into()],
                 },
-                json!({"type":"Presence","data":{"ch":"general","peers":["sam"]}}),
+                json!({"type":"Presence","data":{"ch":"general","peers":["sam"],"bots":["sam"]}}),
             ),
             (
                 Event::Typing {

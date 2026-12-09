@@ -249,3 +249,15 @@ i.online { background: #28c840; }
 .popout .message:has(.own) { align-items: flex-end; }
 .popout .message:has(.own) p { background: var(--blue); color: white; }
 .popout .message time { padding-inline: 6px; }
+
+select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.message strong:not(.own), .person strong { color: var(--nick, var(--peer)); }
+.message p { color: var(--copy, inherit); }
+.message p.muted { color: var(--quiet); }
+.popout .message:has(.own) p { color: var(--button-ink, white); }
+.primary {
+  color: var(--button-ink, #0b0b0b);
+  background: var(--pack-button, linear-gradient(#e0edff, #93c1ff 48%, #6eaaff 72%, #9fd0ff));
+}
+.bot-tag { color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font: 10px/14px var(--mono); }
+.pack-files { max-height: 40vh; overflow: auto; overflow-wrap: anywhere; }

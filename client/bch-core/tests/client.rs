@@ -345,7 +345,7 @@ async fn attachment_round_trips_and_device_comparison() {
     let code = peer.apply_link(&link).await.unwrap();
     peer.sign_up(code, "tester", "test-pass-123").await.unwrap();
     channels(&mut peer_events, "vault").await;
-    event(&mut owner_events, |item| matches!(item, Event::Presence { ch, peers } if ch == "vault" && peers.iter().any(|user| user == "tester"))).await;
+    event(&mut owner_events, |item| matches!(item, Event::Presence { ch, peers, .. } if ch == "vault" && peers.iter().any(|user| user == "tester"))).await;
     let devices = owner.verify_info("vault", "TESTER").await.unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(

@@ -70,3 +70,8 @@ start off and show the sender only, when no backchannel window is focused.
 On hubs that support profile sync, bch-core loads the account profile and
 honors its outgoing typing preference. Clipboard sync and account export
 are unavailable in the desktop client.
+
+Use **Settings → Packs** to review, install, update or remove
+[data packs](../../EXTENSIONS.md#desktop). Choose a pack theme in
+**Appearance**, insert a snippet in the composer, or apply a pack's typing
+preset in **Packs**. Bot accounts have a `bot` tag in messages and People.

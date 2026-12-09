@@ -2,7 +2,7 @@
 
 | Tier | What is available |
 |---|---|
-| 1. Data packs | Themes, aliases, snippets and device presets in the Go terminal client. Packs can carry sound files for future desktop support. |
+| 1. Data packs | Themes, snippets and device presets in the terminal and desktop clients. Aliases run in the terminal. Both clients validate and store sound files. |
 | 2. Bots | Programs that sign in and speak the hub protocol. See the [reference bots](examples/bots/README.md). |
 | 3. Process extensions | Local programs with declared capabilities in the Go terminal client. See [Tier 3 process extensions](#tier-3-process-extensions). |
 
@@ -39,6 +39,38 @@ The CLI uses the same data directory as the client. It defaults to
 after CLI changes. In chat, use `/pack list` or `/pack remove ID`. Use
 `/pack apply ID` to explicitly apply a preset to this device. Removing a
 preset leaves the settings you applied in place.
+
+### Desktop
+
+Open **Settings → Packs** and choose **Add from folder…**, or enter
+`github.com/owner/repo@ref` and choose **Add from git…**. The confirmation
+sheet shows the ID, version, kinds, every file to copy, and the resolved
+commit for Git sources. **Update…** reviews a fresh copy from the saved ref.
+To replace a local pack, remove it and add the folder again. The desktop
+uses its own data directory, shown under **Settings → Advanced**, and
+reports files that fail verification in **Packs**.
+
+Pack themes appear under **Appearance**. The selected built-in appearance
+supplies missing tokens, including system light and dark changes when
+**System** is the base. Removing the pack returns to the base appearance.
+
+| Pack token | Desktop CSS variables |
+|---|---|
+| `bg` | `--surface` |
+| `panel` | `--sidebar`, `--people`, `--status`, `--tabs`, `--title`, `--pill` |
+| `ink`, `copy` | `--ink`, `--copy` |
+| `muted`, `rule` | `--muted` and `--quiet`, `--border` |
+| `sig`, `sigText`, `sigInk` | `--blue` and `--pack-button`, `--link`, `--button-ink` |
+| `warn`, `danger` | `--own`, `--error` |
+| `nicks` | `--nick-0` through `--nick-7`, selected by username for peer labels |
+
+Use **Insert snippet…** in the composer to insert plain text at the cursor.
+The first pack by ID wins when snippet names match. Aliases are terminal-only
+because the desktop composer has no command line. **Apply preset** sets the
+device's outgoing `typing` preference, which takes priority over the account
+profile on this desktop. The `mouse` preset applies to the
+terminal. Desktop notifications use the native notification path and do not
+play pack sounds.
 
 ## Pack format
 
