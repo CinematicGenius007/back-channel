@@ -73,6 +73,12 @@ leaves what the client learned from its invite link.
 v1 clients receive a v1-shaped `ok` (`{"t":"ok","name":…,"users":[…]}`) after a replay of
 the default channel, and are subscribed to the default channel only.
 
+`ok.ext_policy` is the hub policy for local process extensions. Values are
+`"any"` (also the default when absent), `"none"`, or a comma-separated list of
+extension IDs. Changes are sent in a `policy` frame with `ext_policy` and the
+current `typing_off` value (omitted when typing is on). The Go client enforces
+this policy locally. See [EXTENSIONS.md](EXTENSIONS.md).
+
 ### 1.1 Paths to the hub, and the relay
 
 **Choosing a path.** A client that has the hub's fingerprint may hold several candidates:

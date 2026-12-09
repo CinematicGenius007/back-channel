@@ -38,7 +38,7 @@ and optional end-to-end encryption.
 | [CLIPBOARD.md](CLIPBOARD.md) | clipboard sync: how it works, what it never does, platform notes |
 | [ENCRYPTION.md](ENCRYPTION.md) | end-to-end encrypted channels: how the key exchange works, what it protects and what it doesn't |
 | [PROTOCOL.md](PROTOCOL.md) | script against the hub (JSON frames, HTTP upload/download, curl) |
-| [EXTENSIONS.md](EXTENSIONS.md) | install or write themes, presets, aliases and snippets for the terminal client |
+| [EXTENSIONS.md](EXTENSIONS.md) | install data packs and write local process extensions for the terminal client |
 | [WINDOWS-SETUP.md](WINDOWS-SETUP.md) | step-by-step Windows client install |
 | [docs/prompts/](docs/prompts/README.md) | prompts to paste into an AI assistant: install on macOS or Windows, run a hub, join from an invite link |
 | [PHASE2-DESIGN.md](PHASE2-DESIGN.md) | the design spec and the reasoning behind it |
@@ -538,6 +538,12 @@ Server admins can create a bot account with `/useradd NAME bot=on`. Bots use the
 normal protocol and appear as `[bot]` in the Go TUIs. They can post and moderate
 in their channels, subject to their channel role. See the
 [Go echo bot and Python reminder bot](examples/bots/README.md).
+
+### Process extensions
+
+The Go terminal client can run local programs for slash commands, channel events,
+and pinned TLS routes. Install with `bch ext add PATH` and manage them with
+`/ext`. See [EXTENSIONS.md](EXTENSIONS.md) for the manifest and capability rules.
 
 ### From scripts / other terminals (no TUI)
 

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -179,13 +180,14 @@ func (ch *chanState) expireLocal() int {
 }
 
 type client struct {
-	cfgMu    sync.Mutex
-	cfg      Config
-	dir      string
-	tcpAddr  string
-	httpAddr string
-	tlsCfg   *tls.Config
-	e2ePriv  *ecdh.PrivateKey
+	extensions *extHost
+	cfgMu      sync.Mutex
+	cfg        Config
+	dir        string
+	tcpAddr    string
+	httpAddr   string
+	tlsCfg     *tls.Config
+	e2ePriv    *ecdh.PrivateKey
 
 	// the way to the hub in use (transport.go)
 	route      atomic.Pointer[route]
@@ -967,6 +969,8 @@ func runClient(args []string) {
 	ensureHub(&cfg, dir)
 	c := newClient(cfg, dir)
 	c.packs = packs
+	c.extensions = newExtHost(c)
+	defer c.extensions.close()
 	c.bootstrapAuth(f)
 	c.clipOn.Store(c.snapshot().ClipSync)
 
@@ -977,7 +981,7 @@ func runClient(args []string) {
 	defer echoOn()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	winch := make(chan os.Signal, 1)
 	notifyResize(winch)
 	input := make(chan string)
@@ -1228,6 +1232,10 @@ func (c *client) watched(name string) bool {
 
 func (c *client) handleEvent(m Msg) {
 	switch m.T {
+	case "_extension":
+		if m.extAction != nil {
+			m.extAction()
+		}
 	case "_status":
 		if m.Text == "" {
 			c.drawStatus()
@@ -1413,6 +1421,9 @@ func (c *client) handleEvent(m Msg) {
 	case "typing":
 		c.onTyping(m)
 	case "policy": // a hub setting that overrides this person's own changed
+		if c.extensions != nil && m.ExtPolicy != "" {
+			c.extensions.configure(m.ExtPolicy)
+		}
 		c.hubNoType = m.TypingOff
 		if c.hubNoType {
 			c.typingSeen = nil
@@ -1512,6 +1523,9 @@ func (c *client) onOK(m Msg) {
 	c.legacy = m.V == 0
 	c.me, c.role = m.User, m.Role
 	c.hubCaps = m.Caps
+	if c.extensions != nil {
+		c.extensions.configure(extensionPolicy(m.ExtPolicy))
+	}
 	c.hubNoType = m.TypingOff
 	if m.Limits != nil {
 		c.maxMsg.Store(int64(m.Limits.MaxMsg))
@@ -1672,6 +1686,9 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 	c.maybeNotify(ch, m, text, mention, mine)
 	var line string
 	if m.T == "msg" {
+		if c.extensions != nil && ch.kind != kindDM && !m.Hist {
+			c.extensions.message("#"+ch.name, m.From, text, m.TS, ch.e2e)
+		}
 		ch.texts[m.ID] = text
 		line = fmtMsg(Msg{ID: m.ID, TS: m.TS, From: m.From, Text: text, Bot: m.Bot}, mention)
 	} else {

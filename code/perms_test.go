@@ -316,3 +316,18 @@ func TestAccountDeleteAndRestorePerms(t *testing.T) {
 		}
 	}
 }
+
+func TestExtensionPolicyPermissions(t *testing.T) {
+	for _, row := range []struct {
+		role       string
+		ext, other bool
+	}{
+		{"guest", false, false}, {"user", false, false}, {"admin", true, false}, {"owner", true, true},
+	} {
+		u := &User{Role: row.role}
+		if canEditHubSettings(u, map[string]string{"ext_policy": "none"}) != row.ext ||
+			canEditHubSettings(u, map[string]string{"ext_policy": "none", "typing": "off"}) != row.other {
+			t.Errorf("wrong setting permissions for %s", row.role)
+		}
+	}
+}

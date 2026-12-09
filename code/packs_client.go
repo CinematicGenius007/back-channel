@@ -106,24 +106,35 @@ func (c *client) sendTypedText(line string) {
 		c.sys("not in a channel — /join CODE first")
 		return
 	}
+	if err := c.sendChannelText(c.active, line); err != nil {
+		if !c.online.Load() {
+			c.sys("offline — not sent, and not queued (you are reading the archive until the hub answers): " + line)
+			return
+		}
+		c.sys(err.Error())
+	}
+}
+
+func (c *client) sendChannelText(ch *chanState, line string) error {
+	if line == "" {
+		return fmt.Errorf("empty message")
+	}
 	if len(line) > int(c.maxMsg.Load()) {
-		c.sys(fmt.Sprintf("too long for one message (hub limit %s) — send it as a file", humanSize(c.maxMsg.Load())))
-		return
+		return fmt.Errorf("too long for one message (hub limit %s) — send it as a file", humanSize(c.maxMsg.Load()))
 	}
-	text, epoch, ok := c.encryptForSend(c.active, line)
+	text, epoch, ok := c.encryptForSend(ch, line)
 	if !ok {
-		c.sys("no channel key yet for #" + c.active.name + " — /e2e status")
-		return
+		return fmt.Errorf("no channel key yet for #%s — /e2e status", ch.name)
 	}
-	ch := ""
-	if !c.legacy {
-		ch = c.active.name
+	channel := ch.name
+	if c.legacy {
+		channel = ""
 	}
 	if !c.online.Load() {
-		c.sys("offline — not sent, and not queued (you are reading the archive until the hub answers): " + line)
-		return
+		return fmt.Errorf("not sent (offline)")
 	}
-	if err := c.write(Msg{T: "msg", Ch: ch, Text: text, Epoch: epoch}); err != nil {
-		c.sys("not sent (offline): " + line)
+	if err := c.write(Msg{T: "msg", Ch: channel, Text: text, Epoch: epoch}); err != nil {
+		return fmt.Errorf("not sent (offline)")
 	}
+	return nil
 }

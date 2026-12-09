@@ -16,9 +16,11 @@ const (
 
 // Msg is the single wire type. One JSON object per line.
 type Msg struct {
-	T        string   `json:"t"` // frame type, see PROTOCOL.md
-	Bot      bool     `json:"bot,omitempty"`
-	BotUsers []string `json:"bot_users,omitempty"`
+	extAction func()
+	ExtPolicy string   `json:"ext_policy,omitempty"`
+	T         string   `json:"t"` // frame type, see PROTOCOL.md
+	Bot       bool     `json:"bot,omitempty"`
+	BotUsers  []string `json:"bot_users,omitempty"`
 
 	// envelope
 	V   int    `json:"v,omitempty"`   // hello/ok: protocol version (absent = v1)

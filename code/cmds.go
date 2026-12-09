@@ -1111,23 +1111,28 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		return ok(fmt.Sprintf("removed %d unreferenced files (%s)", n, humanSize(bytes)))
 
 	case "set":
-		if !isServerOwner(s.user) {
+		if !canEditHubSettings(s.user, args) {
 			return fail(codePerm, "server owner only")
 		}
 		if len(args) == 0 {
 			return Msg{T: "res", RID: m.RID, OK: true, Lines: h.settingsLines()}
 		}
-		// deferred: a bad value later in the list leaves earlier ones applied
-		defer func(was bool) {
-			if h.st.Settings.NoTyping == was {
+		// A bad value later in the list leaves earlier ones applied.
+		defer func(typing bool, policy string) {
+			S := h.st.Settings
+			if S.NoTyping == typing && S.ExtPolicy == policy {
 				return
 			}
+			m := Msg{T: "policy", TypingOff: S.NoTyping}
+			if S.ExtPolicy != policy {
+				m.ExtPolicy = extensionPolicy(S.ExtPolicy)
+			}
 			for other := range h.sessions {
-				if other.has(capTyping) {
-					other.push(Msg{T: "policy", TypingOff: !was})
+				if other.has(capTyping) || m.ExtPolicy != "" {
+					other.push(m)
 				}
 			}
-		}(h.st.Settings.NoTyping)
+		}(h.st.Settings.NoTyping, h.st.Settings.ExtPolicy)
 		for k, v := range args {
 			if msg := h.applySetting(k, v); msg != "" {
 				return fail(codeBadArg, msg)
@@ -1210,6 +1215,7 @@ func (h *hub) settingsLines() []string {
 	rows := []row{
 		r("access", "registration", S.Registration, "guest_access", fmt.Sprint(S.GuestAccess), "allow_user_channels", fmt.Sprint(S.AllowUserChannels)),
 		r("", "default_channel", S.DefaultChannel, "legacy_token", S.LegacyToken),
+		r("", "ext_policy", extensionPolicy(S.ExtPolicy)),
 		r("size", "max_users", d(S.MaxUsers), "max_channels", d(S.MaxChannels)),
 		r("network", "public_addr", orDash(S.PublicAddr), "portmap", onOff(h.portmapWanted()), "typing", onOff(!S.NoTyping)),
 		r("messages", "msg_rate", g(L.MsgRate), "msg_burst", g(L.MsgBurst), "max_msg_kb", d(L.MaxMsgKB)),
@@ -1331,6 +1337,11 @@ func (h *hub) applySetting(k, v string) string {
 		}
 		ch.Default = true
 		S.DefaultChannel = ch.Name
+	case "ext_policy":
+		if !extPolicyValid(v) {
+			return "ext_policy: expected any, none, or comma-separated extension ids"
+		}
+		S.ExtPolicy = v
 	case "public_addr":
 		if v == "off" || v == "none" || v == "-" {
 			v = ""

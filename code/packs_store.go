@@ -18,15 +18,16 @@ import (
 )
 
 type packPin struct {
-	ID      string            `json:"id"`
-	Version string            `json:"version"`
-	Source  string            `json:"source"`
-	Commit  string            `json:"commit,omitempty"`
-	Files   map[string]string `json:"sha256"`
+	ID       string            `json:"id"`
+	Version  string            `json:"version"`
+	Source   string            `json:"source"`
+	Commit   string            `json:"commit,omitempty"`
+	Disabled bool              `json:"disabled,omitempty"`
+	Files    map[string]string `json:"sha256"`
 }
 
 func (p *pack) pin(source, commit string) packPin {
-	pin := packPin{p.ID, p.Version, source, commit, make(map[string]string, len(p.data))}
+	pin := packPin{ID: p.ID, Version: p.Version, Source: source, Commit: commit, Files: make(map[string]string, len(p.data))}
 	for name, data := range p.data {
 		pin.Files[name] = fmt.Sprintf("%x", sha256.Sum256(data))
 	}
@@ -34,8 +35,12 @@ func (p *pack) pin(source, commit string) packPin {
 }
 
 func readPackLock(dir string) (map[string]packPin, error) {
+	return readInstallLock(dir, "packs")
+}
+
+func readInstallLock(dir, kind string) (map[string]packPin, error) {
 	pins := map[string]packPin{}
-	data, err := os.ReadFile(filepath.Join(dir, "packs.lock"))
+	data, err := os.ReadFile(filepath.Join(dir, kind+".lock"))
 	if errors.Is(err, os.ErrNotExist) {
 		return pins, nil
 	}
@@ -43,10 +48,10 @@ func readPackLock(dir string) (map[string]packPin, error) {
 		return nil, err
 	}
 	if err := packJSON(data, &pins); err != nil {
-		return nil, fmt.Errorf("packs.lock: %w", err)
+		return nil, fmt.Errorf("%s.lock: %w", kind, err)
 	}
 	if pins == nil {
-		return nil, fmt.Errorf("packs.lock: expected a JSON object")
+		return nil, fmt.Errorf("%s.lock: expected a JSON object", kind)
 	}
 	return pins, nil
 }
@@ -88,33 +93,54 @@ func listPacks(dir string, print func(string)) error {
 // changePack serializes CLI and TUI mutations, stages the copied bytes, and rolls
 // the directory swap back if publishing the lock fails.
 func changePack(dir, id string, p *pack, pin packPin, expected *packPin) error {
+	return changeInstall(dir, "packs", id, p, pin, expected, nil)
+}
+
+func changeInstall(dir, kind, id string, p *pack, pin packPin, expected *packPin, enabled *bool) error {
+	item := strings.TrimSuffix(kind, "s")
 	if !packID.MatchString(id) {
-		return fmt.Errorf("invalid pack id %q", id)
+		return fmt.Errorf("invalid %s id %q", item, id)
 	}
-	dirPacks := filepath.Join(dir, "packs")
-	if err := os.MkdirAll(dirPacks, 0o700); err != nil {
+	installDir := filepath.Join(dir, kind)
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
 		return err
 	}
-	guard := filepath.Join(dir, ".packs-changing")
+	guard := filepath.Join(dir, "."+kind+"-changing")
 	if err := os.Mkdir(guard, 0o700); err != nil {
-		return fmt.Errorf("cannot lock packs: %w", err)
+		return fmt.Errorf("cannot lock %s: %w", kind, err)
 	}
 	defer os.Remove(guard)
-	pins, err := readPackLock(dir)
+	pins, err := readInstallLock(dir, kind)
 	if err != nil {
 		return err
 	}
 	old, exists := pins[id]
+	if enabled != nil {
+		if !exists {
+			return fmt.Errorf("%q is not installed", id)
+		}
+		old.Disabled = !*enabled
+		pins[id] = old
+		data, err := json.MarshalIndent(pins, "", "  ")
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(filepath.Join(dir, kind+".lock"), append(data, 10), 0600)
+	}
 	if expected != nil && (!exists || old.Source != expected.Source || old.Commit != expected.Commit || !maps.Equal(old.Files, expected.Files)) {
-		return fmt.Errorf("pack %q changed during update", id)
+		return fmt.Errorf("%s %q changed during update", item, id)
 	}
 	if p == nil && !exists {
-		return fmt.Errorf("pack %q is not installed", id)
+		return fmt.Errorf("%s %q is not installed", item, id)
 	}
 	if p != nil && expected == nil && exists {
-		return fmt.Errorf("pack %q already installed; use pack update", id)
+		command := "pack"
+		if kind == "extensions" {
+			command = "ext"
+		}
+		return fmt.Errorf("%s %q already installed; use %s update", item, id, command)
 	}
-	work, err := os.MkdirTemp(dirPacks, ".change-")
+	work, err := os.MkdirTemp(installDir, ".change-")
 	if err != nil {
 		return err
 	}
@@ -124,14 +150,21 @@ func changePack(dir, id string, p *pack, pin packPin, expected *packPin) error {
 			os.RemoveAll(work)
 		}
 	}()
-	dst, staged, backup := filepath.Join(dirPacks, id), filepath.Join(work, "new"), filepath.Join(work, "old")
+	dst, staged, backup := filepath.Join(installDir, id), filepath.Join(work, "new"), filepath.Join(work, "old")
 	if p != nil {
+		mode := os.FileMode(0600)
+		if kind == "extensions" {
+			mode = 0700
+		}
+		if expected != nil {
+			pin.Disabled = old.Disabled
+		}
 		for name, data := range p.data {
 			path := filepath.Join(staged, filepath.FromSlash(name))
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				return err
 			}
-			if err := os.WriteFile(path, data, 0o600); err != nil {
+			if err := os.WriteFile(path, data, mode); err != nil {
 				return err
 			}
 		}
@@ -153,7 +186,7 @@ func changePack(dir, id string, p *pack, pin packPin, expected *packPin) error {
 		err = os.Rename(staged, dst)
 	}
 	if err == nil {
-		err = writeFileAtomic(filepath.Join(dir, "packs.lock"), append(data, '\n'), 0o600)
+		err = writeFileAtomic(filepath.Join(dir, kind+".lock"), append(data, '\n'), 0o600)
 		if err != nil && p != nil {
 			err = errors.Join(err, os.RemoveAll(dst))
 		}
@@ -173,6 +206,10 @@ var (
 )
 
 func fetchPack(dir, remote, ref string) (*pack, string, error) {
+	return fetchInstall(dir, remote, ref, loadPack)
+}
+
+func fetchInstall[T any](dir, remote, ref string, load func(string) (*T, error)) (*T, string, error) {
 	if !packText(ref) {
 		return nil, "", fmt.Errorf("invalid Git ref")
 	}
@@ -219,7 +256,7 @@ func fetchPack(dir, remote, ref string) (*pack, string, error) {
 	if _, err := git("checkout", "--quiet", "--detach", "--no-recurse-submodules", commit); err != nil {
 		return nil, "", err
 	}
-	p, err := loadPack(tmp)
+	p, err := load(tmp)
 	return p, commit, err
 }
 
@@ -308,11 +345,15 @@ func runPackCLI(args []string, in io.Reader, out io.Writer) error {
 		fmt.Fprintln(out, " ", name)
 	}
 	if !*yes {
-		fmt.Fprint(out, "Install this pack? [y/N] ")
-		reply, _ := bufio.NewReader(in).ReadString('\n')
-		if !strings.EqualFold(strings.TrimSpace(reply), "y") {
+		if !confirmInstall(in, out, "Install this pack?") {
 			return nil
 		}
 	}
 	return changePack(*dir, p.ID, p, p.pin(source, commit), previous)
+}
+
+func confirmInstall(in io.Reader, out io.Writer, prompt string) bool {
+	fmt.Fprint(out, prompt+" [y/N] ")
+	reply, _ := bufio.NewReader(in).ReadString(10)
+	return strings.EqualFold(strings.TrimSpace(reply), "y")
 }

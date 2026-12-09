@@ -69,7 +69,8 @@ Channel roles: **owner** › **admin** › **mod** › **member** › **readonly
 | purge, delete channel, transfer ownership | ✓ | ✓ | ✓ | – | – | – | – |
 | create channel | ✓ | ✓ | any user if `allow_user_channels` is on | | | | |
 | create user, reset password, ban user hub-wide, read audit, stats, prune | ✓ | ≤ | – | – | – | – | – |
-| promote to server admin, change server settings | ✓ | – | – | – | – | – | – |
+| set extension policy | ✓ | ✓ | – | – | – | – | – |
+| promote to server admin, change other server settings | ✓ | – | – | – | – | – | – |
 
 `≤` means: your rank in that channel must be strictly higher than the target's, and nobody
 below server owner can act on a server admin. This is what prevents mod-vs-mod wars. It is
@@ -450,7 +451,9 @@ Anything that happens in a DM is recorded as actor `system` with the detail `dm 
 or `in a dm`, and no user or channel name.
 On disk: `hub/audit.jsonl`, one JSON object per line, never rewritten.
 
-## 12. Server settings reference (`/admin set`, owner only)
+## 12. Server settings reference (`/admin set`)
+
+The hub owner can change all settings. Server admins can set `ext_policy`.
 
 | key | values | meaning |
 |---|---|---|
@@ -460,6 +463,7 @@ On disk: `hub/audit.jsonl`, one JSON object per line, never rewritten.
 | `guest_access` | on/off | accept `-token` / v1 clients |
 | `legacy_token` | text or `new` | the guest token |
 | `max_users`, `max_channels` | numbers | ceilings |
+| `ext_policy` | `any` (default), `none`, or comma-separated IDs | local process extensions allowed to run in the Go clients |
 | `public_addr` | `HOST` or `HOST:PORT`, `-` to clear | the address people outside your network use; goes first in invite links. Same as `bch serve -public-addr` |
 | `portmap` | on/off (default: on with `serve -public`, else off) | ask the router to forward the chat and file ports (PUBLIC-SERVER.md §9). Needs TLS. Takes effect at once; `off` removes the mappings. Same as `bch serve -portmap` |
 | `typing` | on/off (default on) | relay typing indicators. `off` drops every `typing` frame at the hub. Each person can also turn them off for their own device with `/typing off`. The hub sees who is typing where, in e2e channels and DMs too, though never what. Clients are told when it is off, and `/typing` says so |
@@ -471,6 +475,12 @@ The relay is not set here. It is a start-up choice on the hub machine, `bch serv
 and `-relay-secret-file`, after `bch relay init` (PUBLIC-SERVER.md §8). A device that
 connects through it shows `relay` in place of an IP address in `/sessions` and the audit
 log.
+
+Set `/admin set ext_policy none` to stop all process extensions in connected Go
+clients, or use a list such as `/admin set ext_policy addr-provider,toolbox`.
+Clients receive the policy when they sign in and when it changes. Enforcement is
+local to the client. A modified client can ignore it. See
+[EXTENSIONS.md](EXTENSIONS.md) for capability and installation details.
 
 ## 13. Common situations
 

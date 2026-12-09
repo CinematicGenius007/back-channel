@@ -722,6 +722,7 @@ All additive. `hello` gains `proto: 3` and a `caps` list (`dm`, `typing`, `re`, 
 | `passwd.keep` (built in 5.0) | client to hub | no | 4 |
 | `cmd dm link`, `bch://dm` link | client to hub | the connection pair | 7 |
 | `cmd me restore` / `admin restore` | client to hub | yes | 7 |
+| `ok.ext_policy`, `policy.ext_policy` | hub to client | policy in hub settings | 5, 9 |
 | `bot` in account commands, account and channel metadata, peers, join and delivered messages; `who.bot_users` | both | account flag only | 9 |
 
 PROTOCOL.md gets a section per row, and the conformance suite (§2) gets a script per row.
@@ -924,11 +925,21 @@ channels. The desktop interface does not display the marker.
 **5.4b built.** The Go terminal client installs Tier 1 packs from local
 directories or GitHub commits and tags. A pack can declare one `kind` or
 several `kinds`, with one conventionally named JSON file per kind.
-`packs.lock` is separate from the planned process-extension lock. Aliases
+`packs.lock` is separate from `extensions.lock`. Aliases
 target a small set of built-in commands, snippets go to the draft, and
 presets explicitly apply mouse and typing preferences to the current device.
 The Go client validates sound names and keeps their files for future desktop
 support. See [EXTENSIONS.md](EXTENSIONS.md) for the format and examples.
+
+**5.4c built.** The Go terminal client hosts local processes with verified files
+and per-capability access to the client API. The hub announces and pushes
+`ext_policy`; owners and server admins can set it. Process extensions wait for
+the first successful hub connection before starting. Routes supplement later
+pinned TLS attempts. Wildcard reads exclude encrypted text, and the host API
+excludes DMs. File access lists visible message IDs and `ui:panel` is reserved.
+The Python stand-in checks that `read:#a` never gets `#b` and that wildcard reads
+exclude encrypted plaintext. The desktop host and Tailscale provider remain
+planned. See [EXTENSIONS.md](EXTENSIONS.md).
 
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.

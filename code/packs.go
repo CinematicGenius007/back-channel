@@ -118,21 +118,29 @@ func packPath(s string) bool {
 }
 
 func readPackFile(root *os.Root, name string) ([]byte, error) {
+	return readInstallFile(root, name, packFileLimit)
+}
+
+func readInstallFile(root *os.Root, name string, limit int64) ([]byte, error) {
+	size := fmt.Sprintf("%d bytes", limit)
+	if limit == packFileLimit {
+		size = "256 KiB"
+	}
 	info, err := root.Stat(name)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > packFileLimit {
-		return nil, fmt.Errorf("expected a regular file of at most 256 KiB")
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("expected a regular file of at most %s", size)
 	}
 	f, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, packFileLimit+1))
-	if len(data) > packFileLimit {
-		return nil, fmt.Errorf("file exceeds 256 KiB")
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file exceeds %s", size)
 	}
 	return data, err
 }

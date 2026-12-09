@@ -24,7 +24,7 @@ PUBLIC-SERVER.md internet-facing hub: TLS/pinning, VPS, systemd, firewall, threa
 PROTOCOL.md      wire protocol v2 + HTTP file API, for scripting
 CLIPBOARD.md     clipboard sync: behaviour, guarantees, platform notes
 ENCRYPTION.md    end-to-end encrypted channels: design, key exchange, threat model
-EXTENSIONS.md    data packs: commands, manifest, supported content, locks and examples
+EXTENSIONS.md    data packs and local process extensions: commands, manifests, locks and examples
 WINDOWS-SETUP.md Windows client install
 PHASE2-DESIGN.md the design spec; §15 = what the built code does differently and why
 PLAN.md          Phase 5 onwards: decisions, architecture, phases (5.0, 5.2 built; 5.1 built, not verified on real networks)
@@ -246,6 +246,7 @@ input could not drive the app. PLAN.md 5.3 has the details.
 | `app_manage.go`, `app_setup.go` | Manage sections + forms; first-run setup flow (hub → device → account → look → ready) |
 | `input.go`, `editor.go`, `canvas.go`, `theme.go`, `catalog.go` | escape-sequence parser, line editor, cell canvas (widths, wrapping, SGR, 256-colour fallback), themes, command catalog |
 | `packs.go`, `packs_store.go`, `packs_client.go` | validate data packs, install and verify pinned copies, register themes and handle shortcuts and presets. Format and commands in [EXTENSIONS.md](EXTENSIONS.md) |
+| `ext_store.go`, `ext_host.go`, `ext_process_*.go` | process extension manifests, installation and hash checks, client protocol and capability checks, child lifetime. See [EXTENSIONS.md](EXTENSIONS.md) |
 | `rawterm_*.go` | entering/leaving raw mode per platform |
 | `*_test.go` | permission matrix, end-to-end hub tests, expiry tests, e2e crypto + full hub-relayed key exchange |
 

@@ -312,6 +312,9 @@ func (c *client) connect(file, withRelay bool) (net.Conn, route, error) {
 	if !withRelay && len(routes) > 1 {
 		routes = slices.DeleteFunc(routes, func(r route) bool { return r.relay })
 	}
+	if !file && c.extensions != nil {
+		routes = appendExtensionRoutes(routes, c.extensions.routes(), cfg.FP)
+	}
 	return raceRoutes(routes, dial)
 }
 
@@ -448,4 +451,16 @@ func pickRoute(l joinLink) (addr, last string, ok bool) {
 		return l.Addrs[0], r.addr, true
 	}
 	return r.addr, r.addr, true
+}
+
+func appendExtensionRoutes(routes []route, addrs []string, pin string) []route {
+	if pin == "" {
+		return routes
+	}
+	for _, addr := range addrs {
+		if !slices.ContainsFunc(routes, func(r route) bool { return r.addr == addr }) {
+			routes = append(routes, route{addr: addr})
+		}
+	}
+	return routes
 }

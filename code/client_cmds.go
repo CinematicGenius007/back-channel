@@ -94,6 +94,8 @@ func (c *client) handleInput(line string) bool {
 	}
 
 	switch cmd {
+	case "ext":
+		c.extensionCommand(f)
 	case "pack":
 		c.packCommand(f)
 	case "snippet":
@@ -444,7 +446,13 @@ func (c *client) handleInput(line string) bool {
 		c.ui.clear()
 		c.drawBar()
 	default:
-		c.sys("unknown command /" + cmd + " — /help")
+		channel := ""
+		if c.active != nil && c.active.kind != kindDM && extensionChannel("#"+c.active.name) {
+			channel = "#" + c.active.name
+		}
+		if c.extensions == nil || !c.extensions.command(cmd, arg, channel) {
+			c.sys("unknown command /" + cmd + " — /help")
+		}
 	}
 	return true
 }
@@ -772,12 +780,22 @@ var builtins = map[string]bool{}
 func isBuiltin(cmd string) bool { return builtins[cmd] }
 
 func init() {
-	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet") {
+	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet ext") {
 		builtins[k] = true
 	}
 }
 
 func (c *client) help(topic string) {
+	var extensionLines []string
+	if c.extensions != nil {
+		extensionLines = c.extensions.commandHelp(strings.ToLower(strings.TrimPrefix(topic, "/")))
+		if topic != "" && len(extensionLines) > 0 {
+			for _, line := range extensionLines {
+				c.addLine(c.active, line)
+			}
+			return
+		}
+	}
 	lines := []string{
 		bold("channels") + "   /1 … /9  /n  /p  /c NAME  (or just /NAME)   /channels   /join CODE   /leave   /who   /members",
 		bold("files") + "      drag a file in + Enter   /send PATH   /get [#id]   /open [#id]   /watch [NAME] [device]   (outbox/<channel>/ also works)",
@@ -792,10 +810,11 @@ func (c *client) help(topic string) {
 		bold("account") + "    /login NAME   /register CODE NAME   /passwd [keep]   /sessions [revoke ID]   /logout [all]",
 		bold("your data") + "  /me (account, devices, storage, channels)   /me export (zip of what the hub holds)   /me delete",
 		bold("archive") + "    /archive [status]   /archive keep=forever|90d|30d|off [channel] [device]   /export [channel] [format=md|jsonl]   /find all TEXT",
+		bold("extensions") + " /ext list|enable|disable|remove|log",
 		bold("server") + "     /admin users|useradd|ban|unban|mod|audit|stats|set|prune|restore   /create NAME [topic]",
 		dim("           /quit or Ctrl-C to leave · full docs: README.md, ADMIN-GUIDE.md"),
 	}
-	for _, l := range lines {
+	for _, l := range append(lines, extensionLines...) {
 		c.addLine(c.active, l)
 	}
 }

@@ -536,12 +536,12 @@ func (h *hub) handleConn(conn net.Conn) {
 		// what it missed (it told us `since`), then answer in the v1 `ok` shape.
 		if def := h.defaultChan(); def != nil {
 			h.subscribe(s, def, hello.Since)
-			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label})
+			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)})
 		}
 	} else {
 		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession, Bot: s.user.Bot,
 			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
-			TypingOff: h.st.Settings.NoTyping}
+			TypingOff: h.st.Settings.NoTyping, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)}
 		// Where else this hub can be reached, so a device that paired on the LAN still
 		// finds it from elsewhere. Only inside TLS, where the client can check the pin of
 		// whatever it later reaches there.

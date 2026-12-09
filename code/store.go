@@ -142,6 +142,7 @@ type Settings struct {
 	LegacyToken       string `json:"legacy_token,omitempty"`
 	MaxUsers          int    `json:"max_users"`
 	MaxChannels       int    `json:"max_channels"`
+	ExtPolicy         string `json:"ext_policy,omitempty"`
 	PublicAddr        string `json:"public_addr,omitempty"`       // host[:port] put first in invite links
 	NoTyping          bool   `json:"no_typing,omitempty"`         // typing=off: drop every typing frame
 	RelayURL          string `json:"relay_url,omitempty"`         // wss://HOST of the owner's relay (relay.go)

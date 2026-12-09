@@ -467,6 +467,8 @@ func runApp(cfg Config, dir string, f clientFlags, packs ...*pack) bool {
 	}
 	a.c = c
 	c.packs = packs
+	c.extensions = newExtHost(c)
+	defer c.extensions.close()
 	c.ui = a
 	a.mode = scrMain
 	a.setThemeID(c.snapshot().Theme)

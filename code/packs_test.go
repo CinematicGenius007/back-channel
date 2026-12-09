@@ -210,6 +210,8 @@ type packTestUI struct {
 
 func (u *packTestUI) insertDraft(s string) { u.draft = s }
 func (u *packTestUI) print(string)         {}
+func (u *packTestUI) setBar(string)        {}
+func (u *packTestUI) bell()                {}
 
 func TestPackInput(t *testing.T) {
 	p, err := loadPack(filepath.Join("..", "examples", "packs", "starter"))

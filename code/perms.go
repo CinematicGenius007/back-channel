@@ -200,6 +200,12 @@ func canServerTarget(actor, target *User) bool {
 
 func isServerOwner(u *User) bool { return srvRank(u) == srvOwner }
 
+// Server admins can set extension policy. Other server settings need the owner.
+func canEditHubSettings(u *User, args map[string]string) bool {
+	_, extOnly := args["ext_policy"]
+	return isServerOwner(u) || (canServerAct(u) && len(args) == 1 && extOnly)
+}
+
 // ---- your data: account delete and restore (account.go) ----------------------
 
 // canDeleteAccount: anyone with an account may delete it, except the last server owner,
