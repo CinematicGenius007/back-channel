@@ -939,7 +939,7 @@ the first successful hub connection before starting. Routes supplement later
 pinned TLS attempts. Wildcard reads exclude encrypted text, and the host API
 excludes DMs. File access lists visible message IDs and `ui:panel` is reserved.
 The Python stand-in checks that `read:#a` never gets `#b` and that wildcard reads
-exclude encrypted plaintext. The desktop host remains planned.
+exclude encrypted plaintext.
 See [EXTENSIONS.md](EXTENSIONS.md).
 
 **5.4d built.** The [Tailscale extension](examples/extensions/tailscale/README.md)
@@ -960,6 +960,13 @@ snippets from the composer, and applies the `typing` preset locally. Aliases
 and the `mouse` preset are terminal-only. Sound files are validated and
 stored without playback. Message rows and People show a bot marker.
 Shared fixtures run against both pack loaders. See [EXTENSIONS.md](EXTENSIONS.md).
+
+**5.4f built.** The desktop hosts Tier 3 process extensions and applies live
+hub policy. Settings reviews folder and GitHub installs and capability changes,
+and shows process status and logs. Registered commands run from the composer,
+and extension output appears in the channel locally. The Rust suite uses the
+Go Python fixture for message scope, replay, and request permissions. Desktop
+child cleanup covers the process it starts. See [EXTENSIONS.md](EXTENSIONS.md#desktop-1).
 
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.

@@ -3,6 +3,7 @@ pub mod client;
 pub mod conn;
 pub mod discovery;
 pub mod e2e;
+pub mod extensions;
 pub mod files;
 pub mod http;
 pub mod joinlink;

@@ -66,6 +66,7 @@ impl ClientConfig {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub id: i64,
@@ -98,6 +99,10 @@ struct FileContext {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", content = "data")]
 pub enum Event {
+    ExtensionLine {
+        ch: String,
+        text: String,
+    },
     State {
         connected: bool,
         path: String,
@@ -132,6 +137,8 @@ pub enum Event {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0}")]
+    Extension(String),
     #[error("client is stopped")]
     Stopped,
     #[error("client is disconnected")]
@@ -174,6 +181,10 @@ pub struct ClientHandle {
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
 
 enum Command {
+    ExtensionList(Reply<Vec<crate::extensions::Entry>>),
+    ExtensionRefresh(Reply<()>),
+    ExtensionActive(String, Reply<()>),
+    Compose(String, String, Reply<()>),
     Authenticate(Auth, Reply<()>),
     SignOut(Reply<()>),
     Setup(RouteConfig, Reply<()>),
@@ -227,6 +238,22 @@ impl Client {
 }
 
 impl ClientHandle {
+    pub async fn extension_list(&self) -> Result<Vec<crate::extensions::Entry>, Error> {
+        self.call(Command::ExtensionList).await
+    }
+
+    pub async fn extension_refresh(&self) -> Result<(), Error> {
+        self.call(Command::ExtensionRefresh).await
+    }
+
+    pub async fn extension_active(&self, ch: String) -> Result<(), Error> {
+        self.call(|reply| Command::ExtensionActive(ch, reply)).await
+    }
+
+    pub async fn compose(&self, ch: String, text: String) -> Result<(), Error> {
+        self.call(|reply| Command::Compose(ch, text, reply)).await
+    }
+
     async fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Error> {
         let (send, receive) = oneshot::channel();
         self.commands
@@ -568,6 +595,9 @@ struct Channel {
 }
 
 struct Session<'a> {
+    extensions: crate::extensions::Host,
+    extension_requests: mpsc::Receiver<crate::extensions::Request>,
+    active: String,
     dir: PathBuf,
     config: ClientConfig,
     secrets: Secrets<'a>,
@@ -704,7 +734,11 @@ impl<'a> Session<'a> {
         };
         let keys = KeyRing::from_blob(&blob)?;
         let profile = Profile::from_config(config.profile.clone());
+        let (requests, extension_requests) = mpsc::channel(32);
         Ok(Self {
+            extensions: crate::extensions::Host::new(dir.clone(), requests),
+            extension_requests,
+            active: String::new(),
             dir,
             config,
             secrets,
@@ -774,6 +808,8 @@ impl<'a> Session<'a> {
     }
 
     fn reset_account(&mut self) -> Result<(), Error> {
+        let _ = self.extensions.configure("none");
+        self.active.clear();
         self.blob = SecretBlob::default();
         self.keys = KeyRing::new();
         self.config.user.clear();
@@ -793,11 +829,19 @@ impl<'a> Session<'a> {
         self.role.clear();
     }
 
-    async fn dial(routes: RouteConfig, hello: Msg) -> Result<Login, Error> {
-        let candidates = transport::candidates(&routes);
+    async fn dial(routes: RouteConfig, hello: Msg, extra: Vec<String>) -> Result<Login, Error> {
+        let mut candidates = transport::candidates(&routes);
         let fp = (!routes.fingerprint.is_empty()).then_some(routes.fingerprint.as_str());
         if transport::split_hub(&routes.hub, 7777).2 && fp.is_none() {
             return Err(Error::MissingPin);
+        }
+        if fp.is_some() {
+            for addr in extra {
+                let route = transport::Route::tcp(addr);
+                if !candidates.contains(&route) {
+                    candidates.push(route);
+                }
+            }
         }
         let (stream, path) = time::timeout(IO_TIMEOUT, transport::race(&candidates, fp)).await??;
         let route = stream.route().clone();
@@ -841,19 +885,61 @@ impl<'a> Session<'a> {
                 let hello = self.hello(credentials);
                 let routes = self.config.routes.clone();
                 let when = retry_at;
+                let providers = if routes.fingerprint.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    self.extensions.route_requests(self.extension_hub_addrs())
+                };
                 dialing = Some(Box::pin(async move {
                     time::sleep_until(when).await;
-                    Self::dial(routes, hello).await
+                    let mut extra = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    for provider in providers {
+                        if let Ok(Ok(addrs)) = time::timeout_at(deadline, provider).await {
+                            extra.extend(addrs);
+                        }
+                    }
+                    extra.truncate(16);
+                    Self::dial(routes, hello, extra).await
                 }));
             }
             tokio::select! {
                 _ = self.events.closed() => break,
+                Some(request) = self.extension_requests.recv() => {
+                    self.handle_extension(conn.as_mut(), request).await;
+                }
                 command = commands.recv() => match command {
                     None => break,
                     Some(Command::Shutdown(reply)) => {
                         drop(conn.take());
+                        self.extensions.shutdown().await;
                         let _ = reply.send(Ok(()));
                         break;
+                    }
+                    Some(Command::ExtensionList(reply)) => {
+                        let _ = reply.send(self.extensions.entries().map_err(Error::Extension));
+                    }
+                    Some(Command::ExtensionRefresh(reply)) => {
+                        let _ = reply.send(self.extensions.refresh().map_err(Error::Extension));
+                    }
+                    Some(Command::ExtensionActive(ch, reply)) => {
+                        self.active = ch;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(Command::Compose(ch, text, reply)) => {
+                        self.active.clone_from(&ch);
+                        let channel = self.extension_channel(&ch);
+                        let result = match self.extensions.command(&text, &channel, &self.extension_hub_addrs()) {
+                            Ok(true) => Ok(()),
+                            Err(err) => Err(Error::Extension(err)),
+                            Ok(false) => self.send_frame(conn.as_mut(), Msg { text, ..frame("msg", &ch) }).await,
+                        };
+                        if matches!(result, Err(Error::Connection(_) | Error::Timeout(_))) {
+                            drop(conn.take());
+                            self.disconnected().await;
+                            retry_at = retry_time(&mut backoff);
+                        }
+                        let _ = reply.send(result);
                     }
                     Some(Command::History(ch, reply)) => {
                         let messages = self.channels.get(&ch).into_iter().flat_map(|state| &state.messages)
@@ -932,6 +1018,8 @@ impl<'a> Session<'a> {
                     }
                     Some(Command::SignOut(reply)) => {
                         dialing = None;
+                        self.extensions.shutdown().await;
+                        self.active.clear();
                         let logout = if let Some(mut connected) = conn.take() {
                             write(&mut connected, &Msg { name: "logout".into(), ..frame("cmd", "") }).await
                         } else {
@@ -1003,6 +1091,7 @@ impl<'a> Session<'a> {
                             Error::Rejected { code, text } => {
                                 self.emit(error_event(code, text)).await;
                                 if auth.is_none() && code == "auth" {
+                                    self.extensions.shutdown().await;
                                     self.blob.session.clear();
                                     if let Err(err) = self.save_keys() {
                                         self.emit(error_event("storage", err)).await;
@@ -1084,6 +1173,12 @@ impl<'a> Session<'a> {
         route: transport::Route,
     ) -> Result<(), Error> {
         self.config.routes.learn_route(&ok, &route);
+        self.extension_policy(if ok.ext_policy.is_empty() {
+            "any"
+        } else {
+            &ok.ext_policy
+        })
+        .await;
         if self.config.user != ok.user {
             self.profile = Profile::new();
             self.config.profile = self.profile.to_config();
@@ -1324,6 +1419,7 @@ impl<'a> Session<'a> {
                     }
                     self.save_config()?;
                     for msg in released {
+                        self.extension_message(&ch, &msg);
                         self.emit(Event::Message {
                             ch: ch.clone(),
                             msg,
@@ -1432,6 +1528,9 @@ impl<'a> Session<'a> {
                 }
             }
             "policy" => {
+                if !msg.ext_policy.is_empty() {
+                    self.extension_policy(&msg.ext_policy).await;
+                }
                 self.typing_enabled = self.typing_supported && !msg.typing_off;
                 if !self.typing_enabled {
                     for state in self.channels.values_mut() {
@@ -1466,6 +1565,134 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    async fn extension_policy(&mut self, policy: &str) {
+        if let Err(err) = self.extensions.configure(policy) {
+            self.emit(error_event("extensions", err)).await;
+        }
+    }
+
+    fn extension_hub_addrs(&self) -> Vec<String> {
+        let routes = &self.config.routes;
+        crate::extensions::valid_addresses(
+            std::iter::once(transport::split_hub(&routes.hub, 7777).0)
+                .chain(routes.hub_addrs.iter().cloned()),
+        )
+    }
+
+    fn extension_channel(&self, name: &str) -> String {
+        if self
+            .infos
+            .iter()
+            .any(|info| info.name == name && info.kind != "dm")
+        {
+            format!("#{name}")
+        } else {
+            String::new()
+        }
+    }
+
+    async fn handle_extension(
+        &mut self,
+        conn: Option<&mut Conn>,
+        request: crate::extensions::Request,
+    ) {
+        use serde_json::json;
+        if !request.live() {
+            return;
+        }
+        let query = &request.query;
+        let result = match query.op.as_str() {
+            "register_command" => {
+                self.extensions.register(request);
+                return;
+            }
+            "send" => {
+                if !request.manifest.covers("send", &query.channel, false) {
+                    Err((
+                        "capability",
+                        "send capability does not cover this channel".into(),
+                    ))
+                } else {
+                    let ch = &query.channel[1..];
+                    if self.extension_channel(ch).is_empty() {
+                        Err(("invalid", "channel unavailable".into()))
+                    } else if query.text.is_empty() {
+                        Err(("send", "empty message".into()))
+                    } else if query.text.len() > self.profile.max_msg() {
+                        Err((
+                            "send",
+                            format!(
+                                "message exceeds the hub limit of {} bytes",
+                                self.profile.max_msg()
+                            ),
+                        ))
+                    } else {
+                        self.send_frame(
+                            conn,
+                            Msg {
+                                text: query.text.clone(),
+                                ..frame("msg", ch)
+                            },
+                        )
+                        .await
+                        .map(|()| json!({}))
+                        .map_err(|err| ("send", err.to_string()))
+                    }
+                }
+            }
+            "print" => {
+                if query.text.len() > 1024 || !crate::packs::plain(&query.text) {
+                    Err((
+                        "invalid",
+                        "expected a plain text line of at most 1024 bytes".into(),
+                    ))
+                } else {
+                    self.emit(Event::ExtensionLine {
+                        ch: self.active.clone(),
+                        text: format!("{}: {}", request.manifest.id, query.text),
+                    })
+                    .await;
+                    Ok(json!({}))
+                }
+            }
+            "files" if request.manifest.has("files") => {
+                let mut ids: Vec<_> = self
+                    .channels
+                    .get(&self.active)
+                    .filter(|_| !self.extension_channel(&self.active).is_empty())
+                    .into_iter()
+                    .flat_map(|state| &state.messages)
+                    .filter(|(msg, _)| msg.kind == "file" && !msg.held)
+                    .map(|(msg, _)| msg.id)
+                    .collect();
+                ids.sort_unstable();
+                Ok(json!({"files": &ids[ids.len().saturating_sub(100)..]}))
+            }
+            "files" => Err(("capability", "files capability required".into())),
+            _ => Err(("capability", "operation is unavailable".into())),
+        };
+        request.reply(result);
+    }
+
+    fn extension_message(&self, ch: &str, msg: &Message) {
+        if msg.kind == "msg"
+            && !msg.held
+            && let Some(info) = self
+                .infos
+                .iter()
+                .find(|info| info.name == ch && info.kind != "dm")
+        {
+            self.extensions.message(
+                &format!("#{ch}"),
+                &msg.from,
+                &msg.text,
+                msg.ts,
+                msg.epoch > 0 || info.e2e,
+                msg.hist,
+            );
+        }
+    }
+
     async fn receive_message(&mut self, conn: &mut Conn, raw: Msg) -> Result<(), Error> {
         let ch = raw.ch.clone();
         let Some(state) = self.channels.get_mut(&ch) else {
@@ -1485,6 +1712,7 @@ impl<'a> Session<'a> {
         }
         state.messages.push_back((msg.clone(), held.then_some(raw)));
         self.save_config()?;
+        self.extension_message(&ch, &msg);
         self.emit(Event::Message {
             ch: ch.clone(),
             msg,
@@ -1539,4 +1767,223 @@ fn retry_time(backoff: &mut u64) -> Instant {
     let delay = Duration::from_millis((*backoff * jitter).min(30_000));
     *backoff = (*backoff * 2).min(30);
     Instant::now() + delay
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use crate::{extensions::Candidate, secrets::MemoryKeyStore};
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn install(root: &Path, id: &str, caps: &[&str], args: &[&str]) {
+        let folder = tempfile::tempdir().unwrap();
+        let argv: Vec<_> = ["python3", "-u", "extension.py"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        std::fs::write(
+            folder.path().join("extension.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "name": id, "version": "1.0.0",
+                "command": {"default": argv}, "capabilities": caps
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.path().join("extension.py"),
+            include_bytes!("../../../code/testdata/extension.py"),
+        )
+        .unwrap();
+        Candidate::local(folder.path())
+            .unwrap()
+            .install(root, false)
+            .unwrap();
+    }
+
+    async fn until_log(session: &mut Session<'_>, id: &str, needle: &str) -> String {
+        time::timeout(Duration::from_secs(8), async {
+            loop {
+                let entries = session.extensions.entries().unwrap();
+                let entry = entries.into_iter().find(|entry| entry.id == id).unwrap();
+                if entry.log.contains(needle) { return entry.log; }
+                tokio::select! {
+                    Some(request) = session.extension_requests.recv() => session.handle_extension(None, request).await,
+                    _ = time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        }).await.unwrap_or_else(|_| panic!("missing {needle:?} in {id} log"))
+    }
+
+    #[tokio::test]
+    async fn shared_python_extension_obeys_grants_and_policy() {
+        if !python_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        install(
+            root.path(),
+            "specific",
+            &["commands", "read:#a", "send:#a"],
+            &[],
+        );
+        install(root.path(), "wildcard", &["read:*"], &[]);
+        install(root.path(), "tampered", &["read:*"], &[]);
+        std::fs::write(
+            root.path().join("extensions/tampered/extension.py"),
+            "changed",
+        )
+        .unwrap();
+        let store = MemoryKeyStore::default();
+        let (events, mut event_rx) = mpsc::channel(32);
+        let mut session = Session::open(root.path().into(), Some(&store), events).unwrap();
+        for (name, e2e, kind) in [
+            ("a", false, ""),
+            ("b", false, ""),
+            ("c", true, ""),
+            ("dm", false, "dm"),
+        ] {
+            session.update_channel(ChanInfo {
+                name: name.into(),
+                e2e,
+                kind: kind.into(),
+                ..Default::default()
+            });
+        }
+        session.active = "a".into();
+        session.extensions.configure("none").unwrap();
+        for entry in session.extensions.entries().unwrap() {
+            assert_eq!(entry.status, "Refused by hub policy");
+            assert!(entry.log.is_empty());
+        }
+        session.extensions.configure("any").unwrap();
+        let refused = session
+            .extensions
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == "tampered")
+            .unwrap();
+        assert!(refused.status.contains("files differ"));
+        until_log(&mut session, "specific", "\"id\": 6").await;
+        until_log(&mut session, "wildcard", "started").await;
+        assert!(
+            matches!(event_rx.try_recv().unwrap(), Event::ExtensionLine { ch, text } if ch == "a" && text == "specific: ready")
+        );
+        for (ch, text, epoch, hist) in [
+            ("a", "allowed-a", 0, false),
+            ("a", "replayed-history", 0, true),
+            ("b", "b-secret", 0, false),
+            ("a", "explicit-e2e", 1, false),
+            ("c", "e2e-secret", 1, false),
+            ("dm", "dm-secret", 0, false),
+            ("a", "barrier", 0, false),
+        ] {
+            session.extension_message(
+                ch,
+                &Message {
+                    text: text.into(),
+                    epoch,
+                    hist,
+                    kind: "msg".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let specific = until_log(&mut session, "specific", "barrier").await;
+        let wildcard = until_log(&mut session, "wildcard", "barrier").await;
+        assert!(specific.contains("allowed-a") && specific.contains("explicit-e2e"));
+        assert!(
+            specific.contains("\"error\": \"capability\", \"id\": 1"),
+            "{specific}"
+        );
+        assert!(
+            specific.contains("\"error\": \"conflict\", \"id\": 2"),
+            "{specific}"
+        );
+        assert!(
+            specific.contains("\"error\": \"conflict\", \"id\": 5"),
+            "{specific}"
+        );
+        assert!(!specific.contains("b-secret"));
+        assert!(wildcard.contains("b-secret") && !wildcard.contains("explicit-e2e"));
+        for log in [&specific, &wildcard] {
+            for hidden in ["replayed-history", "dm-secret", "e2e-secret"] {
+                assert!(!log.contains(hidden));
+            }
+        }
+        assert!(
+            session
+                .extensions
+                .command("/custom hello world", "#a", &[])
+                .unwrap()
+        );
+        until_log(&mut session, "specific", "\"args\": \"hello world\"").await;
+        session.extensions.configure("none").unwrap();
+        assert!(
+            !session
+                .extensions
+                .command("/custom hello world", "#a", &[])
+                .unwrap()
+        );
+        session.extensions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_python_routes_and_restart_limit() {
+        if !python_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        install(root.path(), "provider", &["transport"], &["127.0.0.1:7777"]);
+        install(root.path(), "oversized", &[], &[]);
+        let store = MemoryKeyStore::default();
+        let (events, _event_rx) = mpsc::channel(32);
+        let mut session = Session::open(root.path().into(), Some(&store), events).unwrap();
+        session.extensions.configure("any").unwrap();
+        until_log(&mut session, "provider", "started").await;
+        let routes = session
+            .extensions
+            .route_requests(vec!["hub.example.com:7777".into()]);
+        assert_eq!(routes.len(), 1);
+        for response in routes {
+            assert_eq!(
+                time::timeout(Duration::from_secs(3), response)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ["127.0.0.1:7777"]
+            );
+        }
+        time::timeout(Duration::from_secs(8), async {
+            loop {
+                let entry = session
+                    .extensions
+                    .entries()
+                    .unwrap()
+                    .into_iter()
+                    .find(|entry| entry.id == "oversized")
+                    .unwrap();
+                if entry.status == "Failed" {
+                    assert_eq!(
+                        entry.log.matches("line exceeds 64 KiB").count(),
+                        4,
+                        "{}",
+                        entry.log
+                    );
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        session.extensions.shutdown().await;
+    }
 }

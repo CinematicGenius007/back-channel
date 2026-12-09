@@ -99,6 +99,10 @@
     return () => { cancelled = true; };
   });
 
+  $effect(() => {
+    if (main) void invoke("extension_active", { ch: channel }).catch((err) => { error = String(err); });
+  });
+
   onMount(() => {
     let stopped = false;
     const packSubscription = listen("desktop://packs", () => void loadPacks());

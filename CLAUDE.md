@@ -121,6 +121,11 @@ built: desktop clipboard sync, signed account export, the settings boards' extra
 controls. The main window, sheets and pop-outs have not been checked by eye: synthetic
 input could not drive the app. PLAN.md 5.3 has the details.
 
+**Phase 5.4, built.** Bot accounts and examples, data packs in both clients,
+and local process extensions in the Go terminal and Rust desktop. The clients
+check installed files and enforce hub policy. The Tailscale extension supplies
+candidate addresses for the pinned TLS race. See EXTENSIONS.md and PLAN.md §15.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and

@@ -101,6 +101,8 @@ pub struct Msg {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub ext_policy: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub relay: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,

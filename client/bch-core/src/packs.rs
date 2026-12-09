@@ -72,7 +72,7 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
-fn json(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn json(bytes: &[u8]) -> Result<Value> {
     fn depth(value: &Value, level: usize) -> bool {
         level <= 16
             && match value {
@@ -116,7 +116,7 @@ fn replace_unpaired_surrogates(bytes: &[u8]) -> Cow<'_, [u8]> {
     normalized
 }
 
-fn fields(value: Value) -> Value {
+pub(crate) fn fields(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.into_iter()
@@ -128,14 +128,14 @@ fn fields(value: Value) -> Value {
     }
 }
 
-fn id(value: &str) -> bool {
+pub(crate) fn id(value: &str) -> bool {
     (1..=40).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn plain(value: &str) -> bool {
+pub(crate) fn plain(value: &str) -> bool {
     !value.trim().is_empty()
         && !value.chars().any(|c| {
             c.is_control()
@@ -152,7 +152,7 @@ fn numeric(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn version(s: &str) -> bool {
+pub(crate) fn version(s: &str) -> bool {
     fn identifiers(s: &str, pre: bool) -> bool {
         s.split('.').all(|p| {
             !p.is_empty()
@@ -170,7 +170,7 @@ fn version(s: &str) -> bool {
         && (!s.contains('+') || identifiers(build, false))
 }
 
-fn path_ok(name: &str) -> bool {
+pub(crate) fn path_ok(name: &str) -> bool {
     name.split('/').all(|part| {
         let component = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
         let reserved = part
@@ -389,11 +389,15 @@ impl Pack {
     }
 
     fn hashes(&self) -> Strings {
-        self.bytes
-            .iter()
-            .map(|(name, data)| (name.clone(), hex::encode(Sha256::digest(data))))
-            .collect()
+        hashes(&self.bytes)
     }
+}
+
+pub(crate) fn hashes(bytes: &BTreeMap<String, Vec<u8>>) -> Strings {
+    bytes
+        .iter()
+        .map(|(name, data)| (name.clone(), hex::encode(Sha256::digest(data))))
+        .collect()
 }
 
 fn theme(id: &str, value: Value) -> Result<Map<String, Value>> {
@@ -446,25 +450,29 @@ pub struct Pin {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub commit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    disabled: bool,
-    sha256: Strings,
+    pub disabled: bool,
+    pub(crate) sha256: Strings,
 }
 
 fn lock(dir: &Path) -> Result<BTreeMap<String, Pin>> {
-    let bytes = match fs::read(dir.join("packs.lock")) {
+    install_lock(dir, "packs")
+}
+
+pub(crate) fn install_lock(dir: &Path, kind: &str) -> Result<BTreeMap<String, Pin>> {
+    let bytes = match fs::read(dir.join(format!("{kind}.lock"))) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(err(e)),
     };
     let Value::Object(map) = json(&bytes)? else {
-        return Err("expected a packs.lock object".into());
+        return Err(format!("expected a {kind}.lock object"));
     };
     map.into_iter()
         .map(|(id, value)| {
             let pin = match value {
                 Value::Null => Pin::default(),
                 Value::Object(_) => serde_json::from_value(fields(value)).map_err(err)?,
-                _ => return Err("expected a packs.lock entry object".into()),
+                _ => return Err(format!("expected a {kind}.lock entry object")),
             };
             Ok((id, pin))
         })
@@ -545,24 +553,8 @@ impl Candidate {
     }
 
     pub fn git(source: &str) -> Result<Self> {
-        let source = source.strip_prefix("https://").unwrap_or(source);
-        let (repo, reference) = source
-            .strip_prefix("github.com/")
-            .and_then(|s| s.split_once('@'))
-            .ok_or("expected github.com/owner/repo@COMMIT_OR_TAG")?;
-        let component = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        let valid_repo = repo.split_once('/').is_some_and(|(owner, name)| {
-            !owner.is_empty()
-                && owner.bytes().all(|b| component(b) || b == b'-')
-                && name.bytes().next().is_some_and(component)
-                && name
-                    .bytes()
-                    .all(|b| component(b) || matches!(b, b'.' | b'-'))
-        });
-        if !valid_repo || !plain(reference) {
-            return Err("invalid GitHub repository or ref".into());
-        }
-        let (pack, commit) = fetch(&format!("https://github.com/{repo}"), reference)?;
+        let (source, remote, reference) = git_source(source)?;
+        let (pack, commit) = fetch(&remote, reference)?;
         Ok(Self::new(pack, source.into(), commit, None))
     }
 
@@ -585,7 +577,36 @@ impl Candidate {
     }
 }
 
+pub(crate) fn git_source(source: &str) -> Result<(&str, String, &str)> {
+    let source = source.strip_prefix("https://").unwrap_or(source);
+    let (repo, reference) = source
+        .strip_prefix("github.com/")
+        .and_then(|s| s.split_once('@'))
+        .ok_or("expected github.com/owner/repo@COMMIT_OR_TAG")?;
+    let component = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let valid_repo = repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && owner.bytes().all(|b| component(b) || b == b'-')
+            && name.bytes().next().is_some_and(component)
+            && name
+                .bytes()
+                .all(|b| component(b) || matches!(b, b'.' | b'-'))
+    });
+    if !valid_repo || !plain(reference) {
+        return Err("invalid GitHub repository or ref".into());
+    }
+    Ok((source, format!("https://github.com/{repo}"), reference))
+}
+
 fn fetch(remote: &str, reference: &str) -> Result<(Pack, String)> {
+    fetch_with(remote, reference, Pack::load)
+}
+
+pub(crate) fn fetch_with<T>(
+    remote: &str,
+    reference: &str,
+    load: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, String)> {
     let full_commit = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let tmp = tempfile::tempdir().map_err(err)?;
     let git = |args: &[&str]| -> Result<String> {
@@ -648,7 +669,7 @@ fn fetch(remote: &str, reference: &str) -> Result<(Pack, String)> {
         "--no-recurse-submodules",
         &commit,
     ])?;
-    Ok((Pack::load(tmp.path())?, commit))
+    Ok((load(tmp.path())?, commit))
 }
 
 pub fn remove(dir: &Path, key: &str) -> Result<()> {
@@ -656,25 +677,45 @@ pub fn remove(dir: &Path, key: &str) -> Result<()> {
 }
 
 fn change(dir: &Path, key: &str, candidate: Option<&Candidate>) -> Result<()> {
+    change_install(
+        dir,
+        "packs",
+        key,
+        candidate.map(|c| (&c.pack.bytes, &c.pin, c.previous.as_ref())),
+        None,
+    )
+}
+
+type InstallReview<'a> = (&'a BTreeMap<String, Vec<u8>>, &'a Pin, Option<&'a Pin>);
+
+pub(crate) fn change_install(
+    dir: &Path,
+    kind: &str,
+    key: &str,
+    candidate: Option<InstallReview<'_>>,
+    disabled: Option<bool>,
+) -> Result<()> {
     if !id(key) {
-        return Err("invalid pack id".into());
+        return Err("invalid installed id".into());
     }
-    let installs = dir.join("packs");
+    let installs = dir.join(kind);
     fs::create_dir_all(&installs).map_err(err)?;
-    let guard = dir.join(".packs-changing");
-    fs::create_dir(&guard).map_err(|e| format!("cannot lock packs: {e}"))?;
-    let result = change_locked(dir, &installs, key, candidate);
+    let guard = dir.join(format!(".{kind}-changing"));
+    fs::create_dir(&guard).map_err(|e| format!("cannot lock {kind}: {e}"))?;
+    let result = change_locked(dir, kind, &installs, key, candidate, disabled);
     fs::remove_dir(guard).map_err(err)?;
     result
 }
 
 fn change_locked(
     dir: &Path,
+    kind: &str,
     installs: &Path,
     key: &str,
-    candidate: Option<&Candidate>,
+    candidate: Option<InstallReview<'_>>,
+    disabled: Option<bool>,
 ) -> Result<()> {
-    let mut pins = lock(dir)?;
+    let mut pins = install_lock(dir, kind)?;
     let work = tempfile::Builder::new()
         .prefix(".change-")
         .tempdir_in(installs)
@@ -682,30 +723,44 @@ fn change_locked(
     let staging = work.path().join("new");
     let backup = work.path().join("old");
     let destination = installs.join(key);
-    if let Some(candidate) = candidate {
-        if pins.get(key) != candidate.previous.as_ref() {
-            return Err("pack already exists or changed during review".into());
+    if let Some((bytes, pin, previous)) = candidate {
+        if pins.get(key) != previous {
+            return Err("installation already exists or changed during review".into());
         }
-        for (name, bytes) in &candidate.pack.bytes {
+        for (name, bytes) in bytes {
             let path = staging.join(name);
             fs::create_dir_all(path.parent().expect("staged path")).map_err(err)?;
-            crate::storage::private_options()
+            let mut options = crate::storage::private_options();
+            #[cfg(unix)]
+            if kind == "extensions" {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o700);
+            }
+            options
                 .write(true)
                 .create_new(true)
                 .open(path)
                 .and_then(|mut file| file.write_all(bytes))
                 .map_err(err)?;
         }
-        pins.insert(key.into(), candidate.pin.clone());
+        pins.insert(key.into(), pin.clone());
+    } else if let Some(disabled) = disabled {
+        pins.get_mut(key)
+            .ok_or("extension is not installed")?
+            .disabled = disabled;
     } else if pins.remove(key).is_none() {
-        return Err("pack is not installed".into());
+        return Err(format!("{key:?} is not installed in {kind}"));
     }
     let mut data = serde_json::to_vec_pretty(&pins).map_err(err)?;
     data.push(b'\n');
-    let moved = match fs::rename(&destination, &backup) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(err(e)),
+    let moved = if disabled.is_some() {
+        false
+    } else {
+        match fs::rename(&destination, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(err(e)),
+        }
     };
     let mut published = false;
     let result = (|| {
@@ -717,7 +772,8 @@ fn change_locked(
         file.write_all(&data)
             .and_then(|()| file.as_file().sync_all())
             .map_err(err)?;
-        file.persist(dir.join("packs.lock")).map_err(err)?;
+        file.persist(dir.join(format!("{kind}.lock")))
+            .map_err(err)?;
         Ok(())
     })();
     if let Err(error) = result {

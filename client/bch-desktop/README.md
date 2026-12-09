@@ -75,3 +75,13 @@ Use **Settings → Packs** to review, install, update or remove
 [data packs](../../EXTENSIONS.md#desktop). Choose a pack theme in
 **Appearance**, insert a snippet in the composer, or apply a pack's typing
 preset in **Packs**. Bot accounts have a `bot` tag in messages and People.
+
+Use **Settings → Extensions** to review and install
+[process extensions](../../EXTENSIONS.md#tier-3-process-extensions) from a
+folder or a GitHub commit or tag. Review the command and capabilities before
+approving. A process extension runs with your own rights. This is not a
+sandbox. Updates with added capabilities need explicit confirmation.
+
+Type a registered slash command in the composer to run it. Extension output
+appears as local text in the current channel. Settings shows enabled state,
+hub policy refusals, changed files, failures, and process logs.

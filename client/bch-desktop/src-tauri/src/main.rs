@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 use bch_core::{
     client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Event, Message},
     conn::{Conn, Error as ConnError},
-    joinlink, packs, transport,
+    extensions, joinlink, packs, transport,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::{Emitter, Manager, State};
@@ -22,6 +22,7 @@ struct Desktop {
     windows: Mutex<Windows>,
     next_window: AtomicUsize,
     notifications: AtomicBool,
+    extension_reviews: Mutex<BTreeMap<String, (usize, extensions::Candidate)>>,
     pack_reviews: Mutex<BTreeMap<String, (usize, packs::Candidate)>>,
 }
 
@@ -157,7 +158,7 @@ async fn sign_out(state: State<'_, Desktop>) -> Result<(), String> {
 
 #[tauri::command]
 async fn send(state: State<'_, Desktop>, ch: String, text: String) -> Result<(), String> {
-    state.client.send(ch, text).await.map_err(error)
+    state.client.compose(ch, text).await.map_err(error)
 }
 
 #[tauri::command]
@@ -389,6 +390,112 @@ async fn list_packs(state: State<'_, Desktop>) -> Result<Vec<packs::Entry>, Stri
 }
 
 #[derive(serde::Serialize)]
+struct ExtensionReview {
+    ticket: usize,
+    manifest: extensions::Manifest,
+    commit: String,
+    argv: Vec<String>,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+#[tauri::command]
+async fn review_extension(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    git: Option<String>,
+    update: Option<String>,
+) -> Result<Option<ExtensionReview>, String> {
+    let dir = state.data_dir.clone();
+    let app = window.app_handle().clone();
+    let candidate = tauri::async_runtime::spawn_blocking(move || match (git, update) {
+        (Some(source), None) => extensions::Candidate::git(&source).map(Some),
+        (None, Some(id)) => extensions::Candidate::update(&dir, &id).map(Some),
+        (None, None) => app
+            .dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|path| extensions::Candidate::local(&path.into_path().map_err(error)?))
+            .transpose(),
+        _ => Err("Choose one extension source".into()),
+    })
+    .await
+    .map_err(error)??;
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    let ticket = state.next_window.fetch_add(1, Ordering::Relaxed);
+    let review = ExtensionReview {
+        ticket,
+        manifest: candidate.manifest.clone(),
+        commit: candidate.pin.commit.clone(),
+        argv: candidate.manifest.argv().to_vec(),
+        added: candidate.added.clone(),
+        removed: candidate.removed.clone(),
+    };
+    state
+        .extension_reviews
+        .lock()
+        .map_err(error)?
+        .insert(window.label().into(), (ticket, candidate));
+    Ok(Some(review))
+}
+
+#[tauri::command]
+async fn finish_extension_review(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    ticket: usize,
+    install: bool,
+    confirm_added: bool,
+) -> Result<(), String> {
+    let candidate = {
+        let mut reviews = state.extension_reviews.lock().map_err(error)?;
+        if !reviews
+            .get(window.label())
+            .is_some_and(|(current, _)| *current == ticket)
+        {
+            return Err("Extension review expired".into());
+        }
+        reviews
+            .remove(window.label())
+            .expect("review checked under lock")
+            .1
+    };
+    if install {
+        let dir = state.data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || candidate.install(&dir, confirm_added))
+            .await
+            .map_err(error)??;
+        state.client.extension_refresh().await.map_err(error)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_extensions(state: State<'_, Desktop>) -> Result<Vec<extensions::Entry>, String> {
+    state.client.extension_list().await.map_err(error)
+}
+
+#[tauri::command]
+async fn change_extension(
+    state: State<'_, Desktop>,
+    id: String,
+    disabled: Option<bool>,
+) -> Result<(), String> {
+    let dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || extensions::change_state(&dir, &id, disabled))
+        .await
+        .map_err(error)??;
+    state.client.extension_refresh().await.map_err(error)
+}
+
+#[tauri::command]
+async fn extension_active(state: State<'_, Desktop>, ch: String) -> Result<(), String> {
+    state.client.extension_active(ch).await.map_err(error)
+}
+
+#[derive(serde::Serialize)]
 struct PackReview {
     ticket: usize,
     manifest: packs::Manifest,
@@ -593,7 +700,8 @@ fn deliver(app: &tauri::AppHandle, event: Event) {
                 Some(event.clone())
             }
             Event::State { .. } => Some(event.clone()),
-            Event::Message { ch, .. }
+            Event::ExtensionLine { ch, .. }
+            | Event::Message { ch, .. }
             | Event::Presence { ch, .. }
             | Event::Typing { ch, .. }
             | Event::RemovedMessages { ch, .. }
@@ -651,6 +759,7 @@ fn main() {
                 windows: Mutex::new(Windows::default()),
                 next_window: AtomicUsize::new(0),
                 notifications: AtomicBool::new(config.desktop_notifications),
+                extension_reviews: Mutex::new(BTreeMap::new()),
                 pack_reviews: Mutex::new(BTreeMap::new()),
             });
             let app = app.handle().clone();
@@ -688,6 +797,11 @@ fn main() {
             pop_out,
             settings_info,
             save_preferences,
+            list_extensions,
+            change_extension,
+            review_extension,
+            finish_extension_review,
+            extension_active,
             list_packs,
             review_pack,
             finish_pack_review,

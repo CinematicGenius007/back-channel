@@ -17,7 +17,7 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | thiserror | 2.0.21 | Error enums without hand-written `Display` impls. |
 | hex | 0.4.3 | Fingerprint formatting and the hex fields of the e2e test vectors. |
 | serde_json | 1.0.154 | Encodes and decodes protocol frames and reads the shared test vectors and conformance scripts. |
-| tokio | 1.54.1 | Provides async TCP, buffered I/O, channels, and timeouts for protocol connections, route racing, and conformance tests. |
+| tokio | 1.54.1 | Provides async TCP, buffered I/O, process supervision, channels, and timeouts for protocol connections, route racing, and conformance tests. |
 | rustls | 0.23.46 | Verifies pinned hub certificates with TLS 1.3 and relay certificates with CA roots using the ring provider. |
 | tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio streams. |
 | webpki-roots | 1.0.12 | Mozilla root CA bundle used by rustls to verify `wss://` relay certificates without platform TLS libraries. |

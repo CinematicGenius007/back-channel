@@ -1,10 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import Extensions from "./Extensions.svelte";
   import Packs from "./Packs.svelte";
   import { packs } from "../packs";
   import { hub } from "../hub";
 
-  const sections = ["General", "Account", "Hubs", "Appearance", "Packs", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
+  const sections = ["General", "Account", "Hubs", "Appearance", "Packs", "Extensions", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
   type Section = (typeof sections)[number];
   type Info = { device: string; theme: string; notifications: boolean; data_folder: string; secrets_backend: string };
 
@@ -140,6 +141,8 @@
       </label>
     {:else if section === "Packs"}
       <Packs />
+    {:else if section === "Extensions"}
+      <Extensions />
     {:else if section === "Notifications"}
       <label><input type="checkbox" checked={notifications} disabled={!info || busy}
         onchange={(event) => save(selectedTheme, event.currentTarget.checked)} /> Desktop notifications</label>

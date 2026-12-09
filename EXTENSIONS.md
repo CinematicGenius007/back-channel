@@ -4,7 +4,7 @@
 |---|---|
 | 1. Data packs | Themes, snippets and device presets in the terminal and desktop clients. Aliases run in the terminal. Both clients validate and store sound files. |
 | 2. Bots | Programs that sign in and speak the hub protocol. See the [reference bots](examples/bots/README.md). |
-| 3. Process extensions | Local programs with declared capabilities in the Go terminal client. See [Tier 3 process extensions](#tier-3-process-extensions). |
+| 3. Process extensions | Local programs with declared capabilities in the terminal and desktop clients. See [Tier 3 process extensions](#tier-3-process-extensions). |
 
 ## Install and use a pack
 
@@ -128,7 +128,7 @@ only after you press Enter or click Send.
 
 ## Tier 3 process extensions
 
-A process extension runs beside the Go terminal client and exchanges JSON lines
+A process extension runs beside the client and exchanges JSON lines
 with it. The capabilities define a permission boundary in the client protocol.
 The extension runs as your account with access to the files and programs you can
 use. Install extensions only from people you would run a script from.
@@ -169,6 +169,24 @@ all extensions or allow specific IDs, and `/ext list` shows when it does.
 The client enforces this policy. A modified client can ignore it.
 Use the slash commands to change a running client's extension state immediately.
 CLI changes are picked up when the client reconnects or restarts.
+
+### Desktop
+
+Open **Settings → Extensions** to add a folder or GitHub commit or tag, review
+the command and capabilities, and approve the install. Updates show added and
+removed capabilities. Confirm additions explicitly to install an update.
+Use the same section to enable, disable or remove an extension and to see why
+a process was refused or failed. **Refresh status and logs** reloads the list
+and the last 8 KiB of each worker's log.
+
+Type a registered slash command in the composer to run it. Other text uses the
+usual send action. The desktop displays `print` output as a local text line in
+the selected channel. Command help through `/help COMMAND` is terminal-only.
+
+The desktop stops its extension children on exit. An extension that starts
+subprocesses must manage their lifetime. The desktop does not use Windows Job
+Objects to terminate grandchildren. On Windows, disable an extension first if
+its executable is open and prevents replacement or removal.
 
 ### Manifest
 

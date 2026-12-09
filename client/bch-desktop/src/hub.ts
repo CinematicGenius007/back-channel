@@ -32,6 +32,7 @@ type State = { connected: boolean; path: string; fingerprint: string; user: stri
 export type HubEvent =
   | { type: "State"; data: State }
   | { type: "Channels"; data: Channel[] }
+  | { type: "ExtensionLine"; data: { ch: string; text: string } }
   | { type: "Message"; data: { ch: string; msg: Message } }
   | { type: "Presence"; data: { ch: string; peers: string[]; bots: string[] } }
   | { type: "Typing"; data: { ch: string; user: string } }
@@ -87,6 +88,13 @@ export function receive(event: HubEvent) {
           for (const user of model.typing.get(name) ?? []) clearTyping(model.typing, name, user);
           model.typing.delete(name);
         }
+        break;
+      }
+      case "ExtensionLine": {
+        const { ch, text } = event.data;
+        if (ch) model.messages.set(ch, mergeMessages(model.messages.get(ch) ?? [], [
+          { id: 0, ts: Date.now(), from: "", text, kind: "system", fid: "", held: false, hist: false, size: 0, epoch: 0 },
+        ]));
         break;
       }
       case "Message": {
