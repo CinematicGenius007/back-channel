@@ -162,11 +162,13 @@ func TestCanDM(t *testing.T) {
 	carl := &User{ID: 5, Name: "carl", Role: "user"}
 	dave := &User{ID: 6, Name: "dave", Role: "user"}
 	guest := &User{ID: -7, Role: "guest"}
+	bot := &User{ID: 8, Name: "echo", Role: "user", Bot: true}
 	st := newState()
 	st.Channels[1] = &Channel{ID: 1, Name: "general", Default: true, Members: map[int64]*Membership{3: {}, 4: {}}}
 	// ann and carl share only a DM, which doesn't count
 	st.Channels[2] = &Channel{ID: 2, Name: "@ann+carl", Kind: kindDM, DMUsers: []int64{3, 5}, Members: map[int64]*Membership{3: {}, 5: {}}}
 	st.DMPairs[dmPairKey(6, 3)] = 1 // ann and dave met through a DM link
+	st.DMPairs[dmPairKey(8, 3)] = 1
 	h := &hub{st: st}
 	cases := []struct {
 		a, b *User
@@ -182,6 +184,8 @@ func TestCanDM(t *testing.T) {
 		{ann, guest, false},
 		{guest, ann, false},
 		{ann, nil, false},
+		{ann, bot, false},
+		{bot, ann, false},
 	}
 	for _, c := range cases {
 		an, bn := "<nil>", "<nil>"
@@ -193,6 +197,31 @@ func TestCanDM(t *testing.T) {
 		}
 		if got := h.canDM(c.a, c.b); got != c.want {
 			t.Errorf("canDM(%s, %s) = %v, want %v", an, bn, got, c.want)
+		}
+	}
+}
+
+func TestBotPermissions(t *testing.T) {
+	bot := &User{Role: "user", Bot: true}
+	user := &User{Role: "user"}
+	for _, tc := range []struct {
+		name      string
+		got, want bool
+	}{
+		{"server admin", canGrantServerRole(bot, "admin"), false},
+		{"server owner", canGrantServerRole(bot, "owner"), false},
+		{"server user", canGrantServerRole(bot, "user"), true},
+		{"channel admin", canGrantChannelRole(bot, "admin"), false},
+		{"channel owner", canGrantChannelRole(bot, "owner"), false},
+		{"channel moderator", canGrantChannelRole(bot, "mod"), true},
+		{"channel member", canGrantChannelRole(bot, "member"), true},
+		{"create channel", canCreateChannel(bot, &Settings{AllowUserChannels: true}), false},
+		{"bot invite", canCreateInvite(bot, rankMod), false},
+		{"human invite", canCreateInvite(user, rankMod), true},
+		{"DM link", canUseDM(bot), false},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, tc.got, tc.want)
 		}
 	}
 }

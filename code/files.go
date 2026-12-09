@@ -287,7 +287,7 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 		os.WriteFile(filepath.Join(h.dir, "files", fid+".sha256"), []byte(sum), 0o644)
 		h.markDirty()
 	}
-	h.post(ch, Msg{T: "file", From: u.Name, Device: device, Name: name, Size: n, FID: fid, Sha: sum, Epoch: epoch})
+	h.post(ch, Msg{T: "file", From: u.Name, Device: device, Name: name, Size: n, FID: fid, Sha: sum, Epoch: epoch, Bot: u.Bot})
 	h.refFile(fid, ch.ID)
 	if quota > 0 && !s.guest {
 		after := h.used[u.ID]

@@ -129,7 +129,7 @@ func srvRank(u *User) int {
 // them everywhere. Nobody outranks anybody inside a DM, so no moderation action passes.
 func (h *hub) rankIn(u *User, ch *Channel) int {
 	if ch.isDM() {
-		if srvRank(u) != srvGuest && ch.Members[u.ID] != nil {
+		if canUseDM(u) && ch.Members[u.ID] != nil {
 			return rankMember
 		}
 		return rankNone
@@ -156,7 +156,7 @@ func (h *hub) rankIn(u *User, ch *Channel) int {
 // people, and they are both members of at least one channel (not a DM), or a DM link
 // connected them once. There is no server setting to open DMs to everyone.
 func (h *hub) canDM(a, b *User) bool {
-	if a == nil || b == nil || a.ID == b.ID || srvRank(a) == srvGuest || srvRank(b) == srvGuest {
+	if !canUseDM(a) || !canUseDM(b) || a.ID == b.ID {
 		return false
 	}
 	if _, ok := h.st.DMPairs[dmPairKey(a.ID, b.ID)]; ok {
@@ -172,7 +172,19 @@ func (h *hub) canDM(a, b *User) bool {
 
 func canCreateChannel(u *User, s *Settings) bool {
 	r := srvRank(u)
-	return r >= srvAdmin || (r == srvUser && s.AllowUserChannels)
+	return canGrantChannelRole(u, "owner") && (r >= srvAdmin || (r == srvUser && s.AllowUserChannels))
+}
+
+func canUseDM(u *User) bool { return u != nil && !u.Bot && srvRank(u) != srvGuest }
+
+func canCreateInvite(u *User, rank int) bool { return !u.Bot && can(rank, actInvite) }
+
+func canGrantServerRole(u *User, role string) bool {
+	return !u.Bot || (role != "admin" && role != "owner")
+}
+
+func canGrantChannelRole(u *User, role string) bool {
+	return !u.Bot || roleRank[role] <= rankMod
 }
 
 // canServerAct covers admin-only server commands (useradd, userban, audit, stats).

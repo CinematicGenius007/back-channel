@@ -346,7 +346,7 @@ func (a *app) drawInfo(cv *canvas, x, y, w, h int) {
 			if c.isMe(n) {
 				st = style{fg: a.th.ink, bg: a.th.bg, bold: true}
 			}
-			cv.text(x+3, row, w-4, clip(n, w-4), st)
+			cv.text(x+3, row, w-4, clip(botName(n, containsFold(ch.botUsers, n)), w-4), st)
 			row++
 		}
 		row++

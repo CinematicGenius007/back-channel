@@ -352,9 +352,9 @@ Every moderation/administration action is one frame type:
 | `sessions` | self | `revoke`=id prefix? | – |
 | `logout` | self | `all`=on? | – |
 | `users` | server | – | server admin |
-| `useradd` | server | `name`, `pass`? | server admin |
+| `useradd` | server | `name`, `pass`?, `bot`=on\|off? (§6.5) | server admin |
 | `userban` / `userunban` | server | `user`, `days`?, `reason`? | server admin, target lower |
-| `usermod` | server | `user` + `role` / `pass` / `quota_mb` / `msg_rate` / `upload_rate` / `status` | server admin (`role`: owner) |
+| `usermod` | server | `user` + `role` / `pass` / `bot`=on\|off (§6.5) / `quota_mb` / `msg_rate` / `upload_rate` / `status` | server admin (`role`: owner) |
 | `audit` | server | `n`?, `user`?, `ch`? | server admin |
 | `stats` / `prune` | server | – | server admin |
 | `set` | server | `KEY`=`VALUE` … (none → show) | server owner |
@@ -584,6 +584,31 @@ curl -T alice-export.zip -X POST -H "Authorization: Bearer $S" http://hub:7778/r
 
 A restored e2e DM still holds ciphertext under the old key. Only a device that kept that
 key can read it.
+
+### 6.5 Bot accounts
+
+A server admin can create a bot with `useradd` and `args.bot:"on"`, or change a
+lower-ranked account with `usermod` and `args.bot:"on"` or `"off"`. Bots log in
+with a password or session (§1). The hub only creates bot accounts through
+`useradd` or restores the flag from a verified export. Sign-up creates ordinary
+accounts.
+
+Bots may be readonly members, members, or moderators in channels. Server and
+channel admin and owner roles are refused, as are channel creation, invite
+creation, and opening or linking a DM in either direction. Turning the flag on
+ends any active DM subscriptions for that account. An admin can turn the flag
+off to restore ordinary account permissions. Turn it off before granting a
+privileged role in a separate command.
+
+`ok.bot` and each `channels[].bot` describe the receiving account.
+`members` replies include `peers` entries with `user` and the optional bot flag.
+`e2epeers` entries can also carry the flag. `who.bot_users` lists the bot
+usernames in `who.users`, which retains its existing string format. A bot flag
+change may push a `who` frame with `args.refresh:"on"` to current subscribers.
+`join.bot` marks a joining bot and `msg.bot` and `file.bot` mark a bot sender.
+False values and empty lists are omitted. The hub sets the sender flag when
+delivering frames and uses the sender's current account flag when replaying
+history. The sender's username stays in `from`.
 
 ## 7. Events pushed to clients
 

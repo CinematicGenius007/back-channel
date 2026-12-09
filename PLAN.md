@@ -721,6 +721,7 @@ All additive. `hello` gains `proto: 3` and a `caps` list (`dm`, `typing`, `re`, 
 | `passwd.keep` (built in 5.0) | client to hub | no | 4 |
 | `cmd dm link`, `bch://dm` link | client to hub | the connection pair | 7 |
 | `cmd me restore` / `admin restore` | client to hub | yes | 7 |
+| `bot` in account commands, account and channel metadata, peers, join and delivered messages; `who.bot_users` | both | account flag only | 9 |
 
 PROTOCOL.md gets a section per row, and the conformance suite (§2) gets a script per row.
 
@@ -913,6 +914,12 @@ Build order (set 2026-12-05):
 **Phase 5.4: extensions.**
 Packs in both clients; `bot` accounts and the reference bots; process extensions with the
 manifest, capabilities and lockfile; the Tailscale extension.
+
+**5.4a built.** Bot accounts, Go TUI markers, additive Rust wire fields and Go and
+Python reference bots. The hub marks senders on delivery and looks up the current
+account flag on replay. The examples use plain TCP on trusted networks and ordinary
+channels. The desktop interface does not display the marker.
+
 Done when: a theme pack and the Tailscale extension install from git by pinned commit, and
 a test extension asking for `read:#a` never receives an event from `#b`.
 

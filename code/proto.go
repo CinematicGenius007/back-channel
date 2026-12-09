@@ -16,7 +16,9 @@ const (
 
 // Msg is the single wire type. One JSON object per line.
 type Msg struct {
-	T string `json:"t"` // frame type, see PROTOCOL.md
+	T        string   `json:"t"` // frame type, see PROTOCOL.md
+	Bot      bool     `json:"bot,omitempty"`
+	BotUsers []string `json:"bot_users,omitempty"`
 
 	// envelope
 	V   int    `json:"v,omitempty"`   // hello/ok: protocol version (absent = v1)
@@ -108,9 +110,17 @@ func hasCap(caps []string, c string) bool {
 
 // Peer is one currently-connected device of a channel member, for key distribution.
 type Peer struct {
+	Bot    bool   `json:"bot,omitempty"`
 	User   string `json:"user"`
 	Device string `json:"device"`
 	Pub    string `json:"pub"`
+}
+
+func botName(name string, bot bool) string {
+	if bot {
+		return name + " [bot]"
+	}
+	return name
 }
 
 // Auth is the v2 hello credential. Exactly one of the three forms is used:
@@ -129,6 +139,7 @@ type Auth struct {
 
 // ChanInfo describes one channel as the receiving user sees it.
 type ChanInfo struct {
+	Bot      bool   `json:"bot,omitempty"` // your membership is a bot account
 	Name     string `json:"name"`
 	Topic    string `json:"topic,omitempty"`
 	Role     string `json:"role,omitempty"` // your role in it ("" = server admin visiting)

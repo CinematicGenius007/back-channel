@@ -48,6 +48,9 @@ func (h *hub) dmBetween(a, b int64) *Channel {
 func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 	fail := func(code, text string) Msg { return Msg{T: "res", RID: m.RID, Code: code, Text: text} }
 	noUser := fail(codeNotFound, textNoUser)
+	if !canUseDM(s.user) {
+		return noUser
+	}
 	e2e := strings.TrimSpace(args["e2e"]) != "off"
 
 	if code := strings.TrimSpace(args["link"]); code != "" {
@@ -70,6 +73,9 @@ func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 			h.markDirty()
 			return noUser
 		}
+		if !canUseDM(peer) {
+			return noUser
+		}
 		delete(h.st.DMLinks, key)
 		h.st.DMPairs[dmPairKey(s.user.ID, peer.ID)] = nowMs()
 		h.save()
@@ -84,7 +90,7 @@ func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 		return fail(codeBadArg, "you can't DM yourself")
 	}
 	peer := h.userByName(name)
-	if peer == nil {
+	if !canUseDM(peer) {
 		return noUser
 	}
 	// An existing DM is reopened without checking canDM again: it was allowed once, and
@@ -155,6 +161,9 @@ func (h *hub) newDM(a, b *User, e2e bool) *Channel {
 // cmdDMLink handles `cmd dmlink`: mint a one-time DM link that connects whoever redeems
 // it with the caller. Caller holds h.mu; s is not a guest.
 func (h *hub) cmdDMLink(s *session, m Msg) Msg {
+	if !canUseDM(s.user) {
+		return Msg{T: "res", RID: m.RID, Code: codeNotFound, Text: textNoUser}
+	}
 	L := h.lim()
 	if !h.inviteLim.allowRate(fmt.Sprintf("dml/%d", s.user.ID), L.InviteRate/3600, L.InviteRate, 1) {
 		return Msg{T: "res", RID: m.RID, Code: codeRateLimit, Text: "DM link rate limit — try later"}

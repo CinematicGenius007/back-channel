@@ -12,6 +12,7 @@ array at the top of `site/src/pages/index.astro`.
 | Area | What |
 |---|---|
 | Hub | Many channels on one port, accounts and revocable sessions, roles, invites, moderation, per-account limits, audit log, self-destruct channels |
+| Bots | Bot accounts and [reference bots](examples/bots/README.md) for echo and reminders |
 | Files and clipboard | Drag-a-file transfer with dedup and quotas, opt-in clipboard sync between your own devices |
 | Encryption | End-to-end encrypted channels: per-device X25519 identities, AES-256-GCM, hub-relayed key exchange, `/verify` with a verify screen |
 | Public hub | TLS 1.3 with fingerprint pinning for internet-facing hubs |
@@ -44,7 +45,7 @@ release config for the last item is written.
 |---|---|
 | Connect from anywhere | Invite links are built (see Shipped). Next, the hub maps a port on the router itself (UPnP, NAT-PMP, PCP) and uses IPv6 where it can. When neither works, traffic goes through a relay the hub owner deploys to their own free Cloudflare account. TLS with the pinned fingerprint runs inside the relay, so it sees only ciphertext |
 | Desktop app | A Rust core library and a Tauri 2 app for macOS and Windows, built from the designs already made. The Go terminal client stays and keeps parity |
-| Extensions | Packs (themes, presets, aliases), bots that log in through the normal protocol, and local process extensions with declared permissions, installed from git at a pinned commit. Tailscale support is one such extension |
+| Extensions | Packs (themes, presets, aliases) and local process extensions with declared permissions, installed from git at a pinned commit. Tailscale support is one such extension |
 | Peer storage: a hub that stores nothing | Today the hub keeps every message (`messages.jsonl`) and every file (`files/`), so whoever runs it holds everyone's data. In peer storage mode, a hub setting (possibly per channel), the hub only relays. **Files:** the sender's device keeps the file and serves it. A receiver gets it from the sender directly, or through the hub as a stream that is never written to the hub's disk. **Messages:** delivered live and kept only in each device's own local archive. The hub keeps no history. **Trade-offs:** a file can be fetched only while a device that holds it is online. A device that was offline misses messages unless another member's device replays them. Direct device-to-device connections need NAT traversal, so the hub-streamed relay is the fallback. **Builds on:** the local archive (see Shipped) |
 | Releases through Homebrew and Scoop | Last on purpose: nothing is published until the items above are in. The GoReleaser config and release workflow are written and build locally. Publishing means creating the tap and bucket repositories, tagging a version, and installing from both on clean machines. Until then, build from source |
 

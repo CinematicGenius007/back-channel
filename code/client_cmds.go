@@ -354,6 +354,8 @@ func (c *client) handleInput(line string) bool {
 	// ---- server admin ------------------------------------------------------------
 	case "admin", "a":
 		c.adminCmd(f)
+	case "useradd":
+		c.adminCmd(append([]string{"useradd"}, f...))
 	case "me":
 		c.meCmd(f)
 
@@ -600,12 +602,16 @@ func (c *client) adminCmd(f []string) {
 		c.cmd("users", nil, nil)
 	case "useradd", "adduser":
 		if len(rest) == 0 {
-			c.sys("usage: /admin useradd NAME [PASSWORD]  (a password is generated if omitted)")
+			c.sys("usage: /admin useradd NAME [PASSWORD] [bot=on|off]  (a password is generated if omitted)")
 			return
 		}
 		args := map[string]string{"name": rest[0]}
-		if len(rest) > 1 {
-			args["pass"] = rest[1]
+		for _, word := range rest[1:] {
+			if v, found := strings.CutPrefix(word, "bot="); found {
+				args["bot"] = v
+			} else if _, set := args["pass"]; !set {
+				args["pass"] = word
+			}
 		}
 		c.cmd("useradd", args, nil)
 	case "ban":
@@ -781,7 +787,7 @@ var builtins = map[string]bool{}
 func isBuiltin(cmd string) bool { return builtins[cmd] }
 
 func init() {
-	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export") {
+	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export") {
 		builtins[k] = true
 	}
 }

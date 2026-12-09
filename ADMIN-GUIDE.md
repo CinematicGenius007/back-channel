@@ -215,6 +215,19 @@ it). Guests connect with `-token X`, live in the default channel only, can't run
 and are rate-limited like everyone else. Useful for v1 clients during migration and for
 throwaway devices. Off is the right default for a real community.
 
+### 5.5 Bots
+
+Run `/useradd reminder bot=on` as a server admin. Give the program the generated
+password or a session token, and add the account to any channels it needs.
+`/admin mod NAME bot=on|off` changes the flag on an existing account. Both Go
+TUIs show `[bot]` beside bot names in member lists and delivered messages.
+
+Bots can be channel members or moderators. They cannot be admins or owners,
+create channels or invites, sign up other accounts, or open DMs. Use a bot to
+add server-side features. The hub has no plugin interface, so the program runs
+as a separate process and connects with the normal protocol. See the
+[reference bots](examples/bots/README.md).
+
 ## 6. Moderation
 
 ```

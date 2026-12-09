@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,7 @@ type line struct {
 }
 
 type chanState struct {
+	botUsers          []string
 	name, topic, role string
 	kind              string // "" = channel, "dm" = direct messages (ChanInfo.kind)
 	peer              string // dm: the other person's username
@@ -1287,11 +1289,17 @@ func (c *client) handleEvent(m Msg) {
 		c.drawStatus()
 	case "join":
 		ch := c.chanFor(m.Ch)
+		ch.botUsers = slices.DeleteFunc(ch.botUsers, func(name string) bool {
+			return strings.EqualFold(name, m.From)
+		})
+		if m.Bot {
+			ch.botUsers = append(ch.botUsers, m.From)
+		}
 		if ch.online != nil && !containsFold(ch.online, m.From) {
 			ch.online = append(ch.online, m.From)
 		}
 		if !c.isMe(m.From) {
-			c.sysIn(ch, m.From+" joined")
+			c.sysIn(ch, botName(m.From, m.Bot)+" joined")
 			if ch.e2e { // a peer who might hold the key just came online — ask again
 				ch.keyReqSent = false
 				c.maybeRequestKey(ch)
@@ -1396,12 +1404,20 @@ func (c *client) handleEvent(m Msg) {
 	case "who":
 		ch := c.chanFor(m.Ch)
 		ch.online = append([]string{}, m.Users...)
+		ch.botUsers = m.BotUsers
+		if m.Args["refresh"] == "on" {
+			return
+		}
 		if c.quietWho[ch.name] {
 			delete(c.quietWho, ch.name)
 			c.ui.setBar("")
 			return
 		}
-		c.sysIn(ch, "online: "+strings.Join(m.Users, ", "))
+		names := make([]string, 0, len(m.Users))
+		for _, name := range m.Users {
+			names = append(names, botName(name, containsFold(ch.botUsers, name)))
+		}
+		c.sysIn(ch, "online: "+strings.Join(names, ", "))
 	case "res", "err":
 		if m.T == "res" && m.Args["parts"] != "" { // a long reply in parts: deliver it whole
 			if c.resParts == nil {
@@ -1638,10 +1654,10 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 	var line string
 	if m.T == "msg" {
 		ch.texts[m.ID] = text
-		line = fmtMsg(Msg{ID: m.ID, TS: m.TS, From: m.From, Text: text}, mention)
+		line = fmtMsg(Msg{ID: m.ID, TS: m.TS, From: m.From, Text: text, Bot: m.Bot}, mention)
 	} else {
 		ch.files[m.ID] = m // keep the frame as the hub sent it (maybe a ciphertext name) for /get
-		line = fmtFile(Msg{ID: m.ID, TS: m.TS, From: m.From, Name: displayName, Size: m.Size})
+		line = fmtFile(Msg{ID: m.ID, TS: m.TS, From: m.From, Name: displayName, Size: m.Size, Bot: m.Bot})
 	}
 	c.addLineID(ch, m.ID, m.TS, line)
 	if ch == c.active {
@@ -1714,12 +1730,12 @@ func fmtMsg(m Msg, mention bool) string {
 	if mention {
 		body = "\x1b[33m" + body + "\x1b[0m"
 	}
-	return fmt.Sprintf("%s %s %s %s", dim(t), colorNick(m.From), dim(fmt.Sprintf("#%d", m.ID)), body)
+	return fmt.Sprintf("%s %s %s %s", dim(t), botName(colorNick(m.From), m.Bot), dim(fmt.Sprintf("#%d", m.ID)), body)
 }
 
 func fmtFile(m Msg) string {
 	t := time.UnixMilli(m.TS).Format("15:04")
-	return fmt.Sprintf("%s %s %s %s %s %s", dim(t), colorNick(m.From), dim(fmt.Sprintf("#%d", m.ID)),
+	return fmt.Sprintf("%s %s %s %s %s %s", dim(t), botName(colorNick(m.From), m.Bot), dim(fmt.Sprintf("#%d", m.ID)),
 		"\x1b[33m📎", bold(m.Name), dim("("+humanSize(m.Size)+")")+"\x1b[0m")
 }
 

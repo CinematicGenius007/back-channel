@@ -18,6 +18,7 @@ import (
 )
 
 type User struct {
+	Bot        bool    `json:"bot,omitempty"`
 	ID         int64   `json:"id"`
 	Name       string  `json:"name"`   // 2-24 chars, [a-z0-9_.-], unique (case-insensitive)
 	Pass       string  `json:"pass"`   // pbkdf2 hash string, see auth.go

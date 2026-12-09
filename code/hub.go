@@ -539,7 +539,7 @@ func (h *hub) handleConn(conn net.Conn) {
 			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label})
 		}
 	} else {
-		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession,
+		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession, Bot: s.user.Bot,
 			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
 			TypingOff: h.st.Settings.NoTyping}
 		// Where else this hub can be reached, so a device that paired on the LAN still
@@ -602,7 +602,7 @@ func (h *hub) handleConn(conn net.Conn) {
 		case "who":
 			h.mu.Lock()
 			if ch := h.chanFor(s, m.Ch); ch != nil {
-				s.push(Msg{T: "who", Ch: ch.Name, Users: h.onlineIn(ch.ID)})
+				s.push(h.whoFrame(ch))
 			} else {
 				s.push(errNoChan(m.RID, m.Ch))
 			}
@@ -943,7 +943,7 @@ func (h *hub) consumeInvite(inv *Invite) {
 // ---- channels: info, subscribe, presence ------------------------------------
 
 func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
-	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members),
+	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members), Bot: u.Bot,
 		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch, Kind: ch.Kind, UID: chanUID(ch)}
 	if m := ch.Members[u.ID]; m != nil {
 		ci.Role = m.Role
@@ -997,7 +997,7 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 			continue // past its self-destruct time, the sweep just hasn't run yet
 		}
 		m.Hist, m.CID = true, 0
-		s.push(m)
+		s.push(h.markBotSender(m))
 	}
 	// Deletions made while the client was away: tombstones keep the original id, so the
 	// replay above never reaches those at or below `since`. Older clients would print a
@@ -1021,7 +1021,7 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 	}
 	p[s.user.ID]++
 	if p[s.user.ID] == 1 {
-		h.toChan(ch.ID, Msg{T: "join", Ch: ch.Name, From: s.user.Name})
+		h.toChan(ch.ID, Msg{T: "join", Ch: ch.Name, From: s.user.Name, Bot: s.user.Bot})
 	}
 }
 
@@ -1061,6 +1061,8 @@ func (h *hub) unsubUser(uid, cid int64, why Msg, quiet bool) {
 func (h *hub) post(ch *Channel, m Msg) Msg {
 	h.nextID++
 	m.ID, m.TS, m.Ch, m.CID = h.nextID, nowMs(), ch.Name, ch.ID
+	bot := m.Bot
+	m.Bot = false
 	ms := append(h.msgs[ch.ID], m)
 	if len(ms) > h.keep+h.keep/4 {
 		ms = append([]Msg(nil), ms[len(ms)-h.keep:]...)
@@ -1069,7 +1071,28 @@ func (h *hub) post(ch *Channel, m Msg) Msg {
 	h.appendLog(m)
 	out := m
 	out.CID = 0
+	out.Bot = bot
 	h.toChan(ch.ID, out)
+	return m
+}
+
+// markBotSender annotates a delivery copy using the current account flag.
+func (h *hub) markBotSender(m Msg) Msg {
+	if m.T == "msg" || m.T == "file" {
+		u := h.userByName(m.From)
+		m.Bot = u != nil && u.Bot
+	}
+	return m
+}
+
+func (h *hub) whoFrame(ch *Channel) Msg {
+	m := Msg{T: "who", Ch: ch.Name, Users: h.onlineIn(ch.ID)}
+	for uid := range h.presence[ch.ID] {
+		if u := h.st.Users[uid]; u != nil && u.Bot {
+			m.BotUsers = append(m.BotUsers, u.Name)
+		}
+	}
+	sort.Strings(m.BotUsers)
 	return m
 }
 
@@ -1129,7 +1152,7 @@ func (h *hub) handleMsg(s *session, m Msg) {
 		h.noteRateHit(s.user, ch)
 		return
 	}
-	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch})
+	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch, Bot: s.user.Bot})
 }
 
 // handleKeyReq relays "I don't have this channel's key" to every other device currently

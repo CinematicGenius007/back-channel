@@ -12,6 +12,10 @@ fn is_false(v: &bool) -> bool {
 #[serde(default)]
 pub struct Msg {
     pub t: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bot: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bot_users: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub v: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -108,6 +112,8 @@ pub struct Msg {
 #[serde(default)]
 pub struct Peer {
     pub user: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bot: bool,
     pub device: String,
     pub r#pub: String,
 }
@@ -131,6 +137,8 @@ pub struct Auth {
 #[serde(default)]
 pub struct ChanInfo {
     pub name: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bot: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub topic: String,
     #[serde(skip_serializing_if = "String::is_empty")]

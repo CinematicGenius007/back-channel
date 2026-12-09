@@ -114,6 +114,7 @@ type exportTicket struct {
 
 // exportAccount is account.json inside an export zip.
 type exportAccount struct {
+	Bot         bool               `json:"bot,omitempty"`
 	Version     int                `json:"version"`
 	Name        string             `json:"name"`
 	Pass        string             `json:"pass"` // the PBKDF2 hash the hub stores, never a password
@@ -247,12 +248,15 @@ type exportSnap struct {
 
 // snapshotForExport copies what an export needs. Caller holds h.mu.
 func (h *hub) snapshotForExport(u *User) exportSnap {
-	a := exportAccount{Version: 1, Name: u.Name, Pass: u.Pass, Role: u.Role, CreatedAt: u.CreatedAt,
+	a := exportAccount{Version: 1, Name: u.Name, Pass: u.Pass, Role: u.Role, Bot: u.Bot, CreatedAt: u.CreatedAt,
 		QuotaMB: u.QuotaMB, MsgRate: u.MsgRate, UploadRate: u.UploadRate, Prefs: u.Prefs, Exported: nowMs()}
 	// Messages come from every channel, left or not (delete removes them everywhere),
 	// and from DMs this account is one of the two people of.
 	cids := map[int64]bool{}
 	for _, ch := range h.st.Channels {
+		if ch.isDM() && !canUseDM(u) {
+			continue
+		}
 		if !ch.isDM() || containsID(ch.DMUsers, u.ID) {
 			cids[ch.ID] = true
 		}
@@ -646,7 +650,7 @@ func (h *hub) cmdDeleteAccount(s *session, m Msg, args map[string]string) Msg {
 			continue
 		}
 		if mem.Role == "owner" {
-			if heir := heirOf(ch, uid); heir != 0 {
+			if heir := h.heirOf(ch, uid); heir != 0 {
 				ch.Members[heir].Role = "owner"
 				h.toChan(ch.ID, Msg{T: "role", Ch: ch.Name, From: h.nameOf(heir), By: name, Role: "owner"})
 				h.audit(u, "transfer", h.nameOf(heir), ch, "account deleted")
@@ -705,11 +709,11 @@ func (h *hub) cmdDeleteAccount(s *session, m Msg, args map[string]string) Msg {
 
 // heirOf picks who inherits a channel from a departing owner: the highest-ranked other
 // member, ties to whoever joined first, then to the older account. 0 = nobody left.
-func heirOf(ch *Channel, leaving int64) int64 {
+func (h *hub) heirOf(ch *Channel, leaving int64) int64 {
 	var best int64
 	var bm *Membership
 	for id, mem := range ch.Members {
-		if id == leaving {
+		if u := h.st.Users[id]; id == leaving || u == nil || !canGrantChannelRole(u, "owner") {
 			continue
 		}
 		if bm == nil || roleRank[mem.Role] > roleRank[bm.Role] ||
@@ -936,11 +940,12 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 	}
 
 	role := "user"
-	if verified {
+	if verified && !acct.Bot {
 		role = restoreServerRole(acct.Role, actor)
 	}
 	nu := h.newUserHashed(acct.Name, acct.Pass, role, actor.ID)
 	if verified {
+		nu.Bot = acct.Bot
 		if acct.CreatedAt > 0 {
 			nu.CreatedAt = acct.CreatedAt
 		}
@@ -997,7 +1002,7 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 				continue
 			}
 			peer := h.userByName(em.Peer)
-			if peer == nil || peer.ID == nu.ID {
+			if !canUseDM(nu) || !canUseDM(peer) || peer.ID == nu.ID {
 				skipped = append(skipped, "DM with "+em.Peer+" (account gone)")
 				continue
 			}
@@ -1031,6 +1036,9 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 		role, joined := "member", nowMs() // join order decides who inherits a channel
 		if verified {
 			role, joined = restoreChanRole(em.Role, rank, ownerTaken), em.Joined
+			if !canGrantChannelRole(nu, role) {
+				role = "member"
+			}
 		}
 		ch.Members[nu.ID] = &Membership{Role: role, JoinedAt: joined, InvitedBy: actor.ID}
 		target[em.Channel] = ch

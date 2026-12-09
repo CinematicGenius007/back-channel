@@ -531,6 +531,13 @@ device online in the channel with its key fingerprint; once you have compared on
 owner, mark it, and it shows as verified on this device from then on. Full design, the key
 exchange, and what this does and doesn't protect against: **ENCRYPTION.md**.
 
+### Bots
+
+Server admins can create a bot account with `/useradd NAME bot=on`. Bots use the
+normal protocol and appear as `[bot]` in the Go TUIs. They can post and moderate
+in their channels, subject to their channel role. See the
+[Go echo bot and Python reminder bot](examples/bots/README.md).
+
 ### From scripts / other terminals (no TUI)
 
 ```sh

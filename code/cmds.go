@@ -202,6 +202,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if e != nil {
 			return *e
 		}
+		if !canCreateInvite(s.user, rank) {
+			return fail(codePerm, "bot accounts cannot create invites")
+		}
 		uses := atoi("uses", 1)
 		if arg("uses") == "inf" || uses < 0 {
 			uses = -1
@@ -302,6 +305,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if ch.Members[s.user.ID] != nil {
 			return Msg{T: "res", RID: m.RID, OK: true, Text: "you're already in #" + ch.Name, Channels: []ChanInfo{h.chanInfoFor(s.user, ch)}}
 		}
+		if !canGrantChannelRole(s.user, inv.Role) {
+			return fail(codePerm, "bot accounts cannot join as channel admins")
+		}
 		ch.Members[s.user.ID] = &Membership{Role: inv.Role, JoinedAt: now, InvitedBy: inv.CreatedBy}
 		h.consumeInvite(inv)
 		h.audit(s.user, "join", s.user.Name, ch, "invite from "+h.nameOf(inv.CreatedBy))
@@ -336,6 +342,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			name string
 			rank int
 			line string
+			peer *Peer
 		}
 		var rows []row
 		for uid, mem := range ch.Members {
@@ -354,13 +361,13 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			if srvRank(u) >= srvAdmin {
 				extra += "  (server " + u.Role + ")"
 			}
-			rows = append(rows, row{u.Name, roleRank[mem.Role], fmt.Sprintf("%s %-16s %-8s%s", dot, u.Name, mem.Role, extra)})
+			rows = append(rows, row{u.Name, roleRank[mem.Role], fmt.Sprintf("%s %-16s %-8s%s", dot, botName(u.Name, u.Bot), mem.Role, extra), &Peer{User: u.Name, Bot: u.Bot}})
 		}
 		for uid := range h.presence[ch.ID] { // guests are online but never members
 			if h.st.Users[uid] == nil {
 				for ses := range h.sessions {
 					if ses.user.ID == uid {
-						rows = append(rows, row{ses.user.Name, 0, fmt.Sprintf("● %-16s guest", ses.user.Name)})
+						rows = append(rows, row{name: ses.user.Name, line: fmt.Sprintf("● %-16s guest", ses.user.Name)})
 						break
 					}
 				}
@@ -373,10 +380,14 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return rows[i].name < rows[j].name
 		})
 		lines := []string{fmt.Sprintf("#%s — %d members, %d online", ch.Name, len(ch.Members), len(h.presence[ch.ID]))}
+		var peers []Peer
 		for _, r := range rows {
 			lines = append(lines, r.line)
+			if r.peer != nil {
+				peers = append(peers, *r.peer)
+			}
 		}
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines, Peers: peers}
 
 	case "add":
 		ch, _, e := chCtx(actAdd)
@@ -511,6 +522,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if nr >= rank && rank < rankSrvAdmin {
 			return fail(codePerm, "you can only grant roles below your own")
 		}
+		if !canGrantChannelRole(t, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be channel admins")
+		}
 		mem.Role = arg("role")
 		h.toChan(ch.ID, Msg{T: "role", Ch: ch.Name, From: t.Name, By: s.user.Name, Role: mem.Role})
 		h.audit(s.user, "role", t.Name, ch, mem.Role)
@@ -528,6 +542,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		}
 		if t.ID == s.user.ID {
 			return fail(codeBadArg, "you already own it")
+		}
+		if !canGrantChannelRole(t, "owner") {
+			return fail(codePerm, "bot accounts cannot own channels")
 		}
 		ch.Members[t.ID].Role = "owner"
 		if mine := ch.Members[s.user.ID]; mine != nil && mine.Role == "owner" {
@@ -665,7 +682,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			if dk == nil {
 				continue
 			}
-			peers = append(peers, Peer{User: other.user.Name, Device: other.device, Pub: dk.Pub})
+			peers = append(peers, Peer{User: other.user.Name, Device: other.device, Pub: dk.Pub, Bot: other.user.Bot})
 		}
 		return Msg{T: "res", RID: m.RID, OK: true, Peers: peers}
 
@@ -829,6 +846,12 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if !canServerAct(s.user) {
 			return fail(codePerm, "server admins only")
 		}
+		if v, set := args["bot"]; set && v != "on" && v != "off" {
+			return fail(codeBadArg, "bot: on or off")
+		}
+		if !canGrantServerRole(&User{Bot: arg("bot") == "on"}, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be server admins or owners")
+		}
 		un := strings.ToLower(arg("name"))
 		if !validName(un, 2, 24, true) {
 			return fail(codeBadArg, "username: 2-24 chars, a-z 0-9 _ . -")
@@ -840,6 +863,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return fail(codeLimit, "user limit reached")
 		}
 		u := h.newUserHashed(un, passHash, "user", s.user.ID)
+		u.Bot = arg("bot") == "on"
 		if def := h.defaultChan(); def != nil {
 			def.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, InvitedBy: s.user.ID}
 		}
@@ -886,9 +910,32 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return fail(codeNotFound, "no such user")
 		}
 		changed := []string{}
+		bot := *t
+		if v, set := args["bot"]; set {
+			if v != "on" && v != "off" {
+				return fail(codeBadArg, "bot: on or off")
+			}
+			if !canServerTarget(s.user, t) {
+				return fail(codePerm, "you can't change "+t.Name)
+			}
+			bot.Bot = v == "on"
+			if !canGrantServerRole(&bot, t.Role) {
+				return fail(codePerm, "server admins and owners cannot become bots")
+			}
+			if bot.Bot {
+				for _, ch := range h.st.Channels {
+					if mem := ch.Members[t.ID]; !ch.isDM() && mem != nil && !canGrantChannelRole(&bot, mem.Role) {
+						return fail(codePerm, "channel admins and owners cannot become bots")
+					}
+				}
+			}
+		}
+		if !canGrantServerRole(t, arg("role")) || !canGrantServerRole(&bot, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be server admins or owners")
+		}
 		for k, v := range args {
 			switch k {
-			case "user":
+			case "user", "bot":
 			case "role":
 				if !isServerOwner(s.user) {
 					return fail(codePerm, "only the server owner changes server roles")
@@ -947,8 +994,30 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				}
 				changed = append(changed, "status="+v)
 			default:
-				return fail(codeBadArg, "unknown field "+k+" (role, pass, quota_mb, msg_rate, upload_rate, status)")
+				return fail(codeBadArg, "unknown field "+k+" (role, bot, pass, quota_mb, msg_rate, upload_rate, status)")
 			}
+		}
+		if v, set := args["bot"]; set {
+			t.Bot = bot.Bot
+			if t.Bot {
+				for ses := range h.sessions {
+					if ses.user.ID == t.ID {
+						for cid := range ses.subs {
+							if ch := h.st.Channels[cid]; ch != nil && ch.isDM() {
+								h.unsubscribe(ses, cid)
+							}
+						}
+					}
+				}
+			}
+			for cid, users := range h.presence {
+				if ch := h.st.Channels[cid]; ch != nil && users[t.ID] > 0 {
+					frame := h.whoFrame(ch)
+					frame.Args = map[string]string{"refresh": "on"}
+					h.toChan(cid, frame)
+				}
+			}
+			changed = append(changed, "bot="+v)
 		}
 		if len(changed) == 0 {
 			return fail(codeBadArg, "nothing to change")

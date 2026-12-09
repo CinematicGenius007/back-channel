@@ -256,6 +256,7 @@ async fn reconnects_after_socket_drop() {
     let address = proxy.local_addr().unwrap().to_string();
     let upstream = hub.addr();
     let (cut, mut cutting) = oneshot::channel();
+    let (stop, stopping) = oneshot::channel();
     let forward = tokio::spawn(async move {
         let (mut peer, _) = proxy.accept().await.unwrap();
         let mut server = TcpStream::connect(&upstream).await.unwrap();
@@ -266,7 +267,10 @@ async fn reconnects_after_socket_drop() {
         drop((peer, server));
         let (mut peer, _) = proxy.accept().await.unwrap();
         let mut server = TcpStream::connect(&upstream).await.unwrap();
-        copy_bidirectional(&mut peer, &mut server).await.unwrap();
+        tokio::select! {
+            result = copy_bidirectional(&mut peer, &mut server) => { result.unwrap(); }
+            _ = stopping => {}
+        }
     });
     let dir = tempfile::tempdir().unwrap();
     let (client, mut events) =
@@ -309,8 +313,10 @@ async fn reconnects_after_socket_drop() {
         )
     })
     .await;
-    client.shutdown().await.unwrap();
+    // Stop forwarding before shutdown closes the client socket with frames in flight.
+    stop.send(()).unwrap();
     forward.await.unwrap();
+    client.shutdown().await.unwrap();
 }
 
 #[tokio::test]
