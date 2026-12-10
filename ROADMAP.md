@@ -28,7 +28,7 @@ array at the top of `site/src/pages/index.astro`.
 | Direct messages | `/dm NAME` opens a two-person channel, e2e by default, invisible to everyone else including server admins. You can DM people you share a channel with, or someone who redeemed a one-time link |
 | Typing indicators | Sent only while typing, never stored. Off per person with `/typing off`, off per hub with `typing=off` |
 | Settings that follow you | Theme, notifications, mouse, typing, watch list and archive retention sync between your devices. `bch config export` and `import` move them as files with no secrets |
-| Your account, your call | `/me` shows devices, storage and channels. Export your account, which an admin of the same hub can restore, or delete it and what it posted |
+| Your account, your call | `/me` shows devices, storage and channels. Save a signed account ZIP from `/me export` or desktop Settings → Account. A hub admin can restore it with `/admin restore`. Use `/me delete` in the terminal to delete the account |
 | Local archive | Each device keeps an encrypted archive: history after a restart, offline reading, `/find all`, `/export`, retention per channel. A new device gets the newest 400 messages of each channel from the hub |
 | Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
 | E2E key backup | Optional encrypted backup of channel keys. Restore with a recovery code in either the Go terminal or desktop client. |

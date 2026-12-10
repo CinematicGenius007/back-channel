@@ -26,6 +26,7 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | futures-util | 0.3.34 | `Stream` and `Sink` traits needed to adapt `tokio-tungstenite`'s `WebSocketStream` into an `AsyncRead + AsyncWrite` byte stream. |
 | keyring | 3.6.3 | Stores the wrap key in the OS credential store. Uses `apple-native`, `windows-native`, and `sync-secret-service`, with `crypto-rust` for encrypted Secret Service sessions and `vendored` to build D-Bus on Linux without system headers. |
 | tempfile | 3.23.0 | Creates private same-directory temporary files and atomically replaces the destination after syncing. |
+| zip | 9.8.1 | Reads hub account exports and checks entry sizes and CRCs. Only Stored and Deflate support is enabled. |
 | if-addrs | 0.15.0 | Enumerates IPv4 broadcast addresses for one-shot LAN hub discovery. |
 | chrono | 0.4.42 | Converts Unix milliseconds to UTC month names and computes calendar month boundaries for retention. Only the `std` feature is enabled. |
 

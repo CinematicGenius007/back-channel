@@ -895,8 +895,10 @@ Build order (set 2026-12-05):
    messages, attachments, People, Files and Info), the New room, Invite and Verify
    sheets, DM pop-out windows, and settings. Clipboard settings include an opt-in
    device toggle and one-off Push and Pull. Desktop watches the clipboard only while
-   connected with sync on. Remaining work includes signed account export and the
-   settings boards' extra controls (launch and reconnect options, saved hubs,
+   connected with sync on. Settings → Account saves the original signed ZIP from the hub
+   for `/admin restore`. The desktop streams the download, checks every ZIP entry, and
+   saves to a new file at the chosen path. Remaining work includes the settings boards'
+   extra controls (launch and reconnect options, saved hubs,
    notification rules, session management, diagnostics). Appearance and notifications
    are local to the device.
 5. The cross-client test: the Go client and the Rust client exchange messages, files and

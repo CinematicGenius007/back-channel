@@ -78,12 +78,12 @@
     return () => { active = false; };
   });
 
-  async function run(action: () => Promise<void>, message = "") {
+  async function run(action: () => Promise<void | string>, message = "") {
     if (busy) return;
     busy = true;
     error = "";
     status = "";
-    try { await action(); status = message; }
+    try { status = (await action()) ?? message; }
     catch (err) { error = String(err); }
     finally { busy = false; }
   }
@@ -110,6 +110,13 @@
       await invoke("change_password", { old: oldPassword, new: newPassword, keep });
       oldPassword = newPassword = repeat = "";
     }, "Password changed");
+  }
+
+  function exportAccount() {
+    void run(async () => {
+      const saved = await invoke<string | null>("export_account");
+      return saved ? `Account export saved to ${saved}` : "";
+    });
   }
 
   function shareKeys(ch: string, rotate: boolean) {
@@ -183,6 +190,11 @@
     {:else if section === "Account"}
       {#if $hub.state.connected}
         <div class="account-info">{#each account as line}<div>{line}</div>{/each}</div>
+        {#if $hub.state.role !== "guest"}
+          <h3>Account export</h3>
+          <p>The signed ZIP contains your account details, including your password hash, and the messages and files the hub still keeps for you. Keep it private.</p>
+          <button class="pill" disabled={busy} onclick={exportAccount}>Export account…</button>
+        {/if}
         <form onsubmit={changePassword}>
           <h3>Change password</h3>
           <label>Current password <input type="password" bind:value={oldPassword} autocomplete="current-password" required /></label>

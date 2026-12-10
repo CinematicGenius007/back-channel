@@ -411,10 +411,11 @@ session, guest token or keys; those stay in `secrets.bin`.
 were last seen, storage used against your quota, your channels with your role in each,
 and how this device reaches the hub: address, TLS and pinned fingerprint, LAN or direct.
 
-`/me export` downloads a zip with your account (including its password hash), your
-messages and your files to `~/backchannel/exports/`. A download that stops short is
-reported as failed and removed, and `/me delete` does not go on without a whole export. Messages from encrypted channels
-stay encrypted in it. A server admin can bring the account back from that file with
+`/me export` saves a signed ZIP to `~/backchannel/exports/`. On desktop, use
+**Settings → Account → Export account** and choose a new file. The ZIP contains your
+account (including its password hash) and the messages and files the hub still holds
+for you. Messages from encrypted channels stay encrypted in it. Both clients check the
+download before saving it. A server admin can bring the account back from that file with
 `/admin restore FILE`. The hub signs each export: the same hub restores roles and DMs
 from an unchanged file, while an edited file or another hub's gets plain membership only
 and no DMs.

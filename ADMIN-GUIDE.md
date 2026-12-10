@@ -463,9 +463,11 @@ Anyone with an account can see and take their data:
 /me export                    download a zip of your account
 /me delete                    delete your account from this hub
 ```
-`/me export` saves to `~/backchannel/exports/<hub>-<user>-<yyyymmdd>.zip`. The hub builds
-the zip, then hands the client a token that downloads it once, by that account only,
-within 10 minutes. The zip holds:
+`/me export` saves to `~/backchannel/exports/<hub>-<user>-<yyyymmdd>.zip`. In the
+desktop app, use **Settings → Account → Export account** and choose a new file. Both
+clients save the hub's original signed ZIP, ready for `/admin restore`. The hub builds
+the ZIP, then hands the client a token that downloads it once, by that account only,
+within 10 minutes. The ZIP holds:
 - `account.json`: name, password hash, server role, creation date, quota and rate
   settings, profile, channel memberships with roles, DMs and DM link contacts.
 - `messages.jsonl`: the person's own messages and file posts that the hub still keeps
@@ -476,11 +478,13 @@ within 10 minutes. The zip holds:
 
 Messages from channels the person has since left are included.
 
-The client keeps the file only if all of it arrived and every entry in the zip reads
-back; otherwise it says the export failed and keeps nothing.
+Both clients check the download length and every ZIP entry before saving and preserve
+existing files. Desktop caps the download at four times the hub's file size limit
+advertised at sign-in, matching the size rule for restore.
 
 It never holds a session, invite code, DM link or device key. The password hash is in it,
-so treat the file like a password: the client writes it readable by the owner only.
+so treat the file like a password. On Unix, the clients create the file with owner-only
+permissions.
 
 **E2E.** Messages from encrypted channels and DMs are exported as the ciphertext the hub
 stores. When enabled, the account's key backup appears in `account.json` as ciphertext

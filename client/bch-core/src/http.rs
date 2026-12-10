@@ -3,7 +3,7 @@ use crate::{
     conn::{Error, Transport, connect_transport},
     transport::{Route, Service, race},
 };
-use std::{collections::BTreeMap, io, sync::Mutex};
+use std::{collections::BTreeMap, io, sync::Mutex, time::Duration};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -108,6 +108,68 @@ impl HubHttp {
         body: Option<&[u8]>,
         expected_size: Option<u64>,
     ) -> Result<Response, Error> {
+        let (stream, head) = self.open_request(method, path, session, body).await?;
+        Ok(exchange(stream, method, &head, body, expected_size).await?)
+    }
+
+    /// Stream a fixed-length GET into a caller-owned temporary file.
+    pub(crate) async fn download_to(
+        &self,
+        path: &str,
+        session: &str,
+        size: u64,
+        output: &mut (impl AsyncWrite + Unpin),
+        idle: Duration,
+    ) -> Result<(), Error> {
+        let (stream, response) = tokio::time::timeout(idle, async {
+            let (mut stream, head) = self.open_request("GET", path, session, None).await?;
+            let response = exchange_head(&mut stream, &head, None).await?;
+            Ok::<_, Error>((stream, response))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        if response.status != 200 {
+            return Err(io::Error::other(format!(
+                "hub refused the export download (HTTP {})",
+                response.status
+            ))
+            .into());
+        }
+        if response.headers.contains_key("transfer-encoding")
+            || response
+                .headers
+                .get("content-length")
+                .and_then(|s| s.parse().ok())
+                != Some(size)
+        {
+            return Err(invalid("export download length differs from the hub's offer").into());
+        }
+        let mut body = stream.take(size);
+        let mut buffer = [0; 32 * 1024];
+        while body.limit() > 0 {
+            let n = tokio::time::timeout(idle, body.read(&mut buffer))
+                .await
+                .map_err(io::Error::other)??;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated export download",
+                )
+                .into());
+            }
+            output.write_all(&buffer[..n]).await?;
+        }
+        output.flush().await?;
+        Ok(())
+    }
+
+    async fn open_request(
+        &self,
+        method: &str,
+        path: &str,
+        session: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(BufReader<Box<dyn Transport>>, String), Error> {
         if [method, path, &self.host, session].iter().any(|s| {
             s.bytes()
                 .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -145,7 +207,7 @@ impl HubHttp {
                 Box::new(raced)
             }
         };
-        Ok(exchange(BufReader::new(stream), method, &head, body, expected_size).await?)
+        Ok((BufReader::new(stream), head))
     }
 }
 
@@ -174,8 +236,13 @@ async fn response_head(stream: &mut (impl AsyncBufRead + Unpin)) -> io::Result<R
         .filter(|s| (100..600).contains(s))
         .ok_or_else(|| invalid("invalid HTTP status"))?;
     let mut headers = BTreeMap::new();
+    let mut header_bytes = 0;
     loop {
         let line = line(stream).await?;
+        header_bytes += line.len() + 2;
+        if header_bytes > 64 * 1024 {
+            return Err(invalid("oversized HTTP response headers"));
+        }
         if line.is_empty() {
             break;
         }
@@ -211,17 +278,15 @@ async fn read_exact_body(
     Ok(())
 }
 
-async fn exchange(
-    mut stream: impl AsyncBufRead + AsyncWrite + Unpin,
-    method: &str,
+async fn exchange_head(
+    stream: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
     head: &str,
     mut body: Option<&[u8]>,
-    expected_size: Option<u64>,
 ) -> io::Result<Response> {
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await?;
-    let mut response = loop {
-        let response = response_head(&mut stream).await?;
+    loop {
+        let response = response_head(stream).await?;
         match response.status {
             100 => {
                 if let Some(body) = body.take() {
@@ -231,9 +296,19 @@ async fn exchange(
             }
             101 => return Err(invalid("HTTP upgrade is unsupported")),
             102..=199 => {}
-            _ => break response,
+            _ => return Ok(response),
         }
-    };
+    }
+}
+
+async fn exchange(
+    mut stream: impl AsyncBufRead + AsyncWrite + Unpin,
+    method: &str,
+    head: &str,
+    body: Option<&[u8]>,
+    expected_size: Option<u64>,
+) -> io::Result<Response> {
+    let mut response = exchange_head(&mut stream, head, body).await?;
     if let Some(expected) = expected_size {
         if (200..300).contains(&response.status) {
             let length = response
@@ -340,6 +415,53 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn streaming_download_checks_length() {
+        for (reply, expected, written) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..],
+                true,
+                &b"abc"[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab"[..],
+                false,
+                &b"ab"[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"[..],
+                false,
+                &b""[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n"[..],
+                false,
+                &b""[..],
+            ),
+        ] {
+            let (client, server) = duplex(1024);
+            let peer = async move {
+                let mut server = BufReader::new(server);
+                while !line(&mut server).await.unwrap().is_empty() {}
+                server.write_all(reply).await.unwrap();
+            };
+            let http = HubHttp::from_stream(client);
+            let mut output = Vec::new();
+            let (result, ()) = tokio::join!(
+                http.download_to(
+                    "/export/test",
+                    "session",
+                    3,
+                    &mut output,
+                    Duration::from_secs(2)
+                ),
+                peer,
+            );
+            assert_eq!(result.is_ok(), expected);
+            assert_eq!(output, written);
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,8 @@ mod common;
 
 use bch_core::{
     client::{Client, Event, Message},
+    conn::Conn,
+    proto::{Auth, Msg},
     secrets::MemoryKeyStore,
 };
 use common::Hub;
@@ -191,6 +193,130 @@ impl Drop for GoClient {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[tokio::test]
+async fn rust_account_export_restores_through_go_terminal() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let go_dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut go = GoClient::start(&hub, go_dir.path());
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+    const USER: &str = "rust-export";
+    const PASSWORD: &str = "cross-client-password";
+    go.input(&format!("/admin useradd {USER} {PASSWORD}"));
+    go.expect("created rust-export").await;
+
+    let (rust, mut events) =
+        Client::start_with_store(source.path(), Arc::new(MemoryKeyStore::default()));
+    go.call("configure hub", rust.set_hub(hub.addr(), None))
+        .await;
+    go.call("sign in", rust.sign_in(USER, PASSWORD)).await;
+    go.call("send message", rust.send("general", "saved by Rust"))
+        .await;
+    go.message(&mut events, "general", "saved by Rust").await;
+    let attachment = files.path().join("attachment.bin");
+    let bytes = vec![7; 128 * 1024];
+    std::fs::write(&attachment, &bytes).unwrap();
+    go.call("upload attachment", rust.upload("general", &attachment))
+        .await;
+
+    let zip = files.path().join("account.zip");
+    assert_eq!(
+        go.call("export account", rust.export_account(&zip)).await,
+        zip
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&zip).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let original = std::fs::read(&zip).unwrap();
+    let err = go
+        .within("refuse existing destination", rust.export_account(&zip))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, bch_core::client::Error::Io(err) if err.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&zip).unwrap(), original);
+    assert_eq!(std::fs::read_dir(files.path()).unwrap().count(), 2);
+    go.call("stop source session", rust.shutdown()).await;
+
+    // Delete the original account over the wire so restore can reuse its name
+    // on the same hub, which still has the original export signing key.
+    let mut wire = go
+        .call("connect original account", Conn::connect(hub.addr(), None))
+        .await;
+    go.call(
+        "log in original account",
+        wire.login(&Msg {
+            t: "hello".into(),
+            v: 3,
+            device: "test".into(),
+            auth: Some(Auth {
+                user: USER.into(),
+                pass: PASSWORD.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
+    go.call(
+        "delete original account",
+        wire.send(&Msg {
+            t: "cmd".into(),
+            rid: "delete".into(),
+            name: "deleteaccount".into(),
+            args: [("confirm".into(), USER.into())].into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    go.within("account deletion reply", async {
+        loop {
+            let reply = wire.recv().await.unwrap();
+            if reply.rid == "delete" {
+                assert!(reply.ok, "{}", reply.text);
+                break;
+            }
+        }
+    })
+    .await;
+
+    go.input(&format!("/admin restore {}", zip.display()));
+    go.expect("restored rust-export (user) · 2 messages · 1 files")
+        .await;
+    let audit = std::fs::read_to_string(hub.dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"detail\":\"verified, 2 messages, 1 files"));
+    let (rust, mut events) =
+        Client::start_with_store(restored.path(), Arc::new(MemoryKeyStore::default()));
+    go.call("configure restored client", rust.set_hub(hub.addr(), None))
+        .await;
+    go.call(
+        "log in with restored password",
+        rust.sign_in(USER, PASSWORD),
+    )
+    .await;
+    go.message(&mut events, "general", "saved by Rust").await;
+    let message = go.message(&mut events, "general", "attachment.bin").await;
+    let saved = go
+        .call(
+            "download restored attachment",
+            rust.download("general", message.id, restored.path()),
+        )
+        .await;
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
+    go.call("stop restored session", rust.shutdown()).await;
 }
 
 // The Go terminal uses helper executables on macOS and Linux. Put fakes on

@@ -700,6 +700,29 @@ async fn account_info(state: State<'_, Desktop>) -> Result<Vec<String>, String> 
 }
 
 #[tauri::command]
+async fn export_account(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+) -> Result<Option<String>, String> {
+    let app = window.app_handle().clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name("backchannel-account.zip")
+            .add_filter("ZIP archive", &["zip"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(error)?;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(error)?;
+    let saved = state.client.export_account(&path).await.map_err(error)?;
+    Ok(Some(saved.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
 async fn change_password(
     state: State<'_, Desktop>,
     old: String,
@@ -913,6 +936,7 @@ fn main() {
             remove_pack,
             apply_pack_preset,
             account_info,
+            export_account,
             change_password,
             key_status,
             key_backup_status,

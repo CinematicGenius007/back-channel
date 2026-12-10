@@ -118,8 +118,9 @@ names write '/' as '_' in both clients (the hub keeps only what follows the last
 `release.yml` builds the desktop ZIPs natively and a script writes the `backchannel` cask
 and Scoop manifest, because GoReleaser OSS cannot feed prebuilt files into those.
 Desktop clipboard sync uses the same live relay as the Go terminal, with a device-local
-toggle and one-off Push and Pull in Settings → Clipboard. Signed account export and the
-settings boards' extra controls remain open. The main window, sheets and pop-outs have
+toggle and one-off Push and Pull in Settings → Clipboard. Settings → Account saves the
+hub's signed account ZIP for `/admin restore`. The settings boards' extra controls
+remain open. The main window, sheets and pop-outs have
 not been checked by eye because synthetic input could not drive the app. PLAN.md 5.3
 has the details.
 

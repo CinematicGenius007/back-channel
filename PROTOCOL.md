@@ -686,10 +686,12 @@ A DM is shown as `@peer`. The client adds lines of its own about how it is conne
    "args":{"token":"<32 hex>","size":"48213"}}
 ```
 The hub builds the zip before it replies. Then `GET /export/<token>` with the same
-account's session returns it as `application/zip`, `size` bytes long. `bch` keeps the
-download only if its length is `size`, every entry reads back from the zip and
-`account.json`, `messages.jsonl`, `files.json` and `signature` are present; `/me delete`
-goes on to `deleteaccount` only then.
+account's session returns it as `application/zip`, `size` bytes long. Both clients
+save the original ZIP only if its length is `size`, each entry passes its CRC check,
+and `account.json`, `messages.jsonl`, `files.json` and `signature` are present.
+Desktop caps the download at four times `ok.limits.max_file`, the restore size rule.
+The terminal client's export-first delete flow calls `deleteaccount` only after the
+export is saved.
 - The token works once and expires after 10 minutes. A hub restart drops it.
 - It works only for the account that asked. Any other account gets `404 no such export`,
   the same bytes as for an unknown token, and the token stays valid for its owner.

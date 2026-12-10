@@ -530,7 +530,7 @@ impl Session<'_> {
             .filter(|_| self.backup_supported)
             .ok_or(Error::KeyBackup("this hub doesn't support e2e key backup"))?;
         Ok(Context {
-            link: self.backup_link,
+            link: self.connection_id,
             hub: STANDARD_NO_PAD.encode(key),
             user: self.config.user.trim().to_lowercase(),
             saved: self.blob.key_backup.clone(),

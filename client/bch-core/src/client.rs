@@ -34,6 +34,7 @@ use tokio::{
     time::{self, Instant},
 };
 
+mod account;
 mod clipboard;
 pub(crate) mod key_backup;
 mod peer_storage;
@@ -245,6 +246,7 @@ enum Command {
     ClipboardSync(bool, Reply<()>),
     ClipboardPush(Reply<()>),
     ClipboardPull(Reply<()>),
+    ExportContext(Reply<account::Context>),
     File(String, Option<i64>, Reply<FileContext>),
     Fingerprint(Reply<String>),
     History(String, Reply<Vec<Message>>),
@@ -821,7 +823,7 @@ struct Session<'a> {
     clipboard: ClipboardSync,
     hub_sign_key: Option<[u8; 32]>,
     backup_supported: bool,
-    backup_link: u64,
+    connection_id: u64,
     backup_signal: Option<watch::Sender<()>>,
     archive: Option<Archive>,
     max_file: i64,
@@ -996,7 +998,7 @@ impl<'a> Session<'a> {
             clipboard: ClipboardSync::default(),
             hub_sign_key: None,
             backup_supported: false,
-            backup_link: 0,
+            connection_id: 0,
             backup_signal: None,
             archive: None,
             max_file: 0,
@@ -1301,13 +1303,13 @@ impl<'a> Session<'a> {
                         let _ = reply.send(result);
                     }
                     Some(Command::BackupKeys(link, reply)) => {
-                        let result = if conn.is_some() && self.backup_link == link {
+                        let result = if conn.is_some() && self.connection_id == link {
                             Ok(self.backup_keys())
                         } else { Err(Error::Disconnected) };
                         let _ = reply.send(result);
                     }
                     Some(Command::BackupSave(link, saved, keys, reply)) => {
-                        let result = if conn.is_some() && self.backup_link == link {
+                        let result = if conn.is_some() && self.connection_id == link {
                             self.backup_save(saved, keys).await
                         } else { Err(Error::Disconnected) };
                         let _ = reply.send(result);
@@ -1319,6 +1321,13 @@ impl<'a> Session<'a> {
                     Some(Command::File(ch, id, reply)) => {
                         let result = if conn.is_some() { self.file_context(&ch, id) } else { Err(Error::Disconnected) };
                         let _ = reply.send(result);
+                    }
+                    Some(Command::ExportContext(reply)) => {
+                        let _ = reply.send(if conn.is_some() {
+                            self.export_context()
+                        } else {
+                            Err(Error::Disconnected)
+                        });
                     }
                     Some(Command::KeepPeerFile(session, offer, bytes, reply)) => {
                         let result = if let Some(conn) = conn.as_mut().filter(|_| self.blob.session == session) {
@@ -1351,7 +1360,7 @@ impl<'a> Session<'a> {
                         if reply.is_closed() {
                             continue;
                         }
-                        if link.is_some_and(|link| link != self.backup_link) {
+                        if link.is_some_and(|link| link != self.connection_id) {
                             let _ = reply.send(Err(Error::Disconnected));
                             continue;
                         }
@@ -1565,7 +1574,7 @@ impl<'a> Session<'a> {
         route: transport::Route,
     ) -> Result<(), Error> {
         self.pin_hub_signing_key(&ok)?;
-        self.backup_link = self.backup_link.wrapping_add(1);
+        self.connection_id = self.connection_id.wrapping_add(1);
         self.backup_supported = ok.caps.iter().any(|cap| cap == "keybackup");
         self.max_file = ok.limits.as_ref().map_or(0, |limits| limits.max_file);
         self.config.routes.learn_route(&ok, &route);
