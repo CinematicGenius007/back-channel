@@ -719,12 +719,12 @@ func (c *client) get(arg string) {
 		return
 	}
 	go func() {
-		p, err := c.download(m)
+		p, nonce, err := c.downloadFile(m)
 		c.status("")
 		if err != nil {
 			c.events <- Msg{T: "_sys", Text: "download failed: " + err.Error()}
 		} else {
-			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Text: p}
+			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Seq: m.Seq, TS: m.TS, FID: m.FID, Size: m.Size, Sha: m.Sha, Epoch: m.Epoch, Text: p, localNonce: nonce}
 		}
 	}()
 }

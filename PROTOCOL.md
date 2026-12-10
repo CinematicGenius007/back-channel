@@ -39,7 +39,7 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 | `prefs` | profile sync: `cmd prefs` and the `prefs` push (§6.3). The hub pushes only to sessions that listed this cap |
 | `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
 | `relay` | `ok.addrs` and `ok.relay`, the other ways to reach this hub (§1.1). The hub lists the cap only while it uses a relay |
-| `peers` | peer-stored message channels: `ok.hub_pub`, `ChanInfo.store`/`seq`, signed `msg` headers, `histreq`/`histdata`/`peerjoin` (§3c) |
+| `peers` | peer-stored channels: `ok.hub_pub`, `ChanInfo.store`/`seq`, signed `msg`/`fileoffer` headers, `histreq`/`histdata`/`peerjoin`, `filehave`/`filepull`/`filenack` (§3c) |
 
 Replies:
 ```jsonc
@@ -257,12 +257,13 @@ Hub policy: with `typing=off` the hub still lists the `typing` cap, and adds
 get `{"t":"policy","typing_off":true}`; `typing_off` is absent when it is on again. bch
 then sends nothing and `/typing` says the hub has indicators off.
 
-## 3c. Peer storage: signed headers, histreq / histdata
+## 3c. Peer storage: signed headers, histreq / histdata, fileoffer / piped streams
 
-A channel with `store:"peers"` (`ChanInfo.store`) relays messages live without ever
-writing message bodies to hub disk (`messages.jsonl`, `state.json`, `audit.jsonl`, or any
-other file). Devices keep history in their local archive (§10) — or in memory when
-archiving is off — and replay missed ranges to each other on demand.
+A channel with `store:"peers"` (`ChanInfo.store`) relays messages and file offers live
+without ever writing message bodies, file names, or file bytes to hub disk
+(`messages.jsonl`, `files/`, `state.json`, `audit.jsonl`, or any other file). Devices
+keep history in their local archive (§10) — or in memory when archiving is off — and
+replay missed ranges and stream files to each other on demand.
 
 **Mode and switching.**
 - `/create NAME store=peers` creates a peer-stored channel. Hub-wide `/admin set store
@@ -275,8 +276,8 @@ archiving is off — and replay missed ranges to each other on demand.
 - The default channel cannot be `store=peers` while `guest_access` is on (and
   `guest_access` cannot be turned on while the default channel is `store=peers`), so v1
   guests keep working unchanged.
-- File uploads (`PUT /up`, §5) to a `store=peers` channel are refused with HTTP 400 until
-  peer file streaming lands; nothing is written to `files/`.
+- `PUT /up` (§5) to a `store=peers` channel is refused with HTTP 400; nothing is written
+  to `files/`. Peer-stored channels use `fileoffer` and hub-piped streams instead.
 
 **Hub signing key (`ok.hub_pub`).** The hub generates an Ed25519 key pair once and stores
 the private key in `<hub dir>/sign.key` (PKCS#8 PEM, mode `0600`). Sessions that listed
@@ -286,14 +287,16 @@ TLS it is learned inside the pinned TLS connection; over plaintext it is trust-o
 A changed `hub_pub` is refused loudly until the user explicitly resets it (`bch -hub-key
 reset` or `bch -hub-key <base64>`).
 
-**Signed message headers.** Every live `msg` relayed in a `store=peers` channel carries a
-consecutive per-channel sequence number `seq` (starting at 1) and an Ed25519 signature
-`sig` (base64 standard encoding without padding, 64 raw bytes):
+**Signed headers (`msg` and `fileoffer`).** Every live `msg` or `fileoffer` relayed in a
+`store=peers` channel carries a consecutive per-channel sequence number `seq` (starting
+at 1) and an Ed25519 signature `sig` (base64 standard encoding without padding, 64 raw
+bytes):
 ```jsonc
 ← {"t":"msg","ch":"priv","id":42,"seq":7,"ts":1700000001234,"from":"ann","text":"…","sig":"<base64>"}
+← {"t":"fileoffer","ch":"priv","id":43,"seq":8,"ts":1700000002345,"from":"ann","device":"mac","fid":"a3b1…","name":"report.pdf","size":65536,"sha256":"<64 hex>","sig":"<base64>"}
 ```
 The signed input is a fixed-order, length-prefixed, big-endian byte sequence with domain
-separation:
+separation. Common prefix (fields 1–9):
 
 | offset / order | encoding | field |
 |---|---|---|
@@ -302,17 +305,32 @@ separation:
 | 3 | `u64be` | `seq` (must be > 0) |
 | 4 | `u64be` | `id` (must be > 0) |
 | 5 | `u64be` | `ts` (unix ms UTC, must be > 0) |
-| 6 | `u32be(len)` \|\| UTF-8 bytes | `t` (message kind, e.g. `"msg"`) |
+| 6 | `u32be(len)` \|\| UTF-8 bytes | `t` (`"msg"` or `"fileoffer"`) |
 | 7 | `u32be(len)` \|\| UTF-8 bytes | `from` (sender username) |
 | 8 | 1 byte (`0x01` if `bot:true`, else `0x00`) | `bot` flag |
 | 9 | `u32be` | `epoch` (e2e key epoch; `0` if not e2e) |
+
+Suffix for `t == "msg"`:
+
+| offset / order | encoding | field |
+|---|---|---|
 | 10 | 32 raw bytes | `SHA-256(UTF-8 bytes of text as relayed)` (ciphertext for e2e) |
 
-Reference test vectors (seed, public key, exact hex payload, signature):
-`code/testdata/peers-sig-vectors.json`.
+Suffix for `t == "fileoffer"`:
+
+| offset / order | encoding | field |
+|---|---|---|
+| 10 | `u32be(len)` \|\| UTF-8 bytes | `fid` (hub-assigned file id) |
+| 11 | `u32be(len)` \|\| UTF-8 bytes | `name` (ciphertext filename for e2e) |
+| 12 | `u64be` | `size` (wire byte length; ciphertext length for e2e) |
+| 13 | `u32be(len)` \|\| ASCII bytes | `sha256` (64 lowercase hex chars of wire bytes) |
+
+Reference test vectors for both `msg` and `fileoffer` (seed, public key, exact hex
+payload, signature): `code/testdata/peers-sig-vectors.json`.
 
 **Catch-up: `histreq`, `histdata`, `peerjoin`.** All three are relayed live and never
-persisted or replayed by the hub.
+persisted or replayed by the hub. Both `msg` and `fileoffer` frames are replayed through
+`histreq`/`histdata` and verified with the same hub signature check.
 ```jsonc
 → {"t":"histreq","ch":"priv","rid":"h1","after":5,"before":13}   // before is optional (0 = latest)
 ← {"t":"histreq","ch":"priv","rid":"h1","after":5,"before":13,"from_user":"ann","from_dev":"linux"}
@@ -340,19 +358,67 @@ persisted or replayed by the hub.
   `histreq.after` to at least `max(peer_del_base, J - 400)` (matching hub-storage
   `replayCap = 400`). The hub sends that floor in `synced.after`.
 - **Verification, ordering, gaps.** The receiver verifies `sig` (and `uid`, `seq`,
-  `SHA-256(text)`, expiry, and deletion lists) on every replayed message before showing or
-  archiving it. Tampered entries are dropped and reported once; duplicates are dropped by
-  `id`; messages are ordered by `seq`. When no online device holds a missing range, the
-  client reports `"N messages are not on any online device"` and retries automatically on
-  `peerjoin` / `join` (no client timer).
-- **Deletions and expiry.** The hub retains no bodies, only bounded per-channel metadata
-  in `state.json`: up to 2,000 recent headers `(id, seq, from, ts)` for `/del`, `/purge`
-  and `expire`, plus up to 2,000 deleted `(id, seq)` pairs and a `peer_del_base` watermark
-  (when deletions exceed 2,000 or messages expire, `peer_del_base` advances so evicted
-  entries can never be resurrected or treated as gaps). `deleted`, `purged`, and `expired`
-  carry `seq` / `seqs` alongside `id` / `ids`. The hub strips deleted and expired entries
-  from relayed `histdata`, and peers drop them from memory, rewrite them out of their
-  local `.bcha` files on deletion, and reject expired messages on receipt.
+  `SHA-256(text)` or `fid`/`name`/`size`/`sha256`, expiry, and deletion lists) on every
+  replayed entry before showing or archiving it. Tampered entries are dropped and reported
+  once; duplicates are dropped by `id`; entries are ordered by `seq`. When no online
+  device holds a missing range, the client reports `"N messages are not on any online
+  device"` and retries automatically on `peerjoin` / `join` (no client timer).
+- **Deletions and expiry.** The hub retains no bodies, filenames, or file bytes, only
+  bounded per-channel metadata in `state.json`: up to 2,000 recent headers `(id, seq,
+  from, ts)` (plus `(fid, size, sha256)` for `fileoffer`s) for `/del`, `/purge`, `expire`,
+  and stream verification, plus up to 2,000 deleted `(id, seq)` pairs and a `peer_del_base`
+  watermark (when deletions exceed 2,000 or messages expire, `peer_del_base` advances so
+  evicted entries can never be resurrected or treated as gaps). `deleted`, `purged`, and
+  `expired` carry `seq` / `seqs` alongside `id` / `ids`. The hub strips deleted and
+  expired entries from relayed `histdata` and immediately stops serving deleted/expired
+  file offers; peers drop them from memory, rewrite them out of their local `.bcha` files
+  on deletion, drop them from their serveable file table, and reject expired items on
+  receipt.
+
+**Peer-stored files: `fileoffer`, `filehave`, `filepull`, `filenack`, `PUT /pf/<tid>`.**
+None of `filehave`, `filepull`, or `filenack` is ever persisted or replayed; holder sets
+live in hub memory only.
+```jsonc
+// Offer a file (no bytes uploaded; sender keeps the file locally)
+→ {"t":"fileoffer","ch":"priv","rid":"fo1","name":"report.pdf","size":65536,"sha256":"<64 hex>","device":"mac","epoch":0}
+← {"t":"fileoffer","ch":"priv","id":43,"seq":8,"ts":…,"from":"ann","device":"mac","fid":"a3b1…","name":"report.pdf","size":65536,"sha256":"<64 hex>","sig":"<base64>"}
+← {"t":"res","rid":"fo1","ok":true,"ch":"priv","id":43,"seq":8,"fid":"a3b1…","size":65536,"sha256":"<64 hex>"}
+
+// Announce holding one or more live peer files (after a download, or on subscribe)
+→ {"t":"filehave","ch":"priv","fid":"a3b1…"}                  // or "fids":["a3b1…", …] (max 256 per frame)
+
+// Hub asks one online holder to stream a file to a waiting GET /f/<fid> receiver
+← {"t":"filepull","ch":"priv","fid":"a3b1…","rid":"<32-hex tid>","size":65536,"sha256":"<64 hex>"}
+→ {"t":"filenack","ch":"priv","fid":"a3b1…","rid":"<32-hex tid>"}  // holder declines; hub tries next holder immediately
+→ {"t":"filenack","ch":"priv","fid":"a3b1…","rid":"<32-hex tid>","code":"busy"}  // same, but it stays a holder
+```
+- **Offering.** `fileoffer` requires posting permission in the channel (`canOfferFile`),
+  checks mute, `max_file_mb`, and `upload_rate` (`code:"ratelimit"` returned immediately).
+  Non-members get `code:"nochan"` (identical to an unknown channel). The hub assigns `fid`,
+  signs and broadcasts the `fileoffer`, registers the offering session as an online holder,
+  and replies `res` to `rid`. In `e2e=on` channels, `name` is the encrypted filename,
+  `size` and `sha256` describe the AES-256-GCM ciphertext, and `epoch` (> 0) is required.
+- **Fetching and zero-disk piping.** The receiver requests `GET /f/<fid>` on the HTTP file
+  port (§5; optional `?device=<name>` so the hub prefers other online holders first).
+  Non-members, unknown ids, and deleted/expired offers all get the same `404 no such file`
+  bytes. When no online holder exists, members get `503 no online device holds this file`.
+  Otherwise the hub asks one online `peers`-capable holder at a time with `filepull`
+  (fresh 32-hex single-use token `rid`, 15 s hub-side timeout per holder). On `filenack`,
+  disconnect, wrong `Content-Length`, or timeout, the hub advances to the next holder.
+  When a holder sends `PUT /pf/<tid>` (with `Authorization`, exact `Content-Length`, and
+  `Expect: 100-continue`), the hub streams the bytes straight to the waiting `GET /f/<fid>`
+  connection in 32 KiB chunks — never writing to hub disk and never buffering the whole
+  file in memory. The hub computes SHA-256 on the fly and withholds the final byte until
+  the digest matches the hub-signed offer; on mismatch or truncation, the final byte is
+  never sent (forcing `Content-Length` short read on the receiver) and the bad holder is
+  dropped. The receiver also verifies `Content-Length` and `sha256` before saving (or
+  decrypting), and announces `filehave` after a good download.
+- **Bounds and client safety.** Hub holder tables are bounded (up to 2,000 files per
+  session; only live `PeerMeta` files tracked; cleared on unsubscribe/disconnect/delete).
+  Concurrent hub-piped streams are capped per user (`max_uploads`) and globally (64), and
+  fetches are rate-limited (`upload_rate`, HTTP 429 on excess). Clients never take a file
+  path from the hub and serve only files the user themselves sent or downloaded for that
+  channel (rediscovered on restart solely inside `<dir>/inbox/<ch>/` by size and SHA-256).
 
 ## 4. Clipboard sync
 
@@ -375,10 +441,15 @@ curl -T spec.pdf -H "Authorization: Bearer $S" -H "Expect: 100-continue" \
 # into an end-to-end channel: name and body are ciphertext the client sealed itself, and
 # &epoch=N says which key. The sealed name is base64 with every '/' written as '_'. The hub does not know or care; it is one more query parameter.
 #
-# into a store=peers channel: refused with HTTP 400 until peer file streaming lands (§3c).
+# into a store=peers channel: refused with HTTP 400 — use `fileoffer` and hub-piped streams (§3c).
 
-# download (you must be a member of a channel containing a message that references the file)
+# download (you must be a member of a channel containing a message/fileoffer that references the file)
+# for peer-stored files, optional ?device=NAME lets the hub prefer other online holders first
 curl -H "Authorization: Bearer $S" http://hub:7778/f/a3b1acb38b0c3398 -o spec.pdf
+
+# peer-stored file stream push: only in answer to a hub `filepull` token `rid` (§3c)
+curl -T spec.pdf -H "Authorization: Bearer $S" -H "Expect: 100-continue" \
+     "http://hub:7778/pf/<32-hex-tid>"
 
 # your account export, once, with the token from `cmd export` (§6.4)
 curl -H "Authorization: Bearer $S" http://hub:7778/export/<token> -o export.zip
@@ -396,14 +467,15 @@ its fingerprint instead of trusting a CA).
 |---|---|
 | 200 | ok |
 | 401 | no / bad credentials |
-| 400 | `/restore`: the body is not an export zip |
+| 400 | `/up` into a `store=peers` channel · `/pf/<tid>`: size or sha256 mismatch · `/restore`: the body is not an export zip |
 | 403 | you can't post here (read-only, muted) · `/restore`: not a server admin, or the user limit is reached |
-| 404 | `no such channel` (or not a member) · `no such file` (or not yours to see) · `no such export` (unknown, expired, used, or someone else's token) — identical on purpose |
-| 405 | wrong method (`/up` and `/restore` take PUT or POST) |
+| 404 | `no such channel` (or not a member) · `no such file` (or not yours to see, or deleted/expired) · `no such transfer` (unknown, expired, or someone else's `/pf/` token) · `no such export` (unknown, expired, used, or someone else's token) — identical on purpose |
+| 405 | wrong method (`/up` and `/restore` take PUT or POST; `/pf/<tid>` takes PUT) |
 | 409 | `/restore`: the username is taken |
 | 411 | `Content-Length` required |
 | 413 | file too large for this channel, or storage quota exceeded · `/restore`: zip over 4 × `max_file_mb` |
-| 429 | upload rate or concurrent-upload limit |
+| 429 | upload/download rate or concurrent-transfer limit |
+| 503 | peer-stored file: `no online device holds this file` (returned only to authorized members) |
 
 **Lengths are exact.** Every request with a body and every reply carries `Content-Length`.
 A body that ends before that many bytes is a failure, never a short file: the hub discards
@@ -726,7 +798,7 @@ history. The sender's username stays in `from`.
 
 | `t` | fields | meaning |
 |---|---|---|
-| `msg`, `file` | see §3, §5 | new content (`hist:true` when replayed) |
+| `msg`, `file`, `fileoffer` | see §3, §3c, §5 | new content (`hist:true` when replayed) |
 | `deleted` | `ch`, `id`, `seq`?, `by` | one message tombstoned (`seq` present on peer-stored channels) |
 | `purged` | `ch`, `ids`, `seqs`?, `by`? | bulk delete (`seqs` present on peer-stored channels) |
 | `expired` | `ch`, `ids`, `seqs`? | self-destruct sweep removed these |
@@ -745,7 +817,7 @@ history. The sender's username stays in `from`.
 | `err` with `code:"auth"`/`"banned"` (no `rid`) | | session revoked / banned mid-connection; the hub closes the socket |
 | `pong` | | reply to `{"t":"ping"}` |
 | `keyreq`, `keyshare` | see §3a | end-to-end key exchange; relayed live, never persisted |
-| `histreq`, `histdata`, `peerjoin` | see §3c | peer-storage catch-up; relayed live only to `peers`-capable members, never persisted |
+| `histreq`, `histdata`, `peerjoin`, `filepull` | see §3c | peer-storage catch-up and file transfer requests; relayed live only to `peers`-capable members, never persisted |
 | `typing` | `ch`, `from` | `from` is composing a message in `ch` (§3b); only to sessions with the `typing` cap, never persisted |
 | `prefs` | `text`, `args`? (`part`, `parts`) | another device of yours changed the account profile (§6.3); only to sessions with the `prefs` cap |
 

@@ -85,12 +85,16 @@ type Channel struct {
 }
 
 // PeerMsg is the minimum per-message metadata kept for a peer-stored channel so /del,
-// /purge and self-destruct expiry work without storing any message body on the hub.
+// /purge, self-destruct expiry, and peer file stream verification work without storing
+// any message body, filename, or file content on the hub.
 type PeerMsg struct {
 	ID   int64  `json:"id"`
 	Seq  int64  `json:"seq"`
 	From string `json:"from"`
 	TS   int64  `json:"ts"`
+	FID  string `json:"fid,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	Sha  string `json:"sha256,omitempty"`
 }
 
 // PeerDel records one deleted peer-stored message so peers cannot resurrect it and

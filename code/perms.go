@@ -54,11 +54,12 @@ const (
 	actTransfer             // hand ownership to someone else
 	actE2ERotate            // force a new channel key (e2e channels only)
 	actStore                // switch channel storage mode (hub <-> peers)
+	actFileFetch            // download / announce / serve a channel's files
 )
 
 // need is the minimum channel rank per action.
 var need = map[act]int{
-	actRead: rankReadonly, actMembers: rankReadonly,
+	actRead: rankReadonly, actMembers: rankReadonly, actFileFetch: rankReadonly,
 	actSend: rankMember, actDelOwn: rankMember,
 	actTopic: rankMod, actInvite: rankMod, actAdd: rankMod, actKick: rankMod, actBan: rankMod, actMute: rankMod, actDelAny: rankMod,
 	actRevokeAny: rankAdmin, actRole: rankAdmin, actSettings: rankAdmin,
@@ -101,6 +102,9 @@ func canSend(rank int, ch *Channel) bool {
 	}
 	return true
 }
+
+// canOfferFile says whether a rank in ch may offer a peer-stored file (same rules as posting).
+func canOfferFile(rank int, ch *Channel) bool { return canSend(rank, ch) }
 
 // ---- server level -----------------------------------------------------------
 

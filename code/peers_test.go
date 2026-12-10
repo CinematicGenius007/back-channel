@@ -1086,13 +1086,18 @@ func TestPeersTUIDisplay(t *testing.T) {
 
 type fakeClassicUI struct {
 	onStatus func(string)
+	onPrint  func(string)
 }
 
-func (f *fakeClassicUI) init()           {}
-func (f *fakeClassicUI) cleanup()        {}
-func (f *fakeClassicUI) clear()          {}
-func (f *fakeClassicUI) checkResize()    {}
-func (f *fakeClassicUI) print(string)    {}
+func (f *fakeClassicUI) init()        {}
+func (f *fakeClassicUI) cleanup()     {}
+func (f *fakeClassicUI) clear()       {}
+func (f *fakeClassicUI) checkResize() {}
+func (f *fakeClassicUI) print(s string) {
+	if f.onPrint != nil {
+		f.onPrint(s)
+	}
+}
 func (f *fakeClassicUI) redraw([]string) {}
 func (f *fakeClassicUI) setBar(string)   {}
 func (f *fakeClassicUI) setStatus(s string) {

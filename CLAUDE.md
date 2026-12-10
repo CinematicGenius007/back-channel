@@ -135,6 +135,21 @@ gap reporting and event-driven retry, bounded hub metadata for `/del`/`/purge`/`
 and `JoinedSeq - replayCap` replay floor, and file uploads refused (HTTP 400) until 5.5b.
 See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, and PLAN.md §15 ("5.5a built").
 
+**Phase 5.5b, built (Go hub and Go client, peer files).** In `store=peers` channels,
+sending a file posts a hub-signed `fileoffer` (`fid`, `name`, `size`, `sha256`, `epoch`)
+instead of uploading (`PUT /up` remains HTTP 400). `fileoffer` replays via
+`histreq`/`histdata` and honours `/del`, `/purge`, and `expire`. Fetching `GET /f/<fid>`
+probes one online holder at a time (`filepull` / `filenack` / `PUT /pf/<tid>`, 15 s hub
+timeout, zero client timers) and pipes bytes directly to the receiver in 32 KiB chunks
+with zero hub disk writes and zero whole-file buffering, verifying size and SHA-256 on
+the fly via final-byte withholding. Receivers verify size/SHA-256 and announce `filehave`.
+Non-members get byte-identical `404 no such file`; members get `503 no online device holds
+this file` when no holder is online. `e2e=on store=peers` streams ciphertext only (holders
+re-seal with the offer's 12-byte GCM nonce and check SHA-256 before transmitting). Clients
+serve only files this user sent or downloaded for that channel (rediscovered on restart
+solely inside `inbox/<ch>/`). See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, ENCRYPTION.md §6,
+and PLAN.md §15 ("5.5b built").
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
@@ -183,17 +198,21 @@ See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, and PLAN.md §15 ("5.5a built").
 - **No idle work in the app TUI.** It redraws only on input, a hub frame, a resize or the
   existing 2 s tick, and writes only rows that changed. No animation timers — the client's
   zero-CPU idle matters more than motion.
-- **`clip`, `keyreq`, `keyshare`, `histreq`, `histdata` and `peerjoin` frames are never
-  persisted or replayed.** `clip` goes only to the same user's other sessions; `keyshare`
-  goes only to the one (user, device) it names; `keyreq` broadcasts to a channel's other
-  current subscribers; `histreq` is relayed to one online `peers`-capable member at a time
-  and `histdata` goes only to the one requester with an outstanding request (unsolicited
+- **`clip`, `keyreq`, `keyshare`, `histreq`, `histdata`, `peerjoin`, `filehave`,
+  `filepull`, and `filenack` frames are never persisted or replayed.** `clip` goes only
+  to the same user's other sessions; `keyshare` goes only to the one (user, device) it
+  names; `keyreq` broadcasts to a channel's other current subscribers; `histreq` is
+  relayed to one online `peers`-capable member at a time and `histdata` goes only to the
+  one requester with an outstanding request; `filehave`/`filenack` update in-memory holder
+  and pull state only, and `filepull` goes to one online holder at a time (unsolicited
   and non-member frames are silent no-ops).
-- **Peer-stored (`store=peers`) channel message bodies are never written to hub disk** —
-  not `messages.jsonl`, `state.json`, `audit.jsonl`, or any other file. Only `sign.key`
-  (0600), `seq`, `next_msg`, and bounded header/deletion metadata live on the hub. Until
-  peer file streaming lands (5.5b), uploads to `store=peers` channels are refused (HTTP
-  400). The default channel cannot be `store=peers` while `guest_access` is on.
+- **Peer-stored (`store=peers`) channel message bodies, file names, and file bytes are
+  never written to hub disk** — not `messages.jsonl`, `files/`, `state.json`,
+  `audit.jsonl`, or any other file. Only `sign.key` (0600), `seq`, `next_msg`, and bounded
+  header/deletion metadata (`id`, `seq`, `from`, `ts`, plus `fid`, `size`, `sha256` for
+  file offers) live on the hub. `PUT /up` to `store=peers` channels is refused (HTTP 400);
+  peer files use `fileoffer` and zero-disk hub-piped `GET /f/<fid>` ↔ `PUT /pf/<tid>`
+  streams. The default channel cannot be `store=peers` while `guest_access` is on.
 - **`typing` frames are never persisted or replayed**, and are never sent from a timer:
   only key handling sends them, so an idle client sends nothing.
 - **DM rank comes first in `rankIn`.** Its two members are `member` (their one extra
@@ -259,7 +278,7 @@ See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, and PLAN.md §15 ("5.5a built").
 | `ws.go` | minimal RFC 6455 client; a `wsConn` is a `net.Conn` carrying binary messages |
 | `e2e.go` | the crypto primitives: X25519 device keys, AES-256-GCM seal/open, key wrap/unwrap, fingerprints — stateless, hub- and client-agnostic |
 | `e2e_client.go` | client-side orchestration: device key persistence, `chanKey`/`storeChanKey`, `maybeRequestKey`, `onKeyReq`/`onKeyShare`, encrypt-for-send, rotate/reshare, `/e2e` and `/verify` command bodies |
-| `peers.go`, `peers_client.go` | peer storage (5.5a): hub Ed25519 `sign.key`, canonical message-header signing/verification, bounded deletion/expiry metadata, single-peer `histreq`/`histdata` coordinator; client signing-key pinning, catch-up, gap reporting, and serving from archive/memory |
+| `peers.go`, `peers_client.go`, `peers_files.go`, `peers_files_client.go` | peer storage (5.5a/5.5b): hub Ed25519 `sign.key`, canonical `msg`/`fileoffer` signing/verification, bounded deletion/expiry metadata, single-peer `histreq`/`histdata` coordinator, and zero-disk hub-piped peer file streaming (`fileoffer`/`filehave`/`filepull`/`filenack`/`PUT /pf/<tid>`); client signing-key pinning, catch-up, gap reporting, inbox discovery, and safe local file serving |
 | `client.go` | flags/config, pre-TUI login, connect loop, events, per-channel state (`chanState` carries `e2e`/`epoch`/`pendingEnc` alongside the self-destruct `expire`), `renderMsg` (decrypts when needed, used both live and to flush held-back e2e messages) |
 | `client_cmds.go` | slash commands, password prompts, `/admin …`, `/e2e`/`/verify` dispatch, kick/ban wired to `afterModeration` |
 | `clipboard.go`, `clipboard_windows.go`, `clipboard_other.go` | clipboard sync loop; native Win32 vs pbpaste/xclip |

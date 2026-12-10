@@ -34,10 +34,10 @@ func (c *client) maybeNotify(ch *chanState, m Msg, text string, mention, mine bo
 	switch {
 	case ch.e2e:
 		body = "new encrypted message"
-		if m.T == "file" {
+		if isFileMsg(m.T) {
 			body = "new encrypted file"
 		}
-	case m.T == "file":
+	case isFileMsg(m.T):
 		body = "📎 " + m.Name
 	}
 	if mention {

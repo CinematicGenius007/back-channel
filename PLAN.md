@@ -1013,6 +1013,42 @@ is reported when no online device has the missing range.
   preserving local search and `/export`. Devices with archiving off serve up to 500 recent
   wire-signed messages from memory.
 
+**5.5b built (Go hub and Go client, peer files).** Differences from §8:
+- Sending a file in a `store=peers` channel sends a `fileoffer` frame instead of `PUT /up`
+  (which still returns HTTP 400 and writes nothing to `files/`). The hub assigns `fid`,
+  `id`, `seq`, and signs the canonical payload (`bch-msg-sig-v1\x00`, extended for
+  `t=="fileoffer"` to bind `fid`, `name`, `size`, and `sha256` without changing any `msg`
+  vector in `code/testdata/peers-sig-vectors.json`). `fileoffer` is replayed through
+  `histreq`/`histdata` and covered by `/del`, `/purge`, and `expire`. One-shot `bch send`
+  refuses files in `store=peers` channels because it exits immediately and cannot stay
+  online to serve them.
+- Instead of broadcasting a fetch request to every holder at once ("first one that answers
+  streams"), the hub coordinates `GET /f/<fid>` one online holder at a time via `filepull`
+  with a single-use 32-hex transfer token (`PUT /pf/<tid>`), a 15 s hub-side timeout per
+  holder, and immediate failover on `filenack`, disconnect, or `Content-Length` mismatch
+  (zero client timers). Non-members get the same `404 no such file` bytes as an unknown
+  id; authorized members get `503 no online device holds this file` when no holder is
+  online.
+- To check SHA-256 while piping in 32 KiB chunks with zero hub disk writes and zero
+  whole-file buffering, the hub withholds only the final byte of the `Content-Length`
+  response until the digest matches the signed offer; on mismatch or truncation, the final
+  byte is never sent (forcing `io.ErrUnexpectedEOF` on the receiver) and the bad holder is
+  evicted. Receivers also verify `Content-Length` and `sha256` before claiming `.part`
+  files and announce `filehave` after a good download.
+- Hub holder tables live in memory only (bounded to 2,000 files per session and live
+  `PeerMeta` entries); concurrent hub-piped streams are capped per user (`max_uploads`)
+  and globally (64), and fetches are rate-limited (`upload_rate`). `quota_mb` applies only
+  to hub-stored bytes, not peer files.
+- Clients never read paths supplied by the hub: they serve only files the user sent or
+  downloaded for that channel, rediscovered after restart strictly inside
+  `<dir>/inbox/<ch>/` by matching size and SHA-256 against archived `fileoffer`s. In
+  `e2e=on store=peers` channels, only AES-256-GCM ciphertext traverses the hub: holders
+  keep the offer's 12-byte GCM nonce (in memory and in archive `index.json` when archiving
+  is on, plus `wire_name` in `.bcha` for `histdata` replay), re-seal the local plaintext,
+  and verify ciphertext `size` and `sha256` before streaming.
+- Still not in 5.5b: `keybackup`, the Rust client, and switching the DM default to
+  `store=peers`.
+
 **Phase 5.6: replies and Android (optional).**
 `re` field and its display; Tauri Android build in CI, attached to releases from 5.7 on.
 

@@ -27,6 +27,7 @@ func TestPermissionMatrix(t *testing.T) {
 		actDelete:    {false, false, false, false, true, true, true},
 		actTransfer:  {false, false, false, false, true, true, true},
 		actStore:     {false, false, false, false, true, true, true},
+		actFileFetch: {true, true, true, true, true, true, true},
 	}
 	for a, row := range table {
 		for i, r := range ranks {
@@ -37,6 +38,9 @@ func TestPermissionMatrix(t *testing.T) {
 	}
 	if can(rankNone, actRead) {
 		t.Error("non-members must not read")
+	}
+	if can(rankNone, actFileFetch) {
+		t.Error("non-members must not fetch files")
 	}
 }
 
@@ -65,14 +69,17 @@ func TestCanTarget(t *testing.T) {
 
 func TestCanSendReadonlyChannel(t *testing.T) {
 	ro := &Channel{Readonly: true}
-	if canSend(rankMember, ro) {
-		t.Error("members must not post in a read-only channel")
+	if canSend(rankMember, ro) || canOfferFile(rankMember, ro) {
+		t.Error("members must not post or offer files in a read-only channel")
 	}
-	if !canSend(rankMod, ro) {
-		t.Error("mods must post in a read-only channel")
+	if !canSend(rankMod, ro) || !canOfferFile(rankMod, ro) {
+		t.Error("mods must post and offer files in a read-only channel")
 	}
-	if canSend(rankReadonly, &Channel{}) {
-		t.Error("readonly role must not post")
+	if canSend(rankReadonly, &Channel{}) || canOfferFile(rankReadonly, &Channel{}) {
+		t.Error("readonly role must not post or offer files")
+	}
+	if !canOfferFile(rankMember, &Channel{}) || canOfferFile(rankNone, &Channel{}) {
+		t.Error("canOfferFile member/none check failed")
 	}
 }
 
@@ -132,12 +139,15 @@ func TestDMRanks(t *testing.T) {
 		t.Errorf("admin listed in a dm: rank %d, want member", r)
 	}
 	delete(dm.Members, 2)
-	// a DM member can read, send and delete their own messages, and nothing else
-	allowed := map[act]bool{actRead: true, actMembers: true, actSend: true, actDelOwn: true}
-	for _, a := range []act{actRead, actMembers, actSend, actDelOwn, actTopic, actInvite, actAdd, actKick, actBan,
+	// a DM member can read, fetch files, send and delete their own messages, and nothing else
+	allowed := map[act]bool{actRead: true, actMembers: true, actFileFetch: true, actSend: true, actDelOwn: true}
+	for _, a := range []act{actRead, actMembers, actFileFetch, actSend, actDelOwn, actTopic, actInvite, actAdd, actKick, actBan,
 		actMute, actDelAny, actRevokeAny, actRole, actSettings, actE2ERotate, actPurge, actDelete, actTransfer, actStore} {
 		if got := can(h.rankIn(ann, dm), a); got != allowed[a] {
 			t.Errorf("dm member can(act %d) = %v, want %v", a, got, allowed[a])
+		}
+		if can(h.rankIn(owner, dm), a) || can(h.rankIn(admin, dm), a) {
+			t.Errorf("server staff must have no rights on DM for act %d", a)
 		}
 	}
 	// key rotation is the one exception: either member, nobody else

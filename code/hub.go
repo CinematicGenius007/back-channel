@@ -75,12 +75,18 @@ type hub struct {
 	public    bool            // started with -public
 	ipv6Addrs func() []net.IP // global IPv6 addresses; nil unless the hub listens on IPv6
 
-	// peer storage (peers.go): hub signing key + in-flight histreq coordination
-	signPriv ed25519.PrivateKey
-	signPub  ed25519.PublicKey
-	peerReqs map[peerReqKey]*peerHistReq
-	peerReqN int64
-	peerWait map[peerReqKey]Msg // newest rate-limited histreq per (session, channel)
+	// peer storage (peers.go, peers_files.go): hub signing key + in-flight histreq/file coordination
+	signPriv         ed25519.PrivateKey
+	signPub          ed25519.PublicKey
+	peerReqs         map[peerReqKey]*peerHistReq
+	peerReqN         int64
+	peerWait         map[peerReqKey]Msg // newest rate-limited histreq per (session, channel)
+	peerFiles        map[string]*peerFileEntry
+	peerHolders      map[string]map[*session]struct{} // fid → online holder sessions (memory only)
+	peerPulls        map[string]*peerFilePull         // transfer token → in-flight pull
+	peerPullN        int64
+	peerStreamsUser  map[int64]int // user id → concurrent hub-piped peer file transfers
+	peerStreamsTotal int
 
 	// transport / limits
 	tlsCfg    *tls.Config
@@ -94,21 +100,22 @@ type hub struct {
 }
 
 type session struct {
-	h        *hub
-	conn     net.Conn
-	out      chan []byte
-	ip       string
-	user     *User // never nil; guests get a transient User{Role:"guest"}
-	guest    bool
-	v        int
-	device   string
-	sessHash string
-	subs     map[int64]bool
-	caps     []string        // capabilities the client listed in hello (v3); nil for v1/v2 clients
-	drop     sync.Once       // closes conn once when the client cannot keep up
-	typed    map[int64]int64 // channel id → when this session's last typing frame was relayed (unix ms)
-	prefsIn  partBuf         // a `prefs set` arriving in parts; touched only by this session's reader
-	closed   bool            // set under h.mu when the session is torn down
+	h         *hub
+	conn      net.Conn
+	out       chan []byte
+	ip        string
+	user      *User // never nil; guests get a transient User{Role:"guest"}
+	guest     bool
+	v         int
+	device    string
+	sessHash  string
+	subs      map[int64]bool
+	caps      []string         // capabilities the client listed in hello (v3); nil for v1/v2 clients
+	drop      sync.Once        // closes conn once when the client cannot keep up
+	typed     map[int64]int64  // channel id → when this session's last typing frame was relayed (unix ms)
+	prefsIn   partBuf          // a `prefs set` arriving in parts; touched only by this session's reader
+	peerFiles map[string]int64 // fid → channel id held by this session (memory only; guarded by h.mu)
+	closed    bool             // set under h.mu when the session is torn down
 }
 
 func newHub(dir string, keep, port int) *hub {
@@ -117,9 +124,13 @@ func newHub(dir string, keep, port int) *hub {
 		hashes: map[string]string{}, uploading: map[int64]int{}, sessions: map[*session]struct{}{},
 		exports: map[string]*exportTicket{}, exporting: map[int64]bool{},
 		presence: map[int64]map[int64]int{}, rateHits: map[string][]int64{},
-		peerReqs: map[peerReqKey]*peerHistReq{},
-		peerWait: map[peerReqKey]Msg{},
-		msgLim:   newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
+		peerReqs:        map[peerReqKey]*peerHistReq{},
+		peerWait:        map[peerReqKey]Msg{},
+		peerFiles:       map[string]*peerFileEntry{},
+		peerHolders:     map[string]map[*session]struct{}{},
+		peerPulls:       map[string]*peerFilePull{},
+		peerStreamsUser: map[int64]int{},
+		msgLim:          newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
 		loginLim: newLimiter(0.083, 5), inviteLim: newLimiter(0.003, 10)}
 }
 
@@ -620,6 +631,12 @@ func (h *hub) handleConn(conn net.Conn) {
 			h.handleHistReq(s, m)
 		case "histdata":
 			h.handleHistData(s, m, len(sc.Bytes()))
+		case "fileoffer":
+			h.handleFileOffer(s, m)
+		case "filehave":
+			h.handleFileHave(s, m)
+		case "filenack":
+			h.handleFileNack(s, m)
 		case "typing":
 			h.handleTyping(s, m)
 		case "who":
@@ -1139,7 +1156,7 @@ func (h *hub) post(ch *Channel, m Msg) Msg {
 
 // markBotSender annotates a delivery copy using the current account flag.
 func (h *hub) markBotSender(m Msg) Msg {
-	if m.T == "msg" || m.T == "file" {
+	if m.T == "msg" || isFileMsg(m.T) {
 		u := h.userByName(m.From)
 		m.Bot = u != nil && u.Bot
 	}
@@ -1403,4 +1420,5 @@ func (h *hub) indexFiles() {
 			}
 		}
 	}
+	h.indexPeerFiles()
 }

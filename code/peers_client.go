@@ -111,13 +111,18 @@ func (ch *chanState) peerRecord(m Msg) {
 	if m.Seq > ch.peerSeq {
 		ch.peerSeq = m.Seq
 	}
-	if m.T == "msg" && m.Sig != "" {
+	if (m.T == "msg" || m.T == "fileoffer") && m.Sig != "" {
 		if ch.peerMem == nil {
 			ch.peerMem = map[int64]Msg{}
 		}
 		wire := Msg{
-			T: "msg", Ch: ch.name, ID: m.ID, Seq: m.Seq, TS: m.TS,
-			From: m.From, Bot: m.Bot, Epoch: m.Epoch, Text: m.Text, Sig: m.Sig,
+			T: m.T, Ch: ch.name, ID: m.ID, Seq: m.Seq, TS: m.TS,
+			From: m.From, Bot: m.Bot, Epoch: m.Epoch, Sig: m.Sig,
+		}
+		if m.T == "msg" {
+			wire.Text = m.Text
+		} else {
+			wire.FID, wire.Name, wire.Size, wire.Sha = m.FID, m.Name, m.Size, m.Sha
 		}
 		ch.peerMem[m.Seq] = wire
 		if len(ch.peerMem) > peerMemCap {
@@ -271,6 +276,7 @@ func (c *client) onPeerSynced(ch *chanState, m Msg) {
 	ch.peerReqRID = ""
 	ch.peerAdvanceContig()
 	c.pumpPeerHist(ch)
+	c.announcePeerFiles(ch)
 }
 
 // pumpPeerHist sends the next histreq for the first unqueried missing seq range, or
@@ -310,9 +316,9 @@ func (c *client) onPeerJoin(ch *chanState) {
 	c.pumpPeerHist(ch)
 }
 
-// verifyLivePeerMsg checks the hub signature on a live message in a peers channel.
+// verifyLivePeerMsg checks the hub signature on a live message or fileoffer in a peers channel.
 func (c *client) verifyLivePeerMsg(ch *chanState, m Msg) bool {
-	if !ch.isPeers() || m.T != "msg" || m.Seq <= 0 {
+	if !ch.isPeers() || (m.T != "msg" && m.T != "fileoffer") || m.Seq <= 0 {
 		return true
 	}
 	pub := c.getHubSignPub()
@@ -360,7 +366,7 @@ func (c *client) onHistData(m Msg) {
 	accepted := 0
 	tampered := false
 	for _, x := range msgs {
-		if x.T != "msg" || x.Seq <= reqAfter || (reqBefore > 0 && x.Seq >= reqBefore) || x.Seq <= ch.peerFloor {
+		if (x.T != "msg" && x.T != "fileoffer") || x.Seq <= reqAfter || (reqBefore > 0 && x.Seq >= reqBefore) || x.Seq <= ch.peerFloor {
 			continue
 		}
 		if ch.peerDeadSeq[x.Seq] || ch.peerDeadID[x.ID] {
@@ -445,6 +451,21 @@ func (c *client) onHistReq(m Msg) {
 				cut = expireCut
 			}
 			for _, x := range s.peerRange(ch.name, m.After, m.Before, cut, ch.peerDeadID, ch.peerDeadSeq) {
+				if x.T == "fileoffer" {
+					if ch.e2e && x.WireName == "" {
+						continue // only the plaintext name is on record: never send that through the hub
+					}
+					wireName := x.Name
+					if x.WireName != "" {
+						wireName = x.WireName
+					}
+					bySeq[x.Seq] = Msg{
+						T: "fileoffer", ID: x.ID, Seq: x.Seq, TS: x.TS,
+						From: x.From, Bot: x.Bot, Epoch: x.Epoch,
+						FID: x.FID, Name: wireName, Size: x.Size, Sha: x.Sha, Sig: x.Sig,
+					}
+					continue
+				}
 				if ch.e2e && x.WireText == "" {
 					continue // only the plaintext is on record: never send that through the hub
 				}
@@ -467,10 +488,16 @@ func (c *client) onHistReq(m Msg) {
 			continue
 		}
 		if _, exists := bySeq[seq]; !exists {
-			bySeq[seq] = Msg{
-				T: "msg", ID: x.ID, Seq: x.Seq, TS: x.TS,
-				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: x.Text, Sig: x.Sig,
+			wire := Msg{
+				T: x.T, ID: x.ID, Seq: x.Seq, TS: x.TS,
+				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Sig: x.Sig,
 			}
+			if x.T == "fileoffer" {
+				wire.FID, wire.Name, wire.Size, wire.Sha = x.FID, x.Name, x.Size, x.Sha
+			} else {
+				wire.Text = x.Text
+			}
+			bySeq[seq] = wire
 		}
 	}
 

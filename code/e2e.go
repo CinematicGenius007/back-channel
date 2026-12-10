@@ -133,6 +133,18 @@ func decryptName(key []byte, ch string, epoch int, payload string) (string, erro
 // single seal is used rather than a chunked stream cipher — simpler and still correct,
 // at the cost of holding the whole file in memory on both ends. See ENCRYPTION.md.
 func encryptFile(key []byte, ch string, epoch int, plaintext []byte) ([]byte, error) {
+	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return encryptFileWithNonce(key, ch, epoch, nonce, plaintext)
+}
+
+// encryptFileWithNonce seals plaintext under an explicit 12-byte nonce so a peer-stored
+// e2e file holder can reproduce the exact signed ciphertext without storing a second
+// copy of the file on disk. Callers must verify SHA-256 against the hub-signed offer
+// before transmitting so a modified local file is never sent under a reused nonce.
+func encryptFileWithNonce(key []byte, ch string, epoch int, nonce, plaintext []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -141,11 +153,12 @@ func encryptFile(key []byte, ch string, epoch int, plaintext []byte) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
+	if len(nonce) != gcm.NonceSize() {
+		return nil, fmt.Errorf("nonce must be %d bytes, got %d", gcm.NonceSize(), len(nonce))
 	}
-	return gcm.Seal(nonce, nonce, plaintext, aad(ch, epoch)), nil
+	dst := make([]byte, len(nonce), len(nonce)+len(plaintext)+gcm.Overhead())
+	copy(dst, nonce)
+	return gcm.Seal(dst, nonce, plaintext, aad(ch, epoch)), nil
 }
 
 func decryptFile(key []byte, ch string, epoch int, ciphertext []byte) ([]byte, error) {

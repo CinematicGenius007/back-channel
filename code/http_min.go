@@ -200,6 +200,8 @@ func statusText(c int) string {
 		return "Payload Too Large"
 	case 429:
 		return "Too Many Requests"
+	case 503:
+		return "Service Unavailable"
 	}
 	return "Internal Server Error"
 }

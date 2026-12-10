@@ -67,12 +67,13 @@ type archStore struct {
 
 // archChan is one channel's index.json plus what has been loaded lazily.
 type archChan struct {
-	Name   string                `json:"name"`
-	Kind   string                `json:"kind,omitempty"`
-	E2E    bool                  `json:"e2e,omitempty"`
-	UID    string                `json:"uid,omitempty"` // ChanInfo.uid of the channel these records belong to
-	LastID int64                 `json:"last_id"`
-	Months map[string]*archMonth `json:"months"`
+	Name       string                `json:"name"`
+	Kind       string                `json:"kind,omitempty"`
+	E2E        bool                  `json:"e2e,omitempty"`
+	UID        string                `json:"uid,omitempty"` // ChanInfo.uid of the channel these records belong to
+	LastID     int64                 `json:"last_id"`
+	Months     map[string]*archMonth `json:"months"`
+	FileNonces map[string]string     `json:"file_nonces,omitempty"` // e2e peers: fid → base64 12-byte GCM nonce (no content)
 
 	dir  string
 	ids  map[string]map[int64]bool // month → ids in that file (loaded when needed)
@@ -738,7 +739,7 @@ func (s *archStore) peerSeqs(name string, cutoff int64) map[int64]bool {
 	return out
 }
 
-// peerRange returns live signed messages of channel name with seq > after and
+// peerRange returns live signed messages and file offers of channel name with seq > after and
 // (before == 0 || seq < before), skipping dead/expired records, ordered ascending by seq.
 func (s *archStore) peerRange(name string, after, before, cutoff int64, deadID, deadSeq map[int64]bool) []Msg {
 	s.mu.Lock()
@@ -753,7 +754,7 @@ func (s *archStore) peerRange(name string, after, before, cutoff int64, deadID, 
 	for i := len(mos) - 1; i >= 0; i-- {
 		msgs, _, _ := s.readRecords(ac.Name, filepath.Join(ac.dir, mos[i]+".bcha"))
 		for _, m := range msgs {
-			if m.T != "msg" || m.Seq <= after || (before > 0 && m.Seq >= before) || m.Sig == "" {
+			if (m.T != "msg" && m.T != "fileoffer") || m.Seq <= after || (before > 0 && m.Seq >= before) || m.Sig == "" {
 				continue
 			}
 			if dead[m.ID] || deadID[m.ID] || deadSeq[m.Seq] || (cutoff > 0 && m.TS < cutoff) {
@@ -764,6 +765,92 @@ func (s *archStore) peerRange(name string, after, before, cutoff int64, deadID, 
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	return out
+}
+
+// peerFileOffers returns live archived fileoffers for channel name (newest first, capped at peerMetaCap)
+// so a restarted client can rediscover downloaded copies in its inbox directory.
+func (s *archStore) peerFileOffers(name string, cutoff int64) []Msg {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil {
+		return nil
+	}
+	dead := s.deadIDs(ac)
+	var out []Msg
+	for _, mo := range ac.monthsDesc() {
+		msgs, _, _ := s.readRecords(ac.Name, filepath.Join(ac.dir, mo+".bcha"))
+		for i := len(msgs) - 1; i >= 0; i-- {
+			m := msgs[i]
+			if m.T != "fileoffer" || m.FID == "" || dead[m.ID] || (cutoff > 0 && m.TS < cutoff) {
+				continue
+			}
+			out = append(out, m)
+			if len(out) >= peerMetaCap {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func (s *archStore) setFileNonce(name, fid string, nonce []byte) {
+	if fid == "" || len(nonce) != 12 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil {
+		return
+	}
+	if ac.FileNonces == nil {
+		ac.FileNonces = map[string]string{}
+	}
+	if _, exists := ac.FileNonces[fid]; !exists && len(ac.FileNonces) >= peerMetaCap {
+		return
+	}
+	ac.FileNonces[fid] = encodeKey(nonce)
+	s.saveIndex(ac)
+}
+
+func (s *archStore) fileNonce(name, fid string) []byte {
+	if fid == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil || ac.FileNonces == nil {
+		return nil
+	}
+	raw, err := decodeKey(ac.FileNonces[fid])
+	if err != nil || len(raw) != 12 {
+		return nil
+	}
+	return raw
+}
+
+func (s *archStore) dropFileNonces(name string, fids []string) {
+	if len(fids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil || len(ac.FileNonces) == 0 {
+		return
+	}
+	changed := false
+	for _, fid := range fids {
+		if _, ok := ac.FileNonces[fid]; ok {
+			delete(ac.FileNonces, fid)
+			changed = true
+		}
+	}
+	if changed {
+		s.saveIndex(ac)
+	}
 }
 
 type archHit struct {
@@ -785,7 +872,7 @@ func (s *archStore) search(text string, limit int, cutoff func(ch string) (int64
 		msgs, _ := s.all(ci.Name, cut)
 		for _, m := range msgs {
 			body := m.Text
-			if m.T == "file" {
+			if isFileMsg(m.T) {
 				body = m.Name
 			}
 			if strings.Contains(strings.ToLower(body), q) {
@@ -811,6 +898,7 @@ func writeExport(w io.Writer, label, format string, msgs []Msg) error {
 		enc := json.NewEncoder(w)
 		for _, m := range msgs {
 			m.WireText = ""
+			m.WireName = ""
 			if err := enc.Encode(m); err != nil {
 				return err
 			}
@@ -823,7 +911,7 @@ func writeExport(w io.Writer, label, format string, msgs []Msg) error {
 	for _, m := range msgs {
 		t := time.UnixMilli(m.TS).Format("2006-01-02 15:04")
 		body := m.Text
-		if m.T == "file" {
+		if isFileMsg(m.T) {
 			body = fmt.Sprintf("[file] %s (%s)", m.Name, humanSize(m.Size))
 		}
 		body = strings.ReplaceAll(body, "\n", "\n  ")

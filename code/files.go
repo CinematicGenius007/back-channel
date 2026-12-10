@@ -130,6 +130,9 @@ func (h *hub) handleHTTP(conn net.Conn) {
 	case req.path == "/up":
 		h.upload(conn, req, s)
 
+	case strings.HasPrefix(req.path, "/pf/"):
+		h.servePeerPush(conn, req, s, strings.TrimPrefix(req.path, "/pf/"))
+
 	case strings.HasPrefix(req.path, "/export/"):
 		h.serveExport(conn, u, guest, strings.TrimPrefix(req.path, "/export/"))
 
@@ -140,17 +143,23 @@ func (h *hub) handleHTTP(conn net.Conn) {
 		fid := sanitizeName(strings.TrimPrefix(req.path, "/f/"))
 		h.mu.Lock()
 		// You need to be able to read a channel that references the file. Server admins
-		// read every channel (rankIn) and may also fetch unreferenced files; they have no
-		// rank in a DM, so a file that is only in DMs is for its two members alone.
+		// read every channel (rankIn) and may also fetch unreferenced hub-stored files;
+		// they have no rank in a DM, so a file that is only in DMs is for its two members alone.
 		refs := h.fileRefs[fid]
-		allowed := srvRank(u) >= srvAdmin && len(refs) == 0
+		isHubFile := h.st.Files[fid] != nil || len(refs) > 0
+		isPeerFile := h.peerFiles[fid] != nil
+		allowed := srvRank(u) >= srvAdmin && len(refs) == 0 && isHubFile
 		for cid := range refs {
-			if ch := h.st.Channels[cid]; ch != nil && h.rankIn(u, ch) >= rankReadonly {
+			if ch := h.st.Channels[cid]; ch != nil && can(h.rankIn(u, ch), actFileFetch) {
 				allowed = true
 				break
 			}
 		}
 		h.mu.Unlock()
+		if !isHubFile && isPeerFile {
+			h.servePeerGet(conn, req, s, fid)
+			return
+		}
 		matches, _ := filepath.Glob(filepath.Join(h.dir, "files", fid+"_*"))
 		if !allowed || len(matches) == 0 { // identical answer for "no such file" and "not yours to see"
 			writeText(conn, 404, "no such file\n")
@@ -196,7 +205,7 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 	}
 	if ch.isPeers() {
 		h.mu.Unlock()
-		writeText(conn, 400, "file uploads are not supported in peer-stored channels yet\n")
+		writeText(conn, 400, "peer-stored channels use fileoffer, not HTTP /up\n")
 		return
 	}
 	rank := h.rankIn(u, ch)

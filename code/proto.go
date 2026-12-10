@@ -16,11 +16,12 @@ const (
 
 // Msg is the single wire type. One JSON object per line.
 type Msg struct {
-	extAction func()
-	ExtPolicy string   `json:"ext_policy,omitempty"`
-	T         string   `json:"t"` // frame type, see PROTOCOL.md
-	Bot       bool     `json:"bot,omitempty"`
-	BotUsers  []string `json:"bot_users,omitempty"`
+	extAction  func()
+	localNonce []byte   // client-internal only: AES-GCM nonce of a downloaded e2e peer file
+	ExtPolicy  string   `json:"ext_policy,omitempty"`
+	T          string   `json:"t"` // frame type, see PROTOCOL.md
+	Bot        bool     `json:"bot,omitempty"`
+	BotUsers   []string `json:"bot_users,omitempty"`
 
 	// envelope
 	V   int    `json:"v,omitempty"`   // hello/ok: protocol version (absent = v1)
@@ -29,21 +30,23 @@ type Msg struct {
 	CID int64  `json:"cid,omitempty"` // channel id (hub log only; clients ignore)
 
 	// messages / files
-	ID       int64   `json:"id,omitempty"`        // hub-assigned, monotonic across all channels
-	Seq      int64   `json:"seq,omitempty"`       // peers: per-channel consecutive sequence number (msg, deleted, synced)
-	TS       int64   `json:"ts,omitempty"`        // unix millis, UTC
-	From     string  `json:"from,omitempty"`      // sender (username, guest nick, or device for clip)
-	By       string  `json:"by,omitempty"`        // moderator who did it (deleted/kicked/banned/...)
-	Text     string  `json:"text,omitempty"`      // body, reason, or status text
-	WireText string  `json:"wire_text,omitempty"` // local archive only: original ciphertext for e2e peers replay; never sent on wire
-	Name     string  `json:"name,omitempty"`      // file name; cmd name; v1 hello nick
-	Size     int64   `json:"size,omitempty"`
-	FID      string  `json:"fid,omitempty"`
-	Sha      string  `json:"sha256,omitempty"`
-	Hist     bool    `json:"hist,omitempty"` // replayed from history
-	IDs      []int64 `json:"ids,omitempty"`  // purged/expired: message ids removed
-	Seqs     []int64 `json:"seqs,omitempty"` // purged/expired (peers): sequence numbers removed
-	Sig      string  `json:"sig,omitempty"`  // peers: hub Ed25519 signature over the message header + sha256(text)
+	ID       int64    `json:"id,omitempty"`        // hub-assigned, monotonic across all channels
+	Seq      int64    `json:"seq,omitempty"`       // peers: per-channel consecutive sequence number (msg, fileoffer, deleted, synced)
+	TS       int64    `json:"ts,omitempty"`        // unix millis, UTC
+	From     string   `json:"from,omitempty"`      // sender (username, guest nick, or device for clip)
+	By       string   `json:"by,omitempty"`        // moderator who did it (deleted/kicked/banned/...)
+	Text     string   `json:"text,omitempty"`      // body, reason, or status text
+	WireText string   `json:"wire_text,omitempty"` // local archive only: original ciphertext for e2e peers replay; never sent on wire
+	Name     string   `json:"name,omitempty"`      // file name; cmd name; v1 hello nick
+	WireName string   `json:"wire_name,omitempty"` // local archive only: original ciphertext filename for e2e peers fileoffer replay; never sent on wire
+	Size     int64    `json:"size,omitempty"`
+	FID      string   `json:"fid,omitempty"`
+	FIDs     []string `json:"fids,omitempty"` // filehave: batch of held peer file ids
+	Sha      string   `json:"sha256,omitempty"`
+	Hist     bool     `json:"hist,omitempty"` // replayed from history
+	IDs      []int64  `json:"ids,omitempty"`  // purged/expired: message ids removed
+	Seqs     []int64  `json:"seqs,omitempty"` // purged/expired (peers): sequence numbers removed
+	Sig      string   `json:"sig,omitempty"`  // peers: hub Ed25519 signature over the message/fileoffer header
 
 	// peer storage catch-up (histreq / histdata; never persisted or replayed by the hub)
 	After  int64 `json:"after,omitempty"`  // histreq/histdata: seq > after · synced (peers): catch-up floor
@@ -103,8 +106,10 @@ const (
 	capPrefs  = "prefs"  // cmd prefs, prefs push frames (prefs.go)
 	capMe     = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
 	capRelay  = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
-	capPeers  = "peers"  // store=peers channels, signed headers, histreq/histdata, ok.hub_pub (peers.go)
+	capPeers  = "peers"  // store=peers channels, signed headers, histreq/histdata, fileoffer/filehave/filepull/filenack, ok.hub_pub (peers.go, peers_files.go)
 )
+
+func isFileMsg(t string) bool { return t == "file" || t == "fileoffer" }
 
 // hubCaps is what every hub announces. Later features append to it. capRelay is added
 // per hub, when it has a relay.
@@ -203,6 +208,7 @@ const (
 	codeMuted     = "muted"
 	codeReadonly  = "readonly"
 	codeBadArg    = "badarg"
+	codeBusy      = "busy"   // filenack: still a holder, cannot send right now
 	codeLimit     = "limit"  // quota / max users / max channels
 	codeExists    = "exists" // name taken
 	codeNotFound  = "notfound"

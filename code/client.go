@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -278,6 +280,14 @@ type client struct {
 	archs      map[string]*archStore // by hub id
 	archWarned bool
 	archShown  atomic.Bool // started from the archive: the offline status says so
+
+	// peer-stored files (peers_files_client.go)
+	peerFileMu       sync.Mutex
+	peerLocal        map[string]*peerLocalFile // fid → local file this user sent or downloaded
+	peerOfferWait    map[string]chan Msg       // rid → waiting offerPeerFile goroutine
+	peerOfferPending map[string]*peerLocalFile // rid → local file awaiting hub-assigned fid
+	peerChans        map[string]peerChanMeta   // lower(name) → thread-safe channel metadata
+	peerServeSem     chan struct{}             // bounds concurrent servePeerFile goroutines
 }
 
 type clientFlags struct {
@@ -404,7 +414,8 @@ func ensureHub(cfg *Config, dir string) {
 func newClient(cfg Config, dir string) *client {
 	c := &client{cfg: cfg, dir: dir, events: make(chan Msg, 512), wake: make(chan struct{}, 1),
 		readDirty: map[string]int64{}, waiting: map[string]func(Msg){}, quietWho: map[string]bool{}, relayRetry: relayRetryWait,
-		peerQuiet: peerQuiet, peerAnswer: peerAnswer}
+		peerQuiet: peerQuiet, peerAnswer: peerAnswer,
+		peerServeSem: make(chan struct{}, maxClientPeerServes)}
 	c.maxMsg.Store(64 << 10)
 	var useTLS bool
 	c.tcpAddr, c.httpAddr, useTLS = splitHub(cfg.Hub, 7777)
@@ -640,6 +651,7 @@ func (c *client) connectLoop() {
 		c.mu.Lock()
 		c.conn = nil
 		c.mu.Unlock()
+		c.cancelPeerOfferWaits()
 		if wasOnline {
 			c.events <- Msg{T: "_status", Text: "disconnected — reconnecting"}
 		} else if !c.authWait.Load() && c.tlsCfg == nil {
@@ -766,6 +778,9 @@ func (c *client) authHeaders() map[string]string {
 }
 
 func (c *client) upload(chName, path string) error {
+	if meta, ok := c.peerChanInfo(chName); ok && meta.store == storePeers {
+		return c.offerPeerFile(meta, path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -783,11 +798,18 @@ func (c *client) upload(chName, path string) error {
 	var reqBody io.Reader = f
 	size := st.Size()
 	epoch := 0
-	if ch := c.chanByName(chName); ch != nil && ch.isPeers() {
-		return fmt.Errorf("file uploads are not supported in peer-stored channels yet")
+	var isE2E bool
+	var chEpoch int
+	if meta, ok := c.peerChanInfo(chName); ok {
+		isE2E, chEpoch = meta.e2e, meta.epoch
+	} else if ch := c.chanByName(chName); ch != nil {
+		if ch.isPeers() {
+			return c.offerPeerFile(peerChanMeta{name: ch.name, store: ch.store, e2e: ch.e2e, epoch: ch.epoch, uid: ch.uid, expire: ch.expire}, path)
+		}
+		isE2E, chEpoch = ch.e2e, ch.epoch
 	}
-	if ch := c.chanByName(chName); ch != nil && ch.e2e {
-		key, ok := c.chanKey(ch.name, ch.epoch)
+	if isE2E {
+		key, ok := c.chanKey(chName, chEpoch)
 		if !ok {
 			return fmt.Errorf("no channel key for #%s yet — /e2e status", chName)
 		}
@@ -795,15 +817,15 @@ func (c *client) upload(chName, path string) error {
 		if err != nil {
 			return err
 		}
-		ct, err := encryptFile(key, ch.name, ch.epoch, plain)
+		ct, err := encryptFile(key, chName, chEpoch, plain)
 		if err != nil {
 			return err
 		}
-		encName, err := encryptName(key, ch.name, ch.epoch, name)
+		encName, err := encryptName(key, chName, chEpoch, name)
 		if err != nil {
 			return err
 		}
-		reqBody, size, name, epoch = bytes.NewReader(ct), int64(len(ct)), encName, ch.epoch
+		reqBody, size, name, epoch = bytes.NewReader(ct), int64(len(ct)), encName, chEpoch
 	}
 	target := "/up?name=" + escape(name) + "&from=" + escape(cfg.Name) + "&device=" + escape(cfg.Name)
 	if chName != "" && !c.legacy {
@@ -828,16 +850,48 @@ func (c *client) upload(chName, path string) error {
 }
 
 func (c *client) download(m Msg) (string, error) {
-	status, _, body, conn, err := httpDo(c.dial, c.httpAddr, "GET", "/f/"+m.FID, c.authHeaders(), nil, 0)
+	p, _, err := c.downloadFile(m)
+	return p, err
+}
+
+func (c *client) downloadFile(m Msg) (string, []byte, error) {
+	target := "/f/" + m.FID
+	if m.T == "fileoffer" {
+		if dev := c.snapshot().Name; dev != "" {
+			target += "?device=" + escape(dev)
+		}
+	}
+	status, hdr, body, conn, err := httpDo(c.dial, c.httpAddr, "GET", target, c.authHeaders(), nil, 0)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer conn.Close()
 	if status != 200 {
-		return "", fmt.Errorf("hub: status %d", status)
+		b, _ := io.ReadAll(io.LimitReader(body, 256))
+		msg := strings.TrimSpace(string(b))
+		if status == 503 && msg != "" {
+			return "", nil, errors.New(msg)
+		}
+		if msg != "" {
+			return "", nil, fmt.Errorf("hub: %d %s", status, msg)
+		}
+		return "", nil, fmt.Errorf("hub: status %d", status)
+	}
+	checkSize := m.T == "fileoffer" || m.Size > 0
+	if checkSize {
+		if cl, err := strconv.ParseInt(hdr["content-length"], 10, 64); err != nil || cl != m.Size {
+			return "", nil, fmt.Errorf("file size mismatch (got %s, want %d)", hdr["content-length"], m.Size)
+		}
+	}
+	isE2E := false
+	chName := m.Ch
+	if meta, ok := c.peerChanInfo(m.Ch); ok {
+		isE2E, chName = meta.e2e, meta.name
+	} else if ch := c.chanByName(m.Ch); ch != nil {
+		isE2E, chName = ch.e2e, ch.name
 	}
 	label := "downloading " + m.Name
-	if ch := c.chanByName(m.Ch); ch != nil && ch.e2e {
+	if isE2E {
 		label = fmt.Sprintf("downloading file #%d", m.ID) // m.Name is ciphertext here
 	}
 	body = c.progress(body, m.Size, label)
@@ -846,26 +900,38 @@ func (c *client) download(m Msg) (string, error) {
 		dir = filepath.Join(dir, sanitizeName(m.Ch))
 	}
 	os.MkdirAll(dir, 0o755)
-	if ch := c.chanByName(m.Ch); ch != nil && ch.e2e {
-		key, ok := c.chanKey(ch.name, m.Epoch)
+	if isE2E {
+		key, ok := c.chanKey(chName, m.Epoch)
 		if !ok {
-			return "", fmt.Errorf("no channel key for epoch %d yet — /e2e status", m.Epoch)
+			return "", nil, fmt.Errorf("no channel key for epoch %d yet — /e2e status", m.Epoch)
 		}
 		ct, err := io.ReadAll(body)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		plain, err := decryptFile(key, ch.name, m.Epoch, ct)
+		if checkSize && int64(len(ct)) != m.Size {
+			return "", nil, fmt.Errorf("file size mismatch (got %d, want %d)", len(ct), m.Size)
+		}
+		if m.Sha != "" && sha256BytesHex(ct) != m.Sha {
+			return "", nil, fmt.Errorf("file integrity check failed (sha256 mismatch)")
+		}
+		plain, err := decryptFile(key, chName, m.Epoch, ct)
 		if err != nil {
-			return "", fmt.Errorf("decryption failed (wrong key, or the file was tampered with): %w", err)
+			return "", nil, fmt.Errorf("decryption failed (wrong key, or the file was tampered with): %w", err)
+		}
+		var nonce []byte
+		if len(ct) >= 12 {
+			nonce = append([]byte(nil), ct[:12]...)
 		}
 		name := m.Name
-		if dn, err := decryptName(key, ch.name, m.Epoch, m.Name); err == nil {
+		if dn, err := decryptName(key, chName, m.Epoch, m.Name); err == nil {
 			name = dn
 		}
-		return saveDownload(filepath.Join(dir, sanitizeName(name)), bytes.NewReader(plain))
+		dest, err := saveDownload(filepath.Join(dir, sanitizeName(name)), bytes.NewReader(plain))
+		return dest, nonce, err
 	}
-	return saveDownload(filepath.Join(dir, sanitizeName(m.Name)), body)
+	dest, err := saveDownloadVerified(filepath.Join(dir, sanitizeName(m.Name)), body, checkSize, m.Size, m.Sha)
+	return dest, nil, err
 }
 
 // saveDownload writes r to a temporary file beside want, then names it want, or
@@ -873,14 +939,25 @@ func (c *client) download(m Msg) (string, error) {
 // appears only if all of r was read and written. Downloads running at once, even of
 // the same name, share no file and replace none.
 func saveDownload(want string, r io.Reader) (string, error) {
+	return saveDownloadVerified(want, r, false, 0, "")
+}
+
+func saveDownloadVerified(want string, r io.Reader, checkSize bool, wantSize int64, wantSha string) (string, error) {
 	f, err := createPart(filepath.Dir(want), 0o666)
 	if err != nil {
 		return "", err
 	}
 	tmp := f.Name()
-	_, err = io.Copy(f, r)
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), r)
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil && checkSize && n != wantSize {
+		err = fmt.Errorf("file size mismatch (got %d, want %d)", n, wantSize)
+	}
+	if err == nil && wantSha != "" && hex.EncodeToString(hasher.Sum(nil)) != wantSha {
+		err = fmt.Errorf("file integrity check failed (sha256 mismatch)")
 	}
 	dest := ""
 	if err == nil {
@@ -988,7 +1065,10 @@ func (c *client) watchOutbox() {
 						c.status("outbox: " + err.Error())
 						continue
 					}
-					os.Rename(p, uniquePath(filepath.Join(outbox, "sent", e.Name())))
+					sentPath := uniquePath(filepath.Join(outbox, "sent", e.Name()))
+					if os.Rename(p, sentPath) == nil {
+						c.updatePeerLocalPath(p, sentPath)
+					}
 					delete(cur, p)
 				}
 			}
@@ -1229,8 +1309,11 @@ func (c *client) markRead(ch *chanState) {
 
 func (c *client) flushReads() {
 	for _, ch := range c.chans {
-		if ch.expireLocal() > 0 && ch == c.active {
-			c.ui.redraw(ch.rendered())
+		if ch.expireLocal() > 0 {
+			c.dropPeerLocalExpired(ch)
+			if ch == c.active {
+				c.ui.redraw(ch.rendered())
+			}
 		}
 	}
 	if c.legacy || !c.online.Load() {
@@ -1344,6 +1427,9 @@ func (c *client) handleEvent(m Msg) {
 	case "_saved": // a download finished
 		ch := c.chanFor(m.Ch)
 		ch.saved[m.ID] = m.Text
+		if ch.isPeers() && m.FID != "" {
+			c.onPeerFileSaved(ch, m)
+		}
 		note := "saved " + m.Text
 		if ch.expire > 0 {
 			note += "  (self-destruct channel: removed again when the message expires)"
@@ -1351,8 +1437,10 @@ func (c *client) handleEvent(m Msg) {
 		c.sysIn(ch, note)
 	case "ok":
 		c.onOK(m)
-	case "msg", "file":
+	case "msg", "file", "fileoffer":
 		c.onMsg(m)
+	case "filepull":
+		c.onFilePull(m)
 	case "synced":
 		ch := c.chanFor(m.Ch)
 		if m.Last > ch.lastID {
@@ -1373,6 +1461,11 @@ func (c *client) handleEvent(m Msg) {
 			delSeqs = []int64{m.Seq}
 		}
 		ch.peerMarkDead([]int64{m.ID}, delSeqs)
+		if dropped := c.dropPeerLocalByIDs(ch.name, []int64{m.ID}, delSeqs); len(dropped) > 0 {
+			if s := c.archive(); s != nil {
+				s.dropFileNonces(ch.name, dropped)
+			}
+		}
 		c.archTomb(ch, []int64{m.ID})
 		if ch.forget([]int64{m.ID}) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
@@ -1384,6 +1477,11 @@ func (c *client) handleEvent(m Msg) {
 	case "purged":
 		ch := c.chanFor(m.Ch)
 		ch.peerMarkDead(m.IDs, m.Seqs)
+		if dropped := c.dropPeerLocalByIDs(ch.name, m.IDs, m.Seqs); len(dropped) > 0 {
+			if s := c.archive(); s != nil {
+				s.dropFileNonces(ch.name, dropped)
+			}
+		}
 		c.archTomb(ch, m.IDs)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
@@ -1395,6 +1493,7 @@ func (c *client) handleEvent(m Msg) {
 	case "expired": // self-destruct: vanish silently
 		ch := c.chanFor(m.Ch)
 		ch.peerMarkDead(m.IDs, m.Seqs)
+		c.dropPeerLocalByIDs(ch.name, m.IDs, m.Seqs)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
 		}
@@ -1405,6 +1504,7 @@ func (c *client) handleEvent(m Msg) {
 			if ci.Store != "" {
 				ch.store = storeMode(ci.Store)
 			}
+			c.syncPeerChanMeta(ch)
 			c.archDropIfExpiring(ch) // self-destruct channels are never archived
 			what := "expire=" + fmtExpire(ci.Expire)
 			if ci.Store != "" {
@@ -1414,8 +1514,11 @@ func (c *client) handleEvent(m Msg) {
 				what += " read-only"
 			}
 			c.sysIn(ch, fmt.Sprintf("%s changed channel settings: %s", m.By, what))
-			if ch.expireLocal() > 0 && ch == c.active {
-				c.ui.redraw(ch.rendered())
+			if ch.expireLocal() > 0 {
+				c.dropPeerLocalExpired(ch)
+				if ch == c.active {
+					c.ui.redraw(ch.rendered())
+				}
 			}
 		}
 		c.drawStatus()
@@ -1580,6 +1683,9 @@ func (c *client) handleEvent(m Msg) {
 				m.OK, m.Code, m.Text = false, codeBadArg, "reply arrived out of order"
 			}
 		}
+		if c.deliverPeerOfferReply(m) {
+			return
+		}
 		if cb := c.waiting[m.RID]; cb != nil {
 			delete(c.waiting, m.RID)
 			cb(m)
@@ -1633,6 +1739,7 @@ func (c *client) applyInfo(ci ChanInfo) *chanState {
 	if ch != c.active {
 		ch.unread = ci.Unread
 	}
+	c.syncPeerChanMeta(ch)
 	c.maybeRequestKey(ch)
 	return ch
 }
@@ -1721,6 +1828,8 @@ func (c *client) onOK(m Msg) {
 }
 
 func (c *client) removeChan(ch *chanState) {
+	c.dropPeerChanMeta(ch.name)
+	c.dropPeerLocalForChan(ch.name)
 	for i, x := range c.chans {
 		if x == ch {
 			c.chans = append(c.chans[:i], c.chans[i+1:]...)
@@ -1747,7 +1856,7 @@ func (c *client) dropChan(ch *chanState, why string) {
 
 func (c *client) onMsg(m Msg) {
 	ch := c.chanFor(m.Ch)
-	if ch.isPeers() && m.T == "msg" {
+	if ch.isPeers() && (m.T == "msg" || m.T == "fileoffer") {
 		if !c.verifyLivePeerMsg(ch, m) {
 			return
 		}
@@ -1850,7 +1959,7 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 		ch.belled = true
 		c.ui.bell()
 	}
-	if m.T != "file" || m.Hist {
+	if !isFileMsg(m.T) || m.Hist {
 		return
 	}
 	fromThisDevice := mine && (m.Device == "" || strings.EqualFold(m.Device, c.snapshot().Name))
@@ -1859,13 +1968,13 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 	}
 	if m.Size <= int64(c.snapshot().AutoMB)<<20 && (ch == c.active || c.watched(ch.name)) {
 		go func() {
-			p, err := c.download(m)
+			p, nonce, err := c.downloadFile(m)
 			c.status("")
 			if err != nil {
 				c.events <- Msg{T: "_sys", Ch: m.Ch, Text: "download failed: " + err.Error()}
 				return
 			}
-			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Text: p}
+			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Seq: m.Seq, TS: m.TS, FID: m.FID, Size: m.Size, Sha: m.Sha, Epoch: m.Epoch, Text: p, localNonce: nonce}
 		}()
 	} else {
 		c.sysIn(ch, fmt.Sprintf("file not auto-downloaded — /get %d (or /watch %s)", m.ID, ch.name))
@@ -2021,6 +2130,10 @@ func runSend(args []string) {
 	}
 
 	if p := asFilePath(payload); p != "" {
+		if ch := c.chanByName(chName); ch != nil && ch.isPeers() {
+			fmt.Fprintln(os.Stderr, "error: peer-stored channels keep files on your device; send files from a running bch session so it stays online to serve them")
+			os.Exit(1)
+		}
 		if err := c.upload(chName, p); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)

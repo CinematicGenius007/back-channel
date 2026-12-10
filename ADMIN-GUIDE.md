@@ -333,37 +333,52 @@ an honest list of what it doesn't cover: **ENCRYPTION.md**.
 
 You can also set the hub-wide policy at start-up with `bch serve -store peers`.
 
-In a `store=peers` channel, the hub relays messages live and signs each message header
-with its Ed25519 key (`hub/sign.key`, mode `0600`), but **never writes message bodies to
-disk** — not to `messages.jsonl`, `state.json`, `audit.jsonl`, or any other file. Only the
-per-channel `seq` counter and bounded header/deletion metadata (`id`, `seq`, `from`, `ts`
-for `/del`, `/purge`, and `expire`) are kept in `state.json`. Returning devices catch up
-from whichever other member device is online (`histreq`/`histdata`), verifying the hub's
-signature on every message before displaying or archiving it.
+In a `store=peers` channel, the hub relays messages and `fileoffer` announcements live and
+signs each header with its Ed25519 key (`hub/sign.key`, mode `0600`), but **never writes
+message bodies, file names, or file bytes to disk** — not to `messages.jsonl`, `files/`,
+`state.json`, `audit.jsonl`, or any other file. Only the per-channel `seq` counter and
+bounded header/deletion metadata (`id`, `seq`, `from`, `ts`, plus `fid`, `size`, `sha256`
+for file offers, for `/del`, `/purge`, `expire`, and stream verification) are kept in
+`state.json`. Returning devices catch up from whichever other member device is online
+(`histreq`/`histdata`), verifying the hub's signature on every entry before displaying or
+archiving it.
 
-**File uploads are refused** (HTTP 400) in `store=peers` channels until peer file
-streaming lands. Nothing is written to `files/`.
+**Peer-stored files.** `PUT /up` to a `store=peers` channel is refused (HTTP 400); sending
+a file posts a signed `fileoffer` while the file stays on the sender's device. When a
+member fetches `GET /f/<fid>`, the hub asks one online holder at a time to stream it over
+`PUT /pf/<tid>` and pipes it straight to the receiver in 32 KiB chunks without writing to
+disk or buffering the whole file in memory, verifying size and SHA-256 on the way through.
+Holder sets live in hub memory only. After a good download, the receiver announces that it
+holds the file and can serve other members. When no holder is online, members get HTTP 503
+(`no online device holds this file`); non-members still get the same `404 no such file` as
+for an unknown id. `/del`, `/purge`, and `expire` remove file offers and stop serving them.
+`max_file_mb` caps offer size, `upload_rate` limits offers and peer downloads, and
+`max_uploads` caps concurrent peer streams per user (64 globally); `quota_mb` applies only
+to hub-stored bytes, since peer files use zero hub disk.
 
 **Default channel and guests.** The default channel cannot be `store=peers` while
 `guest_access` is on, and `guest_access` cannot be turned on while the default channel is
 `store=peers`. This keeps v1 guests working without losing replay.
 
 **What the admin gives up:**
-- No server-side message history in `messages.jsonl` (and no hub-side search or
-  `/me export` message history for those channels).
-- Message availability depends on members' devices: history survives only while at least
-  one member's device keeps a copy (in its local archive, or in memory if archiving is
-  off). When no online device holds a range, returning clients see a gap notice
-  (`N messages are not on any online device`) and retry when another device joins.
+- No server-side message history in `messages.jsonl` or files in `files/` (and no hub-side
+  search or `/me export` message/file history for those channels).
+- Message and file availability depend on members' devices: history survives only while at
+  least one member's device keeps a copy (in its local archive, or in memory if archiving
+  is off), and a file can be downloaded only while at least one device holding it is
+  online. When no online device holds a message range, returning clients see a gap notice
+  (`N messages are not on any online device`) and retry when another device joins; when no
+  online device holds a file, `/get` reports `no online device holds this file`.
 
 **What the hub still sees:**
 - All metadata: memberships, who is online, who sent when, sequence counts, deletions,
-  and `histreq`/`histdata` traffic.
-- **Message content in transit** unless the channel is also `e2e=on`.
+  file sizes/hashes/holders, `histreq`/`histdata` traffic, and peer file stream timing.
+- **Message and file content in transit** unless the channel is also `e2e=on`.
 
-**Peer storage is not encryption.** `store=peers` keeps message bodies off the hub's disk;
-it does not stop the hub process (or an operator watching memory/traffic) from reading
-messages as they pass through. Use `/create NAME e2e=on store=peers` when you want both.
+**Peer storage is not encryption.** `store=peers` keeps message bodies and files off the
+hub's disk; it does not stop the hub process (or an operator watching memory/traffic) from
+reading messages or file streams as they pass through. Use `/create NAME e2e=on
+store=peers` when you want both.
 
 **Hub signing key.** Clients pin the hub's Ed25519 public key (`ok.hub_pub`) per hub (over
 the pinned TLS connection, or trust-on-first-use on plain TCP) and refuse to connect if it
@@ -382,10 +397,10 @@ user via `/admin mod NAME KEY=VALUE`.
 | `msg_rate` / `msg_burst` | 5/s, burst 20 (mods 3×) | scroll flooding; repeated hits → auto-mute |
 | `max_msg_kb` | 64 | giant pastes; also caps clipboard sync |
 | profile upload ceiling | 16 MB in 4096 parts (fixed) | filling the hub's memory with a synced profile; the stored profile also counts toward `quota_mb`, and each save takes a `msg_rate` token |
-| `upload_rate` | 30/min per user | "send 1000 files" scripts |
-| `max_file_mb` | 2048 | one upload filling the disk |
-| `quota_mb` | 5120 per user (0 = unlimited) | one person filling the disk over time; charged once per unique file, refunded on delete |
-| `max_uploads` | 2 concurrent per user | holding many upload slots open |
+| `upload_rate` | 30/min per user | "send 1000 files" scripts; also caps peer `fileoffer`s and peer file downloads |
+| `max_file_mb` | 2048 | one upload or peer file offer filling disk or tying up a stream |
+| `quota_mb` | 5120 per user (0 = unlimited) | one person filling the disk over time; charged once per unique hub-stored file, refunded on delete (peer-stored files use no hub disk and are not charged) |
+| `max_uploads` | 2 concurrent per user | holding many upload or peer-file stream slots open (peer streams are also capped at 64 hub-wide) |
 | upload speed floor | 256 KB/s (fixed) | slowloris uploads |
 | dedup | always | the same file 1000 times = one copy, then `upload_rate` |
 | `invite_rate` | 10/hour per user | invite spraying |
@@ -569,7 +584,7 @@ reconnect to the new address; sessions and signing-key pins stay valid because t
   messages.jsonl    messages and file announcements for hub-stored channels; compacted automatically (never holds store=peers message bodies)
   audit.jsonl       append-only audit trail
   sign.key          Ed25519 hub signing key (0600) for peer-stored message headers — losing it breaks every client's pinned signing key
-  files/            <id>_<name> + <id>.sha256 sidecars
+  files/            <id>_<name> + <id>.sha256 sidecars (hub-stored channels only; never holds store=peers files)
   exports/          account exports waiting for download (10 minutes at most); emptied at start
   cert.pem key.pem  TLS identity (-tls/-public) — losing these changes the fingerprint every client pinned
   relay.id relay.secret  written by `bch relay init`; the secret authenticates this hub to its relay
@@ -593,5 +608,5 @@ rename), so a copy is always a consistent snapshot. The hub also saves on Ctrl-C
   ordinary channel, and the member list in `state.json` says who talks to whom in every
   DM, encrypted or not.
 - Self-destruct is housekeeping, not a security boundary (§7).
-- Peer storage (`store=peers`, §8a) keeps messages off hub disk, not unreadable in
-  transit; combine with `e2e=on` when the hub itself should not see plaintext.
+- Peer storage (`store=peers`, §8a) keeps messages and files off hub disk, not unreadable
+  in transit; combine with `e2e=on` when the hub itself should not see plaintext.

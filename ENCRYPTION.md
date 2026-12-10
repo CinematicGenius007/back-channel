@@ -233,13 +233,20 @@ the later key, as above.
   further back than that is not recovered. Each archive is bound to the channel's `uid`,
   like the saved keys (§3).
 - **Combining with peer storage (`e2e=on store=peers`).** Peer storage keeps message
-  bodies off the hub's disk, but does not encrypt them in transit; `e2e=on` does. When
-  both are enabled, the hub signs the canonical header over `SHA-256(ciphertext)` and the
-  `epoch` (PROTOCOL.md §3c). A returning device verifies the hub's signature before the
-  channel key arrives, holds the verified ciphertexts in memory, decrypts and displays
-  them once `keyshare` arrives, and keeps both the decrypted plaintext (for local search
-  and `/export`) and the signed ciphertext (`wire_text`) in its encrypted local archive so
-  it can replay them to other members later.
+  bodies and files off the hub's disk, but does not encrypt them in transit; `e2e=on`
+  does. When both are enabled, the hub signs the canonical header over
+  `SHA-256(ciphertext)` and `epoch` for `msg`, and over `fid`, encrypted `name`,
+  ciphertext `size`, ciphertext `sha256`, and `epoch` for `fileoffer` (PROTOCOL.md §3c).
+  A returning device verifies the hub's signature before the channel key arrives, holds
+  the verified frames in memory, decrypts and displays them once `keyshare` arrives, and
+  keeps both decrypted plaintext (for local search and `/export`) and the signed wire
+  ciphertext (`wire_text` / `wire_name`) in its encrypted local archive so it can replay
+  them to other members later. For peer files in an e2e channel, what streams through the
+  hub's file port is always AES-256-GCM ciphertext (never plaintext): the holder keeps the
+  offer's 12-byte GCM nonce (in memory and, when archiving is on, in the channel's archive
+  `index.json`), re-seals the local copy with that nonce and channel key, verifies that
+  the ciphertext matches the signed `size` and `sha256` before sending a byte, and declines
+  with `filenack` if the key is absent or the local file changed.
 
 ## 7. What this does not protect against
 

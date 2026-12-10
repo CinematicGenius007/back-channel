@@ -122,6 +122,9 @@ func (c *client) archiveMsg(ch *chanState, m Msg, text, name string) {
 		}
 	} else {
 		rec.Name, rec.Size, rec.FID, rec.Sha, rec.Epoch = name, m.Size, m.FID, m.Sha, m.Epoch
+		if ch.isPeers() && ch.e2e && m.T == "fileoffer" && m.Sig != "" {
+			rec.WireName = m.Name
+		}
 	}
 	s.bind(ch.name, ch.uid) // drops an older channel's records under this name
 	if _, err := s.add(ch.name, ch.kind, ch.e2e, rec); err != nil {
@@ -386,7 +389,7 @@ func (c *client) showArchived(ch *chanState, msgs []Msg) int {
 			ch.authors[m.From] = true
 		}
 		var text string
-		if m.T == "file" {
+		if isFileMsg(m.T) {
 			ch.files[m.ID] = m
 			text = fmtFile(m)
 		} else {
@@ -668,7 +671,7 @@ func (c *client) findAll(q string) {
 	c.sys(fmt.Sprintf("%d archived match(es) for %q%s:", len(hits), q, note))
 	for _, h := range hits {
 		body := h.M.Text
-		if h.M.T == "file" {
+		if isFileMsg(h.M.T) {
 			body = "📎 " + h.M.Name
 		}
 		body = strings.ReplaceAll(body, "\n", " ")

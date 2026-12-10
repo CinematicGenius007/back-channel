@@ -185,8 +185,8 @@ ordinary slash command, so the hub checks the same permissions whichever way you
 |---|---|
 | Wire types | `proto.go` |
 | Hub | `hub.go`, `cmds.go`, `files.go`, `perms.go`, `limits.go`, `store.go`, `auth.go`, `tls.go`, `http_min.go`, `discovery.go`, `relay.go`, `portmap*.go` (router port mapping, IPv6 discovery) |
-| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go`, `peers_client.go`, `account_client.go`, `archive.go`, `archive_client.go`, `secrets*.go`, `joinlink.go`, `transport.go` |
-| Both sides | `dm.go`, `typing.go`, `peers.go` (peer storage signing and hub relay), `prefs.go` (profile sync), `account.go` (`/me`, export, delete, restore; hub side), `ws.go` (WebSocket client for the relay) |
+| Client | `client.go`, `client_cmds.go`, `clipboard*.go`, `notify*.go`, `e2e_client.go`, `peers_client.go`, `peers_files_client.go`, `account_client.go`, `archive.go`, `archive_client.go`, `secrets*.go`, `joinlink.go`, `transport.go` |
+| Both sides | `dm.go`, `typing.go`, `peers.go`, `peers_files.go` (peer storage signing, history relay, and zero-disk file piping), `prefs.go` (profile sync), `account.go` (`/me`, export, delete, restore; hub side), `ws.go` (WebSocket client for the relay) |
 | Encryption primitives | `e2e.go` |
 | App TUI | `app*.go`, `input.go`, `editor.go`, `canvas.go`, `theme.go`, `catalog.go`, `rawterm_*.go` |
 | Classic TUI | `tui.go`, `term_*.go` |
@@ -540,21 +540,28 @@ exchange, and what this does and doesn't protect against: **ENCRYPTION.md**.
 /settings store=peers                     # switch an existing channel going forward (owner+)
 /settings store=peers purge=on            # also delete the hub's older copy (explicit)
 ```
-In a `store=peers` channel, the hub relays live messages and signs each header with its
-Ed25519 key (`hub/sign.key`), but never writes message bodies to disk. Each member's
-device keeps history in its local archive (or in memory when `/archive keep=off` is set),
-so history survives only while at least one member's device keeps a copy. When a device
-comes back online, it catches up from another online member and checks the hub's signature
-on every message; tampered entries are dropped. If no online device has a missing range,
-the client prints `N messages are not on any online device` and retries automatically when
-another device joins.
+In a `store=peers` channel, the hub relays live messages and signed `fileoffer` frames
+with its Ed25519 key (`hub/sign.key`), and never writes message bodies, file names, or
+file bytes to disk. Each member's device keeps history in its local archive (or in memory
+when `/archive keep=off` is set), so history survives only while at least one member's
+device keeps a copy. When a device comes back online, it catches up from another online
+member and checks the hub's signature on every message and file offer; tampered entries
+are dropped. If no online device has a missing range, the client prints `N messages are
+not on any online device` and retries automatically when another device joins.
 
-Two current limits: file uploads to `store=peers` channels are refused until peer file
-streaming lands, and peer storage is **not** encryption — the hub still sees message text
-in transit unless `e2e=on` is also set. Clients pin the hub's signing key per hub and
-refuse to connect if it changes; only after the hub owner confirms a key replacement,
-reset the pin with `bch -hub-key reset`. See **ADMIN-GUIDE.md** §8a and **PROTOCOL.md**
-§3c.
+Files in a `store=peers` channel are never uploaded to the hub. Sending a file posts a
+signed `fileoffer` while the file stays on the sender's device; `/get` (or auto-download)
+asks an online holder to stream it through the hub's file port directly to the receiver
+without touching hub disk, checking size and SHA-256 on the way through. Once downloaded,
+the receiver also serves the file to other members. A file is available while at least one
+device holding it is online; when none is, `/get` reports `no online device holds this
+file`. One-shot `bch send` refuses files in `store=peers` channels because it exits
+immediately and cannot stay online to serve them.
+
+Peer storage is **not** encryption — the hub still sees message text and file bytes in
+transit unless `e2e=on` is also set. Clients pin the hub's signing key per hub and refuse
+to connect if it changes; only after the hub owner confirms a key replacement, reset the
+pin with `bch -hub-key reset`. See **ADMIN-GUIDE.md** §8a and **PROTOCOL.md** §3c.
 
 ### Bots
 

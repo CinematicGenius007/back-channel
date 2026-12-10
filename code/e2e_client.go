@@ -187,6 +187,7 @@ func (c *client) onKeyShare(m Msg) {
 	}
 	if m.Epoch > ch.epoch {
 		ch.epoch = m.Epoch
+		c.syncPeerChanMeta(ch)
 	}
 	ch.keyReqSent = false
 	pending := ch.pendingEnc
@@ -249,6 +250,7 @@ func (c *client) rotateAndReshare(chName string) {
 		// someone else may have rotated again already, and their key got here first:
 		// never step back to our older epoch
 		ch.epoch = max(ch.epoch, epoch)
+		c.syncPeerChanMeta(ch)
 		key, err := newChannelKey()
 		if err != nil {
 			c.sys("e2e rotate: could not generate a channel key: " + err.Error())

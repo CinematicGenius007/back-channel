@@ -106,20 +106,36 @@ func parseEdPub(s string) (ed25519.PublicKey, error) {
 }
 
 // msgSigPayload encodes the canonical, unambiguous byte sequence signed by the hub for a
-// peer-stored message (see PROTOCOL.md for the byte-for-byte layout and test vectors):
+// peer-stored message or file offer (see PROTOCOL.md for the byte-for-byte layout and test vectors):
+//
+// Common prefix:
 //
 //	"bch-msg-sig-v1\x00"        (15 bytes domain separation)
 //	u32be(len(uid))  || uid     (channel UID)
 //	u64be(seq)                  (per-channel sequence number)
 //	u64be(id)                   (hub-assigned message id)
 //	u64be(ts)                   (unix milliseconds UTC)
-//	u32be(len(kind)) || kind    (frame type m.T, e.g. "msg")
+//	u32be(len(kind)) || kind    (frame type m.T: "msg" or "fileoffer")
 //	u32be(len(from)) || from    (sender username)
 //	u8(bot)                     (0x01 if bot else 0x00)
 //	u32be(epoch)                (e2e key epoch; 0 if not e2e)
-//	sha256(text)                (32 bytes: SHA-256 of m.Text as relayed)
+//
+// Payload suffix by kind:
+//
+//	kind == "msg":
+//	  sha256(text)                (32 bytes: SHA-256 of m.Text as relayed)
+//	kind == "fileoffer":
+//	  u32be(len(fid))  || fid     (hub-assigned file id)
+//	  u32be(len(name)) || name    (file name; encrypted name for e2e)
+//	  u64be(size)                 (wire byte length; ciphertext length for e2e)
+//	  u32be(len(sha))  || sha     (64-char lowercase hex SHA-256 of wire bytes)
 func msgSigPayload(uid string, m Msg) []byte {
-	n := len(msgSigDomain) + 4 + len(uid) + 8 + 8 + 8 + 4 + len(m.T) + 4 + len(m.From) + 1 + 4 + sha256.Size
+	n := len(msgSigDomain) + 4 + len(uid) + 8 + 8 + 8 + 4 + len(m.T) + 4 + len(m.From) + 1 + 4
+	if m.T == "fileoffer" {
+		n += 4 + len(m.FID) + 4 + len(m.Name) + 8 + 4 + len(m.Sha)
+	} else {
+		n += sha256.Size
+	}
 	buf := make([]byte, 0, n)
 	buf = append(buf, msgSigDomain...)
 	buf = appendLenStr(buf, uid)
@@ -134,6 +150,13 @@ func msgSigPayload(uid string, m Msg) []byte {
 		buf = append(buf, 0)
 	}
 	buf = binary.BigEndian.AppendUint32(buf, uint32(m.Epoch))
+	if m.T == "fileoffer" {
+		buf = appendLenStr(buf, m.FID)
+		buf = appendLenStr(buf, m.Name)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(m.Size))
+		buf = appendLenStr(buf, m.Sha)
+		return buf
+	}
 	sum := sha256.Sum256([]byte(m.Text))
 	buf = append(buf, sum[:]...)
 	return buf
@@ -150,7 +173,16 @@ func signMsg(priv ed25519.PrivateKey, uid string, m Msg) string {
 }
 
 func verifyMsgSig(pub ed25519.PublicKey, uid string, m Msg) bool {
-	if len(pub) != ed25519.PublicKeySize || uid == "" || m.Seq <= 0 || m.ID <= 0 || m.TS <= 0 || m.Epoch < 0 || m.T == "" || m.Sig == "" {
+	if len(pub) != ed25519.PublicKeySize || uid == "" || m.Seq <= 0 || m.ID <= 0 || m.TS <= 0 || m.Epoch < 0 || m.Sig == "" {
+		return false
+	}
+	switch m.T {
+	case "msg":
+	case "fileoffer":
+		if m.FID == "" || m.Name == "" || m.Size < 0 || !isLowerHex(m.Sha, 64) {
+			return false
+		}
+	default:
 		return false
 	}
 	sig, err := base64.RawStdEncoding.DecodeString(m.Sig)
@@ -177,11 +209,22 @@ func (h *hub) peerMinAfter(u *User, ch *Channel) int64 {
 	return floor
 }
 
-// peerRecordMsg keeps bounded header metadata (never the body) so /del, /purge, and
-// expire work on peers channels. Caller holds h.mu.
+// peerRecordMsg keeps bounded header metadata (never the body, filename, or file bytes)
+// so /del, /purge, expire, and peer file verification work on peers channels. Caller holds h.mu.
 func (h *hub) peerRecordMsg(ch *Channel, m Msg) {
-	ch.PeerMeta = append(ch.PeerMeta, PeerMsg{ID: m.ID, Seq: m.Seq, From: m.From, TS: m.TS})
+	pm := PeerMsg{ID: m.ID, Seq: m.Seq, From: m.From, TS: m.TS}
+	if m.T == "fileoffer" && m.FID != "" {
+		pm.FID, pm.Size, pm.Sha = m.FID, m.Size, m.Sha
+		h.indexPeerFileLocked(ch.ID, pm)
+	}
+	ch.PeerMeta = append(ch.PeerMeta, pm)
 	if len(ch.PeerMeta) > peerMetaCap {
+		drop := ch.PeerMeta[:len(ch.PeerMeta)-peerMetaCap]
+		for _, ev := range drop {
+			if ev.FID != "" {
+				h.dropPeerFileLocked(ev.FID)
+			}
+		}
 		ch.PeerMeta = append([]PeerMsg(nil), ch.PeerMeta[len(ch.PeerMeta)-peerMetaCap:]...)
 	}
 }
@@ -195,6 +238,8 @@ func (h *hub) peerMarkDeleted(ch *Channel, id, seq int64) {
 		for _, pm := range ch.PeerMeta {
 			if pm.ID != id {
 				kept = append(kept, pm)
+			} else if pm.FID != "" {
+				h.dropPeerFileLocked(pm.FID)
 			}
 		}
 		ch.PeerMeta = kept
@@ -230,6 +275,9 @@ func (h *hub) peerExpireChan(ch *Channel, now int64) (ids, seqs []int64) {
 		for i < len(ch.PeerMeta) && ch.PeerMeta[i].TS < cut {
 			ids = append(ids, ch.PeerMeta[i].ID)
 			seqs = append(seqs, ch.PeerMeta[i].Seq)
+			if ch.PeerMeta[i].FID != "" {
+				h.dropPeerFileLocked(ch.PeerMeta[i].FID)
+			}
 			if ch.PeerMeta[i].Seq > ch.PeerDelBase {
 				ch.PeerDelBase = ch.PeerMeta[i].Seq
 			}
@@ -421,7 +469,7 @@ func (h *hub) handleHistData(s *session, m Msg, rawBytes int) {
 	maxText := h.maxMsgBytes()
 	var filtered []Msg
 	for _, x := range m.Msgs {
-		if x.T != "msg" || x.Seq <= req.after || (req.before > 0 && x.Seq >= req.before) {
+		if x.Seq <= req.after || (req.before > 0 && x.Seq >= req.before) {
 			continue
 		}
 		if h.peerIsDeleted(ch, x.ID, x.Seq) {
@@ -430,13 +478,25 @@ func (h *hub) handleHistData(s *session, m Msg, rawBytes int) {
 		if expireCut > 0 && x.TS < expireCut {
 			continue
 		}
-		if len(x.Text) > maxText {
-			continue
+		switch x.T {
+		case "msg":
+			if len(x.Text) > maxText {
+				continue
+			}
+			filtered = append(filtered, Msg{
+				T: "msg", Ch: ch.Name, ID: x.ID, Seq: x.Seq, TS: x.TS,
+				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: x.Text, Sig: x.Sig, Hist: true,
+			})
+		case "fileoffer":
+			if x.FID == "" || x.Name == "" || len(x.Name) > maxPeerFileName || x.Size < 0 || !isLowerHex(x.Sha, 64) {
+				continue
+			}
+			filtered = append(filtered, Msg{
+				T: "fileoffer", Ch: ch.Name, ID: x.ID, Seq: x.Seq, TS: x.TS,
+				From: x.From, Bot: x.Bot, Epoch: x.Epoch, FID: x.FID, Name: x.Name,
+				Size: x.Size, Sha: x.Sha, Sig: x.Sig, Hist: true,
+			})
 		}
-		filtered = append(filtered, Msg{
-			T: "msg", Ch: ch.Name, ID: x.ID, Seq: x.Seq, TS: x.TS,
-			From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: x.Text, Sig: x.Sig, Hist: true,
-		})
 	}
 	// A batch with nothing the hub signed counts as empty, so one bad peer cannot stop
 	// the others from being asked. The requester still verifies every entry itself.
@@ -504,6 +564,7 @@ func (h *hub) clearPeerReqLocked(key peerReqKey) {
 func (h *hub) onPeerSessionUnsub(s *session, cid int64) {
 	h.clearPeerReqLocked(peerReqKey{s: s, cid: cid})
 	delete(h.peerWait, peerReqKey{s: s, cid: cid})
+	h.onPeerFileSessionUnsubLocked(s, cid)
 	var toAdvance []*peerHistReq
 	for _, req := range h.peerReqs {
 		if req.cid != cid {
@@ -537,4 +598,5 @@ func (h *hub) cancelPeerReqsForChan(cid int64) {
 			delete(h.peerReqs, k)
 		}
 	}
+	h.dropPeerFilesForChanLocked(cid)
 }
