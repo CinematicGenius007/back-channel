@@ -31,7 +31,7 @@ array at the top of `site/src/pages/index.astro`.
 | Your account, your call | `/me` shows devices, storage and channels. Export your account, which an admin of the same hub can restore, or delete it and what it posted |
 | Local archive | Each device keeps an encrypted archive: history after a restart, offline reading, `/find all`, `/export`, retention per channel. A new device gets the newest 400 messages of each channel from the hub |
 | Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
-| E2E key backup | `/e2e backup on` stores your channel keys on the hub, encrypted under a recovery code shown once. Go terminal only |
+| E2E key backup | Optional encrypted backup of channel keys. Restore with a recovery code in either the Go terminal or desktop client. |
 
 ## Next
 

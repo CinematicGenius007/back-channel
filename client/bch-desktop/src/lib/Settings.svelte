@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { Channel, invoke } from "@tauri-apps/api/core";
   import Extensions from "./Extensions.svelte";
   import Packs from "./Packs.svelte";
   import { packs } from "../packs";
@@ -8,6 +8,7 @@
   const sections = ["General", "Account", "Hubs", "Appearance", "Packs", "Extensions", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
   type Section = (typeof sections)[number];
   type Info = { device: string; theme: string; notifications: boolean; data_folder: string; secrets_backend: string };
+  type Backup = { enabled: boolean; sync_enabled: boolean; revision: number };
 
   let { hubName, fingerprint, close, switchHub, signOut }: {
     hubName: string; fingerprint: string; close: () => void; switchHub: () => void; signOut: () => Promise<void>;
@@ -29,6 +30,12 @@
   let repeat = $state("");
   let keep = $state(false);
   let signingKey = $state("");
+  let backup = $state<Backup>();
+  let backupError = $state("");
+  let recoveryCode = $state("");
+  let restoreCode = $state("");
+  let restoring = $state(false);
+  let enabling = $state(false);
 
   $effect(() => {
     let active = true;
@@ -39,6 +46,17 @@
       theme = result.theme || "system";
       notifications = result.notifications;
     }).catch((err) => { if (active) error = String(err); });
+    return () => { active = false; };
+  });
+
+  $effect(() => {
+    if (section !== "Devices & keys" || !$hub.state.connected || $hub.state.role === "guest") return;
+    let active = true;
+    backup = undefined;
+    backupError = "";
+    void invoke<Backup>("key_backup_status").then((result) => {
+      if (active) backup = result;
+    }).catch((err) => { if (active) backupError = String(err); });
     return () => { active = false; };
   });
 
@@ -92,6 +110,46 @@
       keys = await invoke("key_status");
     }, rotate ? "New key shared with online devices" : "Key shared with online devices");
   }
+
+  function enableBackup() {
+    void run(async () => {
+      enabling = true;
+      const recovery = new Channel<string>((code) => { recoveryCode = code; });
+      try {
+        await invoke("key_backup_enable", { recovery });
+      } finally {
+        enabling = false;
+        await refreshBackup();
+      }
+    });
+  }
+
+  async function refreshBackup() {
+    backupError = "";
+    try { backup = await invoke<Backup>("key_backup_status"); }
+    catch (err) { backup = undefined; backupError = String(err); }
+  }
+
+  function restoreBackup(event: SubmitEvent) {
+    event.preventDefault();
+    void run(async () => {
+      const code = restoreCode;
+      restoreCode = "";
+      await invoke("key_backup_restore", { code });
+      restoring = false;
+      await refreshBackup();
+    }, "Channel keys restored");
+  }
+
+  function disableBackup() {
+    if (!window.confirm("Delete the encrypted key backup from this hub?")) return;
+    void run(async () => {
+      await invoke("key_backup_disable");
+      restoring = false;
+      restoreCode = "";
+      await refreshBackup();
+    }, "Key backup deleted");
+  }
 </script>
 
 <div class="settings-screen">
@@ -99,11 +157,14 @@
     <h2>Settings</h2>
     {#each sections as item}
       <button class="room" class:current={section === item} aria-current={section === item ? "page" : undefined}
-        onclick={() => { section = item; error = status = ""; }}>{item}</button>
+        disabled={enabling} onclick={() => {
+          if (item !== section) { recoveryCode = restoreCode = ""; restoring = false; }
+          section = item; error = status = "";
+        }}>{item}</button>
     {/each}
   </nav>
   <main class="settings-content">
-    <header><h1>{section}</h1><button class="pill" onclick={close}>Done</button></header>
+    <header><h1>{section}</h1><button class="pill" disabled={enabling} onclick={close}>Done</button></header>
     {#if section === "General"}
       <form onsubmit={(event) => { event.preventDefault(); void run(() => invoke("set_device_name", { device }), "Device name saved"); }}>
         <label>Device name <input bind:value={device} disabled={busy || !info || !$hub.needsSignIn && Boolean($hub.state.user)} required /></label>
@@ -160,6 +221,43 @@
       <p>Clipboard sync is unavailable on desktop.</p>
     {:else if section === "Devices & keys"}
       <dl><dt>This device’s fingerprint</dt><dd><code>{fingerprint || "Unavailable"}</code></dd></dl>
+      <div class="settings-key">
+        <div>
+          <b>Encrypted key backup</b>
+          {#if !$hub.state.connected}<small>Connect to the hub to manage backup.</small>
+          {:else if $hub.state.role === "guest"}<small>Sign in with an account to use key backup.</small>
+          {:else if backupError}<small>{backupError}</small>
+          {:else if backup?.enabled}
+            <small>Revision {backup.revision} · {backup.sync_enabled ? "Sync enabled on this device" : "Restore to enable sync on this device"}</small>
+          {:else if backup}<small>Off</small>
+          {:else}<small>Checking backup…</small>{/if}
+        </div>
+        {#if $hub.state.connected && $hub.state.role !== "guest"}
+          <div>
+            <button class="pill" disabled={busy} onclick={() => void run(refreshBackup)}>Check status</button>
+            {#if backup?.enabled}
+              <button class="pill" disabled={busy || !!recoveryCode} onclick={() => { restoring = true; }}>Restore</button>
+              <button class="pill" disabled={busy || !!recoveryCode} onclick={disableBackup}>Turn off</button>
+            {:else if backup}
+              <button class="pill" disabled={busy || !!recoveryCode} onclick={enableBackup}>Turn on</button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+      {#if recoveryCode}
+        <dl><dt>Save this recovery code. It is shown once.</dt><dd><code>{recoveryCode}</code></dd></dl>
+        <button class="pill" disabled={busy} onclick={() => void run(() => invoke("copy_recovery_code", { code: recoveryCode }), "Recovery code copied")}>Copy code</button>
+        <button class="pill" disabled={busy} onclick={() => { recoveryCode = ""; status = ""; }}>Hide code</button>
+      {/if}
+      {#if restoring && $hub.state.connected && backup?.enabled}
+        <form onsubmit={restoreBackup}>
+          <label>Recovery code <input type="password" bind:value={restoreCode} autocomplete="off" spellcheck={false} required /></label>
+          <div>
+            <button class="primary" disabled={busy || !restoreCode.trim()}>Restore keys</button>
+            <button class="pill" type="button" disabled={busy} onclick={() => { restoreCode = ""; restoring = false; }}>Cancel</button>
+          </div>
+        </form>
+      {/if}
       {#each $hub.channels.filter((room) => room.e2e) as room (room.name)}
         {@const localEpoch = keys.find(([name]) => name === room.name)?.[1]}
         <div class="settings-key">

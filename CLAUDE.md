@@ -150,18 +150,19 @@ serve only files this user sent or downloaded for that channel (rediscovered on 
 solely inside `inbox/<ch>/`). See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, ENCRYPTION.md §6,
 and PLAN.md §15 ("5.5b built").
 
-**Phase 5.5 key backup, built (Go hub and both Go TUIs).** `/e2e backup on` shows a
-random recovery code once. Restore uses hidden input and works with other devices
-offline. The client keeps the derived key in `secrets.bin` and merges UID-bound
-channel keys through revision-checked writes. See ENCRYPTION.md, PROTOCOL.md §6.6
-and PLAN.md §15.
+**Phase 5.5 key backup, built (Go hub, both Go TUIs, and Rust desktop).** Enable
+from `/e2e backup on` or Settings → Devices & keys. Both clients show a random
+recovery code once, accept it through hidden input, and can restore a backup made
+by either client with the source device offline. The client keeps the derived key
+in `secrets.bin` and merges UID-bound channel keys through revision-checked writes.
+See ENCRYPTION.md, PROTOCOL.md §6.6 and PLAN.md §15.
 
 **Phase 5.5 desktop peer storage, built.** The Rust session pins `ok.hub_pub`, verifies
 signed messages and file offers, and serves catch-up from encrypted local archives
 and memory. Desktop can create peer-stored rooms and shows history gaps and unavailable
 files. It keeps verified file bytes in a private cache scoped to the hub, account, and
-channel UID. Settings → Hubs can reset or replace the signing pin. Rust key backup is
-unimplemented. See README.md and PLAN.md §15.
+channel UID. Settings → Hubs can reset or replace the signing pin. See README.md
+and PLAN.md §15.
 
 **Phase 5.5 DM default, built.** New DMs are `store=peers` when the creating client has the
 `peers` cap; `store=hub` opts out. Switching existing hub-stored DMs is not built

@@ -149,7 +149,9 @@ This means:
 
 ### Optional account key backup
 
-Both Go TUIs support these commands from any channel. Backup is off by default.
+Backup is off by default. On desktop, open Settings → Devices & keys → Encrypted key
+backup to check its status, turn it on, restore keys, or turn it off. Both Go TUIs
+support these commands from any channel.
 
 ```
 /e2e backup on       create a backup and show the recovery code once
@@ -158,9 +160,10 @@ Both Go TUIs support these commands from any channel. Backup is off by default.
 /e2e backup off      delete the hub's backup and turn off sync
 ```
 
-Save the recovery code when it appears. On a new device, sign in to the same account
-and hub, then restore. No other device needs to be online. Without the recovery code
-nothing is recoverable from the backup.
+Save the recovery code when it appears. Desktop has a Copy code button. On a new
+device, sign in to the same account and hub, then restore. Both clients can restore a
+backup made by either client with all other devices offline. Restoring requires the
+recovery code.
 
 The client generates 256 random bits plus a 24-bit checksum and displays them as 14
 groups of four Crockford base32 characters. It derives a 32-byte key with

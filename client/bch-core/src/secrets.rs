@@ -127,6 +127,8 @@ pub struct SecretBlob {
     pub e2e_keys: HashMap<String, BTreeMap<i64, String>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub archive_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_backup: Option<crate::client::key_backup::Saved>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }

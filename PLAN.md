@@ -1071,7 +1071,7 @@ The hub pipes them without writing the bytes to disk. The Go classic and Rust se
 tests run both transfer directions, plain and E2E, and exercise catch-up across restarts.
 A real-hub test sends a mixed replay batch to check that Rust discards the tampered entry.
 
-**5.5 key backup built (Go hub and both Go TUIs).** Rust key backup is unimplemented.
+**5.5 key backup built (Go hub, both Go TUIs, and Rust desktop).**
 Differences from §4.2:
 
 - The recovery code uses 256 random bits plus a 24-bit checksum in 14 groups of four
@@ -1083,7 +1083,8 @@ Differences from §4.2:
   storage quota, and includes it in account exports. Account deletion removes it.
   Account restore assigns a new ID and skips the original account's backup.
 - Key changes and reconnects trigger sync. The Go clients support
-  `/e2e backup on|restore|off|status`. The Rust client has no backup controls.
+  `/e2e backup on|restore|off|status`. Desktop offers the same controls in
+  Settings → Devices & keys. Both clients restore each other's backups.
 
 **Phase 5.6: replies and Android (optional).**
 `re` field and its display; Tauri Android build in CI, attached to releases from 5.7 on.

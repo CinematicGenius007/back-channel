@@ -18,6 +18,7 @@ pub enum Error {
     PersistedKey,
 }
 
+#[derive(Clone)]
 pub struct KeyRing {
     identity: StaticSecret,
     channels: HashMap<String, ChanInfo>,
@@ -125,6 +126,28 @@ impl KeyRing {
 
     pub fn chan_key(&self, ch: &str, epoch: i64) -> Option<&[u8; 32]> {
         self.keys.get(&self.slot(ch))?.get(&epoch)
+    }
+
+    pub(crate) fn bound_keys(&self, slot: &str) -> Option<&BTreeMap<i64, [u8; 32]>> {
+        self.keys.get(slot)
+    }
+
+    pub(crate) fn import_bound_keys(
+        &mut self,
+        incoming: impl IntoIterator<Item = (String, BTreeMap<i64, [u8; 32]>)>,
+    ) -> usize {
+        let mut added = 0;
+        for (slot, epochs) in incoming {
+            let local = self.keys.entry(slot.clone()).or_default();
+            for (epoch, key) in epochs {
+                if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(epoch) {
+                    entry.insert(key);
+                    self.requested.remove(&(slot.clone(), epoch));
+                    added += 1;
+                }
+            }
+        }
+        added
     }
 
     pub fn store(&mut self, ch: &str, epoch: i64, key: [u8; 32]) {

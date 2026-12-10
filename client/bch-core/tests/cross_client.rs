@@ -109,7 +109,11 @@ impl GoClient {
     fn recent(&self) -> String {
         format!(
             "Go stdout:\n{}\nGo stderr:\n{}",
-            plain(&self.stdout),
+            plain(&self.stdout)
+                .lines()
+                .filter(|line| !line.split_whitespace().any(is_recovery_code))
+                .collect::<Vec<_>>()
+                .join("\n"),
             plain(&self.stderr)
         )
     }
@@ -183,6 +187,16 @@ impl Drop for GoClient {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn is_recovery_code(word: &str) -> bool {
+    word.len() == 69
+        && word.split('-').all(|group| {
+            group.len() == 4
+                && group
+                    .bytes()
+                    .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
+        })
 }
 
 #[tokio::test]
@@ -329,6 +343,124 @@ async fn classic_tui_and_rust_client_interoperate() {
             .contains(&("go-vault".into(), 1))
     );
     go.call("shut down Rust session", rust.shutdown()).await;
+}
+
+#[tokio::test]
+async fn key_backups_restore_in_both_clients_with_the_source_offline() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let go_source = tempfile::tempdir().unwrap();
+    let go_target = tempfile::tempdir().unwrap();
+    let rust_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let mut go = GoClient::start(&hub, go_source.path());
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+    go.input("/create go-backup-vault e2e=on");
+    go.expect("created #go-backup-vault").await;
+    go.input("message sealed by Go");
+    go.expect("message sealed by Go").await;
+    go.input("/e2e backup on");
+    go.expect("e2e key backup enabled").await;
+    let output = plain(&go.stdout);
+    let code = output
+        .split_once("It is shown once.")
+        .and_then(|(_, after)| after.split_whitespace().find(|word| is_recovery_code(word)))
+        .expect("Go did not display a grouped recovery code");
+    drop(go);
+
+    let (rust, mut events) = Client::start_with_store(rust_dir.path(), store.clone());
+    rust.set_hub(hub.addr(), None).await.unwrap();
+    rust.sign_in("owner", &hub.password).await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let Event::Message { ch, msg } = events.recv().await.unwrap()
+                && ch == "go-backup-vault"
+                && msg.held
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Rust never received held Go ciphertext");
+    assert!(!rust.key_backup_status().await.unwrap().sync_enabled);
+    let typed = code
+        .to_ascii_lowercase()
+        .replace('0', "o")
+        .replace('1', "l");
+    assert_eq!(rust.key_backup_restore(&typed).await.unwrap(), 1);
+    let history = rust.history("go-backup-vault").await.unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|msg| !msg.held && msg.text == "message sealed by Go")
+    );
+    assert!(rust.key_backup_status().await.unwrap().sync_enabled);
+    rust.key_backup_disable().await.unwrap();
+    let off = rust.key_backup_status().await.unwrap();
+    assert!(!off.enabled);
+    assert!(
+        rust.key_status()
+            .await
+            .unwrap()
+            .contains(&("go-backup-vault".into(), 1))
+    );
+
+    let (_, cancelled) = rust.key_backup_enable().await.unwrap();
+    drop(cancelled);
+    assert!(!rust.key_backup_status().await.unwrap().enabled);
+    let (code, upload) = rust.key_backup_enable().await.unwrap();
+    upload.await.unwrap();
+    rust.shutdown().await.unwrap();
+    let (rust, _events) = Client::start_with_store(rust_dir.path(), store);
+    timeout(WAIT, async {
+        loop {
+            match rust.key_backup_status().await {
+                Ok(status) => {
+                    assert!(status.sync_enabled);
+                    break;
+                }
+                Err(bch_core::client::Error::Disconnected) => {
+                    sleep(Duration::from_millis(20)).await
+                }
+                Err(err) => panic!("backup status after restart: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("Rust did not reconnect");
+    // A new channel after enable and restart exercises event-driven merge writes.
+    rust.create_channel("rust-backup-vault", true)
+        .await
+        .unwrap();
+    rust.send("rust-backup-vault", "message sealed by Rust")
+        .await
+        .unwrap();
+    let initial = off.revision + 1;
+    timeout(WAIT, async {
+        loop {
+            if rust.key_backup_status().await.unwrap().revision > initial {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("Rust did not sync the new channel key");
+    rust.shutdown().await.unwrap();
+
+    let mut go = GoClient::start(&hub, go_target.path());
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+    go.input("/e2e backup restore");
+    go.expect("recovery code:").await;
+    go.input(&code);
+    go.expect("restored 2 channel key(s)").await;
+    go.input("/c rust-backup-vault");
+    go.expect("message sealed by Rust").await;
 }
 
 #[tokio::test]

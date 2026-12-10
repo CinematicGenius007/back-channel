@@ -832,7 +832,7 @@ Version 1 uses the following format.
 - The canonical recovery code is 56 characters from
   `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. Base32 encodes 32 random bytes followed by the
   first three bytes of SHA-256 over `"bch-keybackup-phrase-v1\0"` and those random
-  bytes. The Go client displays groups of four, separated by hyphens.
+  bytes. The clients display groups of four, separated by hyphens.
 - The binding consists of three strings in order, each prefixed with its byte length
   as a big-endian uint32. The strings are `ok.hub_pub` (unpadded standard base64
   Ed25519 public key), `account_id` (decimal), and the lowercase account name.

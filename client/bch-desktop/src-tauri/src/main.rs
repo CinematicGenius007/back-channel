@@ -279,6 +279,10 @@ async fn device_fingerprint(state: State<'_, Desktop>) -> Result<String, String>
 
 #[tauri::command]
 fn copy_invite(state: State<'_, Desktop>, link: String) -> Result<(), String> {
+    copy_text(&state, link)
+}
+
+fn copy_text(state: &Desktop, text: String) -> Result<(), String> {
     let mut clipboard = state.clipboard.lock().map_err(error)?;
     if clipboard.is_none() {
         *clipboard = Some(arboard::Clipboard::new().map_err(error)?);
@@ -286,7 +290,7 @@ fn copy_invite(state: State<'_, Desktop>, link: String) -> Result<(), String> {
     clipboard
         .as_mut()
         .ok_or("Clipboard unavailable")?
-        .set_text(link)
+        .set_text(text)
         .map_err(error)
 }
 
@@ -671,6 +675,40 @@ async fn key_status(state: State<'_, Desktop>) -> Result<Vec<(String, i64)>, Str
 }
 
 #[tauri::command]
+async fn key_backup_status(
+    state: State<'_, Desktop>,
+) -> Result<bch_core::client::KeyBackupStatus, String> {
+    state.client.key_backup_status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn key_backup_enable(
+    state: State<'_, Desktop>,
+    recovery: tauri::ipc::Channel<String>,
+) -> Result<(), String> {
+    let (code, upload) = state.client.key_backup_enable().await.map_err(error)?;
+    recovery
+        .send(code)
+        .map_err(|_| "could not display the recovery code".to_owned())?;
+    upload.await.map_err(error)
+}
+
+#[tauri::command]
+async fn key_backup_restore(state: State<'_, Desktop>, code: String) -> Result<usize, String> {
+    state.client.key_backup_restore(&code).await.map_err(error)
+}
+
+#[tauri::command]
+async fn key_backup_disable(state: State<'_, Desktop>) -> Result<(), String> {
+    state.client.key_backup_disable().await.map_err(error)
+}
+
+#[tauri::command]
+fn copy_recovery_code(state: State<'_, Desktop>, code: String) -> Result<(), String> {
+    copy_text(&state, code).map_err(|_| "Could not copy the recovery code".into())
+}
+
+#[tauri::command]
 async fn share_keys(state: State<'_, Desktop>, ch: String, rotate: bool) -> Result<(), String> {
     state.client.share_keys(&ch, rotate).await.map_err(error)
 }
@@ -825,6 +863,11 @@ fn main() {
             account_info,
             change_password,
             key_status,
+            key_backup_status,
+            key_backup_enable,
+            key_backup_restore,
+            key_backup_disable,
+            copy_recovery_code,
             share_keys,
             open_data_folder
         ])

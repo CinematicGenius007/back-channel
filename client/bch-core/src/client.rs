@@ -30,11 +30,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch},
     time::{self, Instant},
 };
 
+pub(crate) mod key_backup;
 mod peer_storage;
+
+pub use key_backup::KeyBackupStatus;
 
 const MESSAGE_LIMIT: usize = 2000;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -154,6 +157,8 @@ pub enum Event {
 pub enum Error {
     #[error("{0}")]
     Extension(String),
+    #[error("{0}")]
+    KeyBackup(&'static str),
     #[error("client is stopped")]
     Stopped,
     #[error("client is disconnected")]
@@ -195,6 +200,7 @@ pub struct Client;
 #[derive(Clone)]
 pub struct ClientHandle {
     commands: mpsc::Sender<Command>,
+    backup_retry: Arc<Mutex<bool>>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
@@ -209,11 +215,20 @@ enum Command {
     Setup(RouteConfig, Reply<()>),
     Device(String, Reply<()>),
     Send(Box<Msg>, Reply<()>),
-    Request(Box<Msg>, Option<OutgoingFile>, Reply<Msg>),
+    Request(Box<Msg>, Option<OutgoingFile>, Option<u64>, Reply<Msg>),
     KeepPeerFile(String, Box<Msg>, Vec<u8>, Reply<()>),
     PullFailed(String, Box<Msg>),
     ResetHubKey(Option<String>, Reply<()>),
     KeyStatus(Reply<Vec<(String, i64)>>),
+    BackupContext(Reply<key_backup::Context>),
+    BackupKeys(u64, Reply<key_backup::Keys>),
+    BackupSave(
+        u64,
+        Option<key_backup::Saved>,
+        key_backup::Keys,
+        Reply<usize>,
+    ),
+    BackupSync(Reply<()>),
     Config(Reply<ClientConfig>),
     DesktopPrefs(String, bool, Reply<()>),
     DeviceTyping(bool, Reply<()>),
@@ -244,19 +259,55 @@ impl Client {
         let (send, commands) = mpsc::channel(32);
         let weak = send.downgrade();
         let (events, receive) = mpsc::channel(256);
+        let (backup_signal, mut backup_changed) = watch::channel(());
+        let backup_retry = Arc::new(Mutex::new(false));
+        let worker_retry = backup_retry.clone();
+        let worker_commands = weak.clone();
+        let worker_events = events.clone();
+        tokio::spawn(async move {
+            while backup_changed.changed().await.is_ok() {
+                let Some(commands) = worker_commands.upgrade() else {
+                    break;
+                };
+                let client = ClientHandle {
+                    commands,
+                    backup_retry: worker_retry.clone(),
+                };
+                let result = {
+                    let mut retry = worker_retry.lock().await;
+                    let result = client.sync_key_backup().await;
+                    *retry = result.is_err();
+                    result
+                };
+                if let Err(err) = result
+                    && !matches!(err, Error::Disconnected | Error::Stopped)
+                {
+                    let _ = worker_events.send(error_event("keybackup", err)).await;
+                }
+            }
+        });
         tokio::spawn(async move {
             match Session::open(
                 dir,
                 store.as_deref().map(|store| store as &dyn KeyStore),
                 events.clone(),
             ) {
-                Ok(session) => session.run(commands, weak).await,
+                Ok(mut session) => {
+                    session.backup_signal = Some(backup_signal);
+                    session.run(commands, weak).await;
+                }
                 Err(err) => {
                     let _ = events.send(error_event("storage", err)).await;
                 }
             }
         });
-        (ClientHandle { commands: send }, receive)
+        (
+            ClientHandle {
+                commands: send,
+                backup_retry,
+            },
+            receive,
+        )
     }
 }
 
@@ -517,7 +568,7 @@ impl ClientHandle {
         msg.rid = format!("{prefix}-{:032x}", rand::rng().random::<u128>());
         time::timeout(
             IO_TIMEOUT,
-            self.call(|reply| Command::Request(Box::new(msg), None, reply)),
+            self.call(|reply| Command::Request(Box::new(msg), None, None, reply)),
         )
         .await?
     }
@@ -626,6 +677,7 @@ impl ClientHandle {
                             uid,
                             bytes,
                         }),
+                        None,
                         reply,
                     )
                 }),
@@ -731,6 +783,9 @@ struct Session<'a> {
     typing_supported: bool,
     profile: Profile,
     hub_sign_key: Option<[u8; 32]>,
+    backup_supported: bool,
+    backup_link: u64,
+    backup_signal: Option<watch::Sender<()>>,
     archive: Option<Archive>,
     max_file: i64,
     file_pulls: tokio::task::JoinSet<()>,
@@ -902,6 +957,9 @@ impl<'a> Session<'a> {
             typing_supported: false,
             profile,
             hub_sign_key: None,
+            backup_supported: false,
+            backup_link: 0,
+            backup_signal: None,
             archive: None,
             max_file: 0,
             file_pulls: tokio::task::JoinSet::new(),
@@ -925,9 +983,21 @@ impl<'a> Session<'a> {
     }
 
     fn save_keys(&mut self) -> Result<(), Error> {
+        let before = std::mem::take(&mut self.blob.e2e_keys);
         self.keys.to_blob(&mut self.blob)?;
         self.secrets.save(&self.blob)?;
+        if before != self.blob.e2e_keys {
+            self.signal_backup();
+        }
         Ok(())
+    }
+
+    fn signal_backup(&self) {
+        if self.blob.key_backup.is_some()
+            && let Some(signal) = &self.backup_signal
+        {
+            signal.send_replace(());
+        }
     }
 
     fn save_config(&self) -> io::Result<()> {
@@ -956,7 +1026,7 @@ impl<'a> Session<'a> {
             v: 3,
             device: self.config.device.clone(),
             r#pub: self.keys.public_key(),
-            caps: ["dm", "typing", "relay", "prefs", "peers"]
+            caps: ["dm", "typing", "relay", "prefs", "peers", "keybackup"]
                 .map(str::to_owned)
                 .into(),
             auth: Some(auth),
@@ -1135,6 +1205,26 @@ impl<'a> Session<'a> {
                             .collect();
                         let _ = reply.send(Ok(keys));
                     }
+                    Some(Command::BackupContext(reply)) => {
+                        let result = if conn.is_some() { self.backup_context() } else { Err(Error::Disconnected) };
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::BackupKeys(link, reply)) => {
+                        let result = if conn.is_some() && self.backup_link == link {
+                            Ok(self.backup_keys())
+                        } else { Err(Error::Disconnected) };
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::BackupSave(link, saved, keys, reply)) => {
+                        let result = if conn.is_some() && self.backup_link == link {
+                            self.backup_save(saved, keys).await
+                        } else { Err(Error::Disconnected) };
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::BackupSync(reply)) => {
+                        self.signal_backup();
+                        let _ = reply.send(Ok(()));
+                    }
                     Some(Command::File(ch, id, reply)) => {
                         let result = if conn.is_some() { self.file_context(&ch, id) } else { Err(Error::Disconnected) };
                         let _ = reply.send(result);
@@ -1165,9 +1255,13 @@ impl<'a> Session<'a> {
                         }
                         let _ = reply.send(result);
                     }
-                    Some(Command::Request(msg, file, reply)) => {
+                    Some(Command::Request(msg, file, link, reply)) => {
                         pending.retain(|_, pending| !pending.reply.is_closed());
                         if reply.is_closed() {
+                            continue;
+                        }
+                        if link.is_some_and(|link| link != self.backup_link) {
+                            let _ = reply.send(Err(Error::Disconnected));
                             continue;
                         }
                         if let Some(file) = &file
@@ -1379,6 +1473,8 @@ impl<'a> Session<'a> {
         route: transport::Route,
     ) -> Result<(), Error> {
         self.pin_hub_signing_key(&ok)?;
+        self.backup_link = self.backup_link.wrapping_add(1);
+        self.backup_supported = ok.caps.iter().any(|cap| cap == "keybackup");
         self.max_file = ok.limits.as_ref().map_or(0, |limits| limits.max_file);
         self.config.routes.learn_route(&ok, &route);
         self.extension_policy(if ok.ext_policy.is_empty() {
@@ -1418,6 +1514,7 @@ impl<'a> Session<'a> {
         }
         self.state(true, path).await;
         self.emit(Event::Channels(self.infos.clone())).await;
+        self.signal_backup();
         Ok(())
     }
 
@@ -1588,6 +1685,33 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    async fn release_held_keys(&mut self, ch: &str) -> Result<(), Error> {
+        let mut released = Vec::new();
+        if let Some(state) = self.channels.get_mut(ch) {
+            state
+                .requested
+                .retain(|&epoch| self.keys.chan_key(ch, epoch).is_none());
+            for (item, held) in &mut state.messages {
+                if let Some(raw) = held
+                    && let Ok(clear) = display_message(raw, &self.keys)
+                    && !clear.held
+                {
+                    *item = clear.clone();
+                    *held = None;
+                    released.push(clear);
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.save_config()?;
+        }
+        for msg in released {
+            self.extension_message(ch, &msg);
+            self.emit(Event::Message { ch: ch.into(), msg }).await;
+        }
+        Ok(())
+    }
+
     async fn incoming(&mut self, conn: &mut Conn, msg: Msg) -> Result<(), Error> {
         let ch = msg.ch.clone();
         match msg.t.as_str() {
@@ -1654,29 +1778,7 @@ impl<'a> Session<'a> {
                     }
                     self.save_keys()?;
                     self.emit(Event::Channels(self.infos.clone())).await;
-                    let mut released = Vec::new();
-                    if let Some(state) = self.channels.get_mut(&ch) {
-                        state.requested.remove(&msg.epoch);
-                        for (item, held) in &mut state.messages {
-                            if let Some(raw) = held
-                                && raw.epoch == msg.epoch
-                                && let Ok(clear) = display_message(raw, &self.keys)
-                            {
-                                *item = clear.clone();
-                                *held = None;
-                                released.push(clear);
-                            }
-                        }
-                    }
-                    self.save_config()?;
-                    for msg in released {
-                        self.extension_message(&ch, &msg);
-                        self.emit(Event::Message {
-                            ch: ch.clone(),
-                            msg,
-                        })
-                        .await;
-                    }
+                    self.release_held_keys(&ch).await?;
                 }
             }
             "settings" => {
