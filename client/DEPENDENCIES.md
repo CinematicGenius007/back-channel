@@ -19,6 +19,7 @@ in the package manifest, and `Cargo.lock` is committed. Adding a crate means add
 | serde_json | 1.0.154 | Encodes and decodes protocol frames and reads the shared test vectors and conformance scripts. |
 | tokio | 1.54.1 | Provides async TCP, buffered I/O, process supervision, channels, and timeouts for protocol connections, route racing, and conformance tests. |
 | rustls | 0.23.46 | Verifies pinned hub certificates with TLS 1.3 and relay certificates with CA roots using the ring provider. |
+| ring | 0.17.14 | Verifies Ed25519 peer-storage headers. This is the same crate and version rustls already uses through its ring provider. |
 | tokio-rustls | 0.26.6 | Runs the rustls handshake and encrypted I/O over Tokio streams. |
 | webpki-roots | 1.0.12 | Mozilla root CA bundle used by rustls to verify `wss://` relay certificates without platform TLS libraries. |
 | tokio-tungstenite | 0.30.0 | RFC 6455 WebSocket upgrade and framing over Tokio TCP and rustls streams for the relay transport (`handshake` only, keeping the ring-only rustls setup). |

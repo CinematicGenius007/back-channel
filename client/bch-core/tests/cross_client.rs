@@ -22,6 +22,7 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(10);
+static HUB_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct GoClient {
     child: Child,
@@ -186,6 +187,7 @@ impl Drop for GoClient {
 
 #[tokio::test]
 async fn classic_tui_and_rust_client_interoperate() {
+    let _guard = HUB_TEST.lock().await;
     let hub = Hub::start(&[]).unwrap();
     let go_dir = tempfile::tempdir().unwrap();
     let rust_dir = tempfile::tempdir().unwrap();
@@ -327,4 +329,187 @@ async fn classic_tui_and_rust_client_interoperate() {
             .contains(&("go-vault".into(), 1))
     );
     go.call("shut down Rust session", rust.shutdown()).await;
+}
+
+#[tokio::test]
+async fn peer_rooms_exchange_messages_files_and_archive_history() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let go_dir = tempfile::tempdir().unwrap();
+    let rust_dir = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let mut go = GoClient::start(&hub, go_dir.path());
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+    go.input("/admin useradd rust-peer cross-client-password");
+    go.expect("created rust-peer").await;
+    go.input("/admin set allow_user_channels on");
+    go.expect("settings updated").await;
+    let (rust, mut events) = Client::start_with_store(rust_dir.path(), store.clone());
+    go.call("configure Rust hub", rust.set_hub(hub.addr(), None))
+        .await;
+    go.call(
+        "sign in Rust peer",
+        rust.sign_in("rust-peer", "cross-client-password"),
+    )
+    .await;
+    let rooms = [("peers-plain", false), ("peers-vault", true)];
+    let mut downloaded = Vec::new();
+    for (room, sealed) in rooms {
+        go.call(
+            "create peer room",
+            rust.create_channel_with_storage(room, sealed, true),
+        )
+        .await;
+        let invite = go
+            .call(
+                "invite Go to peer room",
+                rust.invite(room, Default::default()),
+            )
+            .await;
+        go.input(&format!("/join {invite}"));
+        go.expect(&format!("joined #{room}")).await;
+        if sealed {
+            go.expect(&format!("channel key received for #{room}"))
+                .await;
+        }
+        let text = format!("hello from Go in {room}");
+        go.input(&text);
+        assert_eq!(
+            go.message(&mut events, room, &text).await.epoch,
+            i64::from(sealed)
+        );
+        let text = format!("hello from Rust in {room}");
+        go.call("Rust peer message", rust.send(room, &text)).await;
+        go.expect(&text).await;
+
+        let go_name = format!("{room}-go.bin");
+        let source = files.path().join(&go_name);
+        let go_bytes = b"peer Go bytes\0\xff";
+        std::fs::write(&source, go_bytes).unwrap();
+        go.input(&format!("/send {}", source.display()));
+        let offer = go.message(&mut events, room, &go_name).await;
+        assert_eq!(offer.from, "owner");
+        let saved = go
+            .call(
+                "Rust fetches Go peer file",
+                rust.download(room, offer.id, rust_dir.path()),
+            )
+            .await;
+        assert_eq!(std::fs::read(saved).unwrap(), go_bytes);
+        downloaded.push((room, offer.id));
+
+        let rust_name = format!("{room}-rust.bin");
+        let source = files.path().join(&rust_name);
+        let rust_bytes = b"peer Rust bytes\0\xfe";
+        std::fs::write(&source, rust_bytes).unwrap();
+        let sent = go
+            .call("Rust offers peer file", rust.upload(room, &source))
+            .await;
+        let offer = go.message(&mut events, room, &rust_name).await;
+        assert_eq!(offer.fid, sent.fid);
+        assert_eq!(sent.name != rust_name, sealed);
+        go.expect(&format!("#{} 📎 {rust_name}", offer.id)).await;
+        go.input(&format!("/get {}", offer.id));
+        let saved = go_dir.path().join("inbox").join(room).join(rust_name);
+        go.until("Go saves Rust peer file", || saved.is_file())
+            .await;
+        assert_eq!(std::fs::read(saved).unwrap(), rust_bytes);
+    }
+
+    go.call("shut down Rust session", rust.shutdown()).await;
+    for (room, _) in rooms {
+        go.input(&format!("/c {room}"));
+        let text = format!("written by Go while Rust is offline in {room}");
+        go.input(&text);
+        go.expect(&text).await;
+    }
+    let (rust, mut events) = Client::start_with_store(rust_dir.path(), store.clone());
+    for (room, _) in rooms {
+        let text = format!("written by Go while Rust is offline in {room}");
+        go.within("Rust catches up from Go", async {
+            loop {
+                if rust
+                    .history(room)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.text == text && msg.hist && !msg.held)
+                {
+                    return;
+                }
+                if let Ok(Event::Error { code, text }) = events.try_recv() {
+                    panic!("{code}: {text}");
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    go.input("/c peers-plain");
+    let source = files.path().join("only-go.bin");
+    std::fs::write(&source, b"only Go has these bytes").unwrap();
+    go.input(&format!("/send {}", source.display()));
+    let unavailable = go.message(&mut events, "peers-plain", "only-go.bin").await;
+    drop(go);
+    timeout(WAIT, async {
+        loop {
+            if matches!(events.recv().await.unwrap(), Event::Presence { ch, peers, .. }
+                if ch == "peers-plain" && !peers.iter().any(|peer| peer == "owner"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rust.download("peers-plain", unavailable.id, rust_dir.path())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "no online device holds this file"
+    );
+    for (room, id) in downloaded {
+        let saved = timeout(WAIT, rust.download(room, id, rust_dir.path()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), b"peer Go bytes\0\xff");
+    }
+    for (room, _) in rooms {
+        let text = format!("written by Rust while Go is offline in {room}");
+        rust.send(room, &text).await.unwrap();
+        timeout(WAIT, async {
+            loop {
+                if matches!(events.recv().await.unwrap(), Event::Message { msg, .. } if msg.text == text) { break; }
+            }
+        }).await.unwrap();
+    }
+    rust.shutdown().await.unwrap();
+    let (_rust, mut events) = Client::start_with_store(rust_dir.path(), store);
+    timeout(WAIT, async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                Event::State {
+                    connected: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut go = GoClient::start(&hub, go_dir.path());
+    go.expect("connected · owner@").await;
+    for (room, _) in rooms {
+        go.input(&format!("/c {room}"));
+        go.expect(&format!("written by Rust while Go is offline in {room}"))
+            .await;
+    }
 }

@@ -9,6 +9,7 @@ pub mod http;
 pub mod joinlink;
 pub mod keys;
 pub mod packs;
+mod peers;
 pub mod prefs;
 pub mod proto;
 pub mod secrets;

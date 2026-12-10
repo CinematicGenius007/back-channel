@@ -564,10 +564,16 @@ device holding it is online; when none is, `/get` reports `no online device hold
 file`. One-shot `bch send` refuses files in `store=peers` channels because it exits
 immediately and cannot stay online to serve them.
 
-Peer storage is **not** encryption — the hub still sees message text and file bytes in
-transit unless `e2e=on` is also set. Clients pin the hub's signing key per hub and refuse
-to connect if it changes; only after the hub owner confirms a key replacement, reset the
-pin with `bch -hub-key reset`. See **ADMIN-GUIDE.md** §8a and **PROTOCOL.md** §3c.
+In the desktop app, select **Peer storage** when creating a room. Use **Attach** and
+**Download** to share files. Desktop keeps signed history in an encrypted local archive
+and saves a private copy of the wire bytes for each file it sends or downloads. This lets
+it serve the same bytes after a restart when the signed offer is still available.
+
+The hub can read peer-stored messages and files in transit unless the channel also has
+E2E encryption enabled. Clients pin the hub signing key and refuse to connect if it
+changes. Once the hub owner confirms a replacement, reset the pin in **Settings → Hubs**
+on desktop or with `bch -hub-key reset` in the terminal. See **ADMIN-GUIDE.md** §8a and
+**PROTOCOL.md** §3c.
 
 ### Bots
 

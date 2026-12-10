@@ -326,7 +326,7 @@
         {:else}<strong>No rooms yet</strong>{/if}
       </header>
     <MessageList {messages} {channel} {dragging} {fileCard} bind:scroll />
-    <Composer {typers} {error} {draft} setDraft={(text) => drafts[draftKey] = text} {canSend} {transferring} {sending} placeholder={active ? `Message ${roomLabel(active)}${active.e2e ? " · encrypted" : ""}` : "Select a room"} {composerKey} {send} attach={() => void transfer("attach", { ch: channel })} />
+    <Composer {typers} {error} gap={$hub.historyGaps.get(channel) ?? ""} {draft} setDraft={(text) => drafts[draftKey] = text} {canSend} {transferring} {sending} placeholder={active ? `Message ${roomLabel(active)}${active.e2e ? " · encrypted" : ""}` : "Select a room"} {composerKey} {send} attach={() => void transfer("attach", { ch: channel })} />
     </main>
     {#if !popChannel}<RightPanel {tab} setTab={(item) => tab = item} {active} {roomLabel} {roomFiles} {peers} {fingerprint} {canInvite} {openSheet} {fileCard} />{/if}
   </div>

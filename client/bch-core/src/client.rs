@@ -2,15 +2,17 @@
 //!
 //! Each device uses its own data directory. Routes and replay cursors live in
 //! `config.json`. The `private` subdirectory holds the sealed session and keys.
-//! History is kept in memory, so a restart resumes at the saved cursor and
-//! populates history with messages received after that cursor.
+//! Hub-stored history resumes at the saved cursor. Peer-stored history uses
+//! signed wire records from the local archive and from online peers.
 use crate::{
+    archive::{Archive, hub_id},
     conn::{self, Conn},
     e2e::key_fingerprint,
     files,
     http::HubHttp,
     joinlink,
     keys::{KeyRing, key_request},
+    peers::{self, History},
     prefs::{PrefsConfig, Profile},
     proto::{Auth, ChanInfo, Msg},
     secrets::{KeyStore, SecretBlob, Secrets},
@@ -32,6 +34,8 @@ use tokio::{
     time::{self, Instant},
 };
 
+mod peer_storage;
+
 const MESSAGE_LIMIT: usize = 2000;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -49,6 +53,7 @@ pub struct ClientConfig {
     pub user: String,
     pub last_ids: BTreeMap<String, i64>,
     pub channel_uids: BTreeMap<String, String>,
+    pub hub_sign_pubs: BTreeMap<String, String>,
 }
 
 impl ClientConfig {
@@ -80,6 +85,8 @@ pub struct Message {
     pub fid: String,
     pub size: i64,
     pub epoch: i64,
+    #[serde(skip_serializing_if = "crate::proto::is_zero")]
+    pub seq: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +101,10 @@ struct FileContext {
     session: String,
     key: Option<([u8; 32], i64)>,
     message: Option<Message>,
+    peer_store: bool,
+    offer: Option<Msg>,
+    max_file: i64,
+    uid: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -128,6 +139,10 @@ pub enum Event {
         ch: String,
         ids: Vec<i64>,
     },
+    HistoryGap {
+        ch: String,
+        text: String,
+    },
     Error {
         code: String,
         text: String,
@@ -149,6 +164,10 @@ pub enum Error {
     NoChannel,
     #[error("file message is no longer available")]
     NoFile,
+    #[error(
+        "HUB SIGNING KEY CHANGED — refusing to connect. Pinned {pinned}, received {received}. Ask the hub owner to confirm the change, then reset or replace the signing key in Settings."
+    )]
+    HubSigningKey { pinned: String, received: String },
     #[error(transparent)]
     File(#[from] files::Error),
     #[error("TLS hub requires a pinned fingerprint")]
@@ -190,7 +209,10 @@ enum Command {
     Setup(RouteConfig, Reply<()>),
     Device(String, Reply<()>),
     Send(Box<Msg>, Reply<()>),
-    Request(Box<Msg>, Reply<Msg>),
+    Request(Box<Msg>, Option<OutgoingFile>, Reply<Msg>),
+    KeepPeerFile(String, Box<Msg>, Vec<u8>, Reply<()>),
+    PullFailed(String, Box<Msg>),
+    ResetHubKey(Option<String>, Reply<()>),
     KeyStatus(Reply<Vec<(String, i64)>>),
     Config(Reply<ClientConfig>),
     DesktopPrefs(String, bool, Reply<()>),
@@ -220,6 +242,7 @@ impl Client {
         store: Option<Arc<dyn KeyStore + Send>>,
     ) -> (ClientHandle, mpsc::Receiver<Event>) {
         let (send, commands) = mpsc::channel(32);
+        let weak = send.downgrade();
         let (events, receive) = mpsc::channel(256);
         tokio::spawn(async move {
             match Session::open(
@@ -227,7 +250,7 @@ impl Client {
                 store.as_deref().map(|store| store as &dyn KeyStore),
                 events.clone(),
             ) {
-                Ok(session) => session.run(commands).await,
+                Ok(session) => session.run(commands, weak).await,
                 Err(err) => {
                     let _ = events.send(error_event("storage", err)).await;
                 }
@@ -361,11 +384,23 @@ impl ClientHandle {
         name: impl Into<String>,
         encrypted: bool,
     ) -> Result<(), Error> {
-        let args = [
+        self.create_channel_with_storage(name, encrypted, false)
+            .await
+    }
+
+    pub async fn create_channel_with_storage(
+        &self,
+        name: impl Into<String>,
+        encrypted: bool,
+        peer_storage: bool,
+    ) -> Result<(), Error> {
+        let mut args = BTreeMap::from([
             ("name".into(), name.into()),
             ("e2e".into(), if encrypted { "on" } else { "off" }.into()),
-        ]
-        .into();
+        ]);
+        if peer_storage {
+            args.insert("store".into(), "peers".into());
+        }
         self.request(Msg {
             t: "cmd".into(),
             name: "create".into(),
@@ -482,9 +517,15 @@ impl ClientHandle {
         msg.rid = format!("{prefix}-{:032x}", rand::rng().random::<u128>());
         time::timeout(
             IO_TIMEOUT,
-            self.call(|reply| Command::Request(Box::new(msg), reply)),
+            self.call(|reply| Command::Request(Box::new(msg), None, reply)),
         )
         .await?
+    }
+
+    /// Reset the current hub's signing pin, or replace it with a key confirmed by its owner.
+    pub async fn reset_hub_signing_key(&self, replacement: Option<String>) -> Result<(), Error> {
+        self.call(|reply| Command::ResetHubKey(replacement, reply))
+            .await
     }
 
     pub async fn invite(&self, ch: &str, args: BTreeMap<String, String>) -> Result<String, Error> {
@@ -523,7 +564,13 @@ impl ClientHandle {
 
     pub async fn upload(&self, ch: &str, path: &Path) -> Result<files::UploadReply, Error> {
         let FileContext {
-            http, session, key, ..
+            http,
+            session,
+            key,
+            peer_store,
+            max_file,
+            uid,
+            ..
         } = self
             .call(|reply| Command::File(ch.into(), None, reply))
             .await?;
@@ -533,12 +580,64 @@ impl ClientHandle {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid attachment name")
             })?;
-        if !tokio::fs::metadata(path).await?.is_file() {
+        let meta = tokio::fs::metadata(path).await?;
+        if !meta.is_file() {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidInput, "choose a regular file").into(),
             );
         }
+        if peer_store
+            && max_file > 0
+            && meta
+                .len()
+                .saturating_add(if key.is_some() { 28 } else { 0 })
+                > max_file as u64
+        {
+            return Err(io::Error::other("file exceeds the hub's size limit").into());
+        }
         let bytes = tokio::fs::read(path).await?;
+        if peer_store {
+            let (wire_name, bytes, epoch) = if let Some((key, epoch)) = key {
+                (
+                    crate::e2e::encrypt_name(&key, ch, epoch, name).map_err(files::Error::from)?,
+                    crate::e2e::encrypt_file(&key, ch, epoch, &bytes)
+                        .map_err(files::Error::from)?,
+                    epoch,
+                )
+            } else {
+                (name.to_owned(), bytes, 0)
+            };
+            let msg = Msg {
+                rid: format!("fileoffer-{:032x}", rand::rng().random::<u128>()),
+                name: wire_name,
+                size: bytes.len() as i64,
+                sha256: peers::sha256(&bytes),
+                epoch,
+                device: http.device,
+                ..frame("fileoffer", ch)
+            };
+            let res = time::timeout(
+                IO_TIMEOUT,
+                self.call(|reply| {
+                    Command::Request(
+                        Box::new(msg),
+                        Some(OutgoingFile {
+                            session,
+                            uid,
+                            bytes,
+                        }),
+                        reply,
+                    )
+                }),
+            )
+            .await??;
+            return Ok(files::UploadReply {
+                fid: res.fid,
+                size: res.size as u64,
+                name: res.name,
+                sha256: res.sha256,
+            });
+        }
         Ok(files::upload(
             &http,
             &session,
@@ -557,22 +656,41 @@ impl ClientHandle {
             session,
             key,
             message,
+            offer,
+            ..
         } = self
             .call(|reply| Command::File(ch.into(), Some(msg_id), reply))
             .await?;
         let message = message.ok_or(Error::NoFile)?;
-        let (_, bytes) = files::download(
-            &http,
-            &session,
-            &message.fid,
-            key.as_ref().map(|(key, epoch)| (ch, key, *epoch)),
-        )
-        .await?;
+        let (bytes, held) = if let Some(offer) = offer {
+            let wire = files::download_peer(&http, &session, &offer).await?;
+            if let Some((key, epoch)) = key {
+                let plain =
+                    crate::e2e::decrypt_file(&key, ch, epoch, &wire).map_err(files::Error::from)?;
+                (plain, Some((offer, wire)))
+            } else {
+                (wire.clone(), Some((offer, wire)))
+            }
+        } else {
+            let (_, bytes) = files::download(
+                &http,
+                &session,
+                &message.fid,
+                key.as_ref().map(|(key, epoch)| (ch, key, *epoch)),
+            )
+            .await?;
+            (bytes, None)
+        };
         let dest = dest.to_path_buf();
-        tokio::task::spawn_blocking(move || save_download(&dest, &message.text, &bytes))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(Error::from)
+        let saved =
+            tokio::task::spawn_blocking(move || save_download(&dest, &message.text, &bytes))
+                .await
+                .map_err(io::Error::other)??;
+        if let Some((offer, wire)) = held {
+            self.call(|reply| Command::KeepPeerFile(session, Box::new(offer), wire, reply))
+                .await?;
+        }
+        Ok(saved)
     }
 
     async fn submit(&self, msg: Msg) -> Result<(), Error> {
@@ -592,6 +710,8 @@ struct Channel {
     typing: HashMap<String, Instant>,
     last_typing: Option<Instant>,
     requested: BTreeSet<i64>,
+    history: History,
+    offers: BTreeMap<i64, Msg>,
 }
 
 struct Session<'a> {
@@ -610,6 +730,22 @@ struct Session<'a> {
     typing_enabled: bool,
     typing_supported: bool,
     profile: Profile,
+    hub_sign_key: Option<[u8; 32]>,
+    archive: Option<Archive>,
+    max_file: i64,
+    file_pulls: tokio::task::JoinSet<()>,
+    command_tx: Option<mpsc::WeakSender<Command>>,
+}
+
+struct Pending {
+    reply: Reply<Msg>,
+    file: Option<Vec<u8>>,
+}
+
+struct OutgoingFile {
+    session: String,
+    uid: String,
+    bytes: Vec<u8>,
 }
 
 type Login = (Conn, Msg, String, transport::Route);
@@ -691,6 +827,13 @@ impl<'a> Session<'a> {
             })
             .transpose()?;
         let epoch = message.as_ref().map_or(info.epoch, |msg| msg.epoch);
+        let offer = id.and_then(|id| self.channels.get(ch)?.offers.get(&id).cloned());
+        if let Some(offer) = &offer
+            && (info.store != "peers"
+                || !Self::current_peer_entry(info, &self.channels[ch].history, offer))
+        {
+            return Err(Error::NoFile);
+        }
         let key = (if id.is_some() { epoch > 0 } else { info.e2e })
             .then(|| {
                 self.keys
@@ -703,18 +846,25 @@ impl<'a> Session<'a> {
                     })
             })
             .transpose()?;
-        let routes = &self.config.routes;
-        let http = HubHttp::from_routes(
-            transport::candidates_for(routes, transport::Service::File),
-            (!routes.fingerprint.is_empty()).then_some(routes.fingerprint.as_str()),
-        )
-        .with_device(self.config.device.clone());
         Ok(FileContext {
-            http,
+            http: self.file_http(),
             session: self.blob.session.clone(),
             key,
             message,
+            peer_store: info.store == "peers",
+            offer,
+            max_file: self.max_file,
+            uid: info.uid.clone(),
         })
+    }
+
+    fn file_http(&self) -> HubHttp {
+        let routes = &self.config.routes;
+        HubHttp::from_routes(
+            transport::candidates_for(routes, transport::Service::File),
+            (!routes.fingerprint.is_empty()).then_some(routes.fingerprint.as_str()),
+        )
+        .with_device(self.config.device.clone())
     }
     fn open(
         dir: PathBuf,
@@ -751,6 +901,11 @@ impl<'a> Session<'a> {
             typing_enabled: false,
             typing_supported: false,
             profile,
+            hub_sign_key: None,
+            archive: None,
+            max_file: 0,
+            file_pulls: tokio::task::JoinSet::new(),
+            command_tx: None,
         })
     }
 
@@ -801,7 +956,9 @@ impl<'a> Session<'a> {
             v: 3,
             device: self.config.device.clone(),
             r#pub: self.keys.public_key(),
-            caps: ["dm", "typing", "relay", "prefs"].map(str::to_owned).into(),
+            caps: ["dm", "typing", "relay", "prefs", "peers"]
+                .map(str::to_owned)
+                .into(),
             auth: Some(auth),
             ..Default::default()
         }
@@ -810,7 +967,10 @@ impl<'a> Session<'a> {
     fn reset_account(&mut self) -> Result<(), Error> {
         let _ = self.extensions.configure("none");
         self.active.clear();
-        self.blob = SecretBlob::default();
+        self.blob = SecretBlob {
+            archive_key: std::mem::take(&mut self.blob.archive_key),
+            ..Default::default()
+        };
         self.keys = KeyRing::new();
         self.config.user.clear();
         self.profile = Profile::new();
@@ -824,6 +984,9 @@ impl<'a> Session<'a> {
     }
 
     fn clear_channels(&mut self) {
+        self.file_pulls.abort_all();
+        self.archive = None;
+        self.hub_sign_key = None;
         self.infos.clear();
         self.channels.clear();
         self.role.clear();
@@ -856,9 +1019,14 @@ impl<'a> Session<'a> {
         }
     }
 
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        command_tx: mpsc::WeakSender<Command>,
+    ) {
+        self.command_tx = Some(command_tx);
         let mut conn: Option<Conn> = None;
-        let mut pending: HashMap<String, Reply<Msg>> = HashMap::new();
+        let mut pending: HashMap<String, Pending> = HashMap::new();
         let mut auth: Option<(Auth, Reply<()>)> = None;
         let mut dialing = None;
         let mut backoff = 1;
@@ -971,14 +1139,48 @@ impl<'a> Session<'a> {
                         let result = if conn.is_some() { self.file_context(&ch, id) } else { Err(Error::Disconnected) };
                         let _ = reply.send(result);
                     }
-                    Some(Command::Request(msg, reply)) => {
-                        pending.retain(|_, reply| !reply.is_closed());
+                    Some(Command::KeepPeerFile(session, offer, bytes, reply)) => {
+                        let result = if let Some(conn) = conn.as_mut().filter(|_| self.blob.session == session) {
+                            self.keep_peer_file(conn, &offer, bytes).await
+                        } else {
+                            Err(Error::Disconnected)
+                        };
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::PullFailed(session, nack)) => {
+                        if let Some(conn) = conn.as_mut().filter(|_| self.blob.session == session) {
+                            let _ = write(conn, &nack).await;
+                        }
+                    }
+                    Some(Command::ResetHubKey(replacement, reply)) => {
+                        let result = self.reset_hub_signing_key(replacement);
+                        if result.is_ok() {
+                            self.forget_peer_history().await;
+                            dialing = None;
+                            if conn.take().is_some() {
+                                self.disconnected().await;
+                            }
+                            retry_at = Instant::now();
+                            backoff = 1;
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::Request(msg, file, reply)) => {
+                        pending.retain(|_, pending| !pending.reply.is_closed());
                         if reply.is_closed() {
+                            continue;
+                        }
+                        if let Some(file) = &file
+                            && (file.session != self.blob.session
+                                || !self.infos.iter().any(|info| info.name == msg.ch && info.uid == file.uid
+                                    && info.store == "peers" && (!info.e2e || info.epoch == msg.epoch)))
+                        {
+                            let _ = reply.send(Err(Error::NoChannel));
                             continue;
                         }
                         let rid = msg.rid.clone();
                         match self.send_frame(conn.as_mut(), *msg).await {
-                            Ok(()) => { pending.insert(rid, reply); }
+                            Ok(()) => { pending.insert(rid, Pending { reply, file: file.map(|file| file.bytes) }); }
                             Err(err) => {
                                 if matches!(err, Error::Connection(_) | Error::Timeout(_)) {
                                     drop(conn.take());
@@ -1114,7 +1316,7 @@ impl<'a> Session<'a> {
                     }
                 }, if conn.is_some() => {
                     let result = match (incoming, conn.as_mut()) {
-                        (Ok(msg), Some(conn)) if msg.t == "res" => {
+                        (Ok(msg), Some(conn)) if matches!(msg.t.as_str(), "res" | "err") && pending.contains_key(&msg.rid) => {
                             self.command_reply(conn, msg, &mut pending).await
                         }
                         (Ok(msg), Some(conn)) => self.incoming(conn, msg).await,
@@ -1134,15 +1336,17 @@ impl<'a> Session<'a> {
                 }
             }
             if conn.is_none() {
-                for (_, reply) in pending.drain() {
-                    let _ = reply.send(Err(Error::Disconnected));
+                for (_, pending) in pending.drain() {
+                    let _ = pending.reply.send(Err(Error::Disconnected));
                 }
             }
         }
     }
 
     async fn disconnected(&mut self) {
+        self.file_pulls.abort_all();
         self.role.clear();
+        self.hub_sign_key = None;
         self.state(false, String::new()).await;
         let mut cleared = Vec::new();
         for (ch, state) in &mut self.channels {
@@ -1154,6 +1358,8 @@ impl<'a> Session<'a> {
             state.typing.clear();
             state.requested.clear();
             state.last_typing = None;
+            state.history.synced = false;
+            state.history.request = None;
         }
         for ch in cleared {
             self.emit(Event::Presence {
@@ -1172,6 +1378,8 @@ impl<'a> Session<'a> {
         path: String,
         route: transport::Route,
     ) -> Result<(), Error> {
+        self.pin_hub_signing_key(&ok)?;
+        self.max_file = ok.limits.as_ref().map_or(0, |limits| limits.max_file);
         self.config.routes.learn_route(&ok, &route);
         self.extension_policy(if ok.ext_policy.is_empty() {
             "any"
@@ -1188,6 +1396,9 @@ impl<'a> Session<'a> {
             write(conn, &self.profile.begin_get("desktop-prefs-get")).await?;
         }
         self.config.user = ok.user;
+        if ok.channels.iter().any(|info| info.store == "peers") {
+            self.ensure_archive().await;
+        }
         self.role = ok.role;
         self.typing_supported = ok.caps.iter().any(|cap| cap == "typing");
         self.typing_enabled = self.typing_supported && !ok.typing_off;
@@ -1307,17 +1518,29 @@ impl<'a> Session<'a> {
     async fn command_reply(
         &mut self,
         conn: &mut Conn,
-        msg: Msg,
-        pending: &mut HashMap<String, Reply<Msg>>,
+        mut msg: Msg,
+        pending: &mut HashMap<String, Pending>,
     ) -> Result<(), Error> {
-        let Some(reply) = pending.remove(&msg.rid) else {
+        let Some(Pending { reply, file }) = pending.remove(&msg.rid) else {
             return self.incoming(conn, msg).await;
         };
-        let result = if !msg.ok {
+        let result = if !msg.ok || msg.t != "res" {
             Err(Error::Rejected {
                 code: msg.code,
                 text: msg.text,
             })
+        } else if let Some(bytes) = file {
+            let offer = self
+                .channels
+                .get(&msg.ch)
+                .and_then(|state| state.offers.get(&msg.id))
+                .cloned();
+            if let Some(offer) = offer.filter(|offer| offer.fid == msg.fid) {
+                msg.name.clone_from(&offer.name);
+                self.keep_peer_file(conn, &offer, bytes).await.map(|()| msg)
+            } else {
+                Err(Error::NoFile)
+            }
         } else {
             if let Err(err) = self.apply_command_reply(conn, &msg).await {
                 let _ = reply.send(Err(io::Error::other(err.to_string()).into()));
@@ -1385,7 +1608,35 @@ impl<'a> Session<'a> {
                     Err(err) => self.emit(error_event("prefs", err.to_string())).await,
                 }
             }
-            "msg" | "file" => self.receive_message(conn, msg).await?,
+            "msg" | "file" | "fileoffer" => {
+                let info = self.infos.iter().find(|info| info.name == ch);
+                let peer = info.is_some_and(|info| info.store == "peers");
+                let historical_hub_entry = msg.hist
+                    && self
+                        .channels
+                        .get(&ch)
+                        .is_some_and(|state| !state.history.synced)
+                    && info.is_some_and(|info| !info.e2e || msg.epoch > 0);
+                if peer && (msg.seq != 0 || msg.t == "fileoffer" || !historical_hub_entry) {
+                    self.receive_peer_entry(conn, msg, false).await?;
+                    self.pump_history(conn, &ch).await?;
+                } else if msg.t != "fileoffer" && msg.seq == 0 && msg.sig.is_empty() {
+                    self.receive_message(conn, msg).await?;
+                }
+            }
+            "synced" => self.peer_synced(conn, &msg).await?,
+            "histreq" => self.serve_history(conn, &msg).await?,
+            "histdata" => self.receive_history(conn, msg).await?,
+            "peerjoin" => {
+                if let Some(state) = self.channels.get_mut(&ch) {
+                    let epochs = std::mem::take(&mut state.requested);
+                    for epoch in epochs {
+                        self.request_key(conn, &ch, epoch).await?;
+                    }
+                }
+                self.retry_history(conn, &ch).await?;
+            }
+            "filepull" => self.on_file_pull(conn, msg).await?,
             "keyreq" => {
                 if self.channels.contains_key(&ch)
                     && let Some(share) = self.keys.on_keyreq(&msg)
@@ -1429,15 +1680,37 @@ impl<'a> Session<'a> {
                 }
             }
             "settings" => {
+                let mut changed = Vec::new();
                 for update in msg.channels {
                     if let Some(info) = self.infos.iter_mut().find(|info| info.name == update.name)
                     {
                         info.topic = update.topic;
                         info.readonly = update.readonly;
                         info.expire = update.expire;
+                        if !update.store.is_empty() && info.store != update.store {
+                            info.store = update.store;
+                            changed.push(info.clone());
+                        }
                     }
                 }
                 self.emit(Event::Channels(self.infos.clone())).await;
+                for info in changed {
+                    self.channels
+                        .entry(info.name.clone())
+                        .or_default()
+                        .history
+                        .synced = false;
+                    if info.store == "peers" {
+                        self.ensure_archive().await;
+                        self.subscribe(conn, &info).await?;
+                    } else {
+                        self.emit(Event::HistoryGap {
+                            ch: info.name,
+                            text: String::new(),
+                        })
+                        .await;
+                    }
+                }
             }
             "topic" | "role" => {
                 if let Some(info) = self.infos.iter_mut().find(|info| info.name == ch) {
@@ -1460,6 +1733,9 @@ impl<'a> Session<'a> {
                 for info in msg.channels {
                     let subscribe = !self.channels.contains_key(&info.name) || created;
                     self.update_channel(info.clone());
+                    if info.store == "peers" {
+                        self.ensure_archive().await;
+                    }
                     if created && info.e2e {
                         self.keys.rotate(info.clone());
                     }
@@ -1516,6 +1792,9 @@ impl<'a> Session<'a> {
                         self.request_key(conn, &ch, epoch).await?;
                     }
                 }
+                if msg.t == "join" {
+                    self.retry_history(conn, &ch).await?;
+                }
             }
             "typing" if self.typing_enabled => {
                 if let Some(state) = self.channels.get_mut(&ch) {
@@ -1546,16 +1825,10 @@ impl<'a> Session<'a> {
                 self.emit(Event::Channels(self.infos.clone())).await;
             }
             "deleted" | "purged" | "expired" => {
-                if let Some(state) = self.channels.get_mut(&ch) {
-                    state
-                        .messages
-                        .retain(|(item, _)| item.id != msg.id && !msg.ids.contains(&item.id));
+                if self.channels.contains_key(&ch) {
+                    self.delete_peer_entries(&msg).await;
                     self.save_config()?;
-                    let mut ids = msg.ids;
-                    if msg.id > 0 {
-                        ids.push(msg.id);
-                    }
-                    self.emit(Event::RemovedMessages { ch, ids }).await;
+                    self.pump_history(conn, &ch).await?;
                 }
             }
             "err" => self.emit(error_event(&msg.code, msg.text)).await,
@@ -1707,10 +1980,15 @@ impl<'a> Session<'a> {
         let epoch = raw.epoch;
         let last = self.config.last_ids.entry(ch.clone()).or_default();
         *last = (*last).max(msg.id);
-        if state.messages.len() == MESSAGE_LIMIT {
+        let pos = state
+            .messages
+            .partition_point(|(prior, _)| prior.id <= msg.id);
+        state
+            .messages
+            .insert(pos, (msg.clone(), held.then_some(raw)));
+        if state.messages.len() > MESSAGE_LIMIT {
             state.messages.pop_front();
         }
-        state.messages.push_back((msg.clone(), held.then_some(raw)));
         self.save_config()?;
         self.extension_message(&ch, &msg);
         self.emit(Event::Message {
@@ -1726,16 +2004,17 @@ impl<'a> Session<'a> {
 }
 
 fn display_message(raw: &Msg, keys: &KeyRing) -> Result<Message, Error> {
+    let file = matches!(raw.t.as_str(), "file" | "fileoffer");
     let held = raw.epoch > 0 && keys.chan_key(&raw.ch, raw.epoch).is_none();
     let text = if held {
         String::new()
     } else if raw.epoch == 0 {
-        if raw.t == "file" {
+        if file {
             raw.name.clone()
         } else {
             raw.text.clone()
         }
-    } else if raw.t == "file" {
+    } else if file {
         let key = keys
             .chan_key(&raw.ch, raw.epoch)
             .ok_or_else(|| crate::keys::Error::Missing {
@@ -1755,10 +2034,11 @@ fn display_message(raw: &Msg, keys: &KeyRing) -> Result<Message, Error> {
         text,
         held,
         hist: raw.hist,
-        kind: raw.t.clone(),
+        kind: if file { "file".into() } else { raw.t.clone() },
         fid: raw.fid.clone(),
         size: raw.size,
         epoch: raw.epoch,
+        seq: raw.seq,
     })
 }
 

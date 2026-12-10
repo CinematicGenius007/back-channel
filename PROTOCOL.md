@@ -287,6 +287,7 @@ the `peers` cap receive `"hub_pub":"<base64 raw std, 32 bytes>"` in `ok`. Client
 TLS it is learned inside the pinned TLS connection; over plaintext it is trust-on-first-use.
 A changed `hub_pub` is refused loudly until the user explicitly resets it (`bch -hub-key
 reset` or `bch -hub-key <base64>`).
+On desktop, use **Settings → Hubs** to reset the pin or enter the confirmed public key.
 
 **Signed headers (`msg` and `fileoffer`).** Every live `msg` or `fileoffer` relayed in a
 `store=peers` channel carries a consecutive per-channel sequence number `seq` (starting
@@ -419,7 +420,9 @@ live in hub memory only.
   Concurrent hub-piped streams are capped per user (`max_uploads`) and globally (64), and
   fetches are rate-limited (`upload_rate`, HTTP 429 on excess). Clients never take a file
   path from the hub and serve only files the user themselves sent or downloaded for that
-  channel (rediscovered on restart solely inside `<dir>/inbox/<ch>/` by size and SHA-256).
+  channel. The Go client rediscovers files solely inside `<dir>/inbox/<ch>/` by size and
+  SHA-256. Desktop uses a private cache of exact wire bytes scoped to the hub, account,
+  and channel UID. It checks those bytes against the signed offer before serving them.
 
 ## 4. Clipboard sync
 
@@ -930,6 +933,9 @@ it.
   is stripped from exports and never sent on the wire). A record in `deleted.bcha` is
   `{"t":"deleted","ids":[…]}`.
 - **Key.** 32 random bytes, `archive_key` (hex) in the sealed `secrets.bin`.
+- **Desktop peer records.** Desktop places the archive under
+  `<data dir>/accounts/<account hash>/`. It stores encrypted peer text and file names
+  in `wire_text` and `wire_name`, respectively, and decrypts them for display.
 - **`index.json`.** `name`, `kind`, `e2e`, `uid` (the channel the records belong to),
   `last_id`, and `months`: month → `count`, `max_id`, `size`. A month whose file size
   differs from `size` is scanned again.

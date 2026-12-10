@@ -11,10 +11,12 @@ export type Channel = {
   epoch?: number;
   kind?: string;
   uid?: string;
+  store?: string;
 };
 
 export type Message = {
   id: number;
+  seq?: number;
   ts: number;
   from: string;
   bot?: boolean;
@@ -37,6 +39,7 @@ export type HubEvent =
   | { type: "Presence"; data: { ch: string; peers: string[]; bots: string[] } }
   | { type: "Typing"; data: { ch: string; user: string } }
   | { type: "RemovedMessages"; data: { ch: string; ids: number[] } }
+  | { type: "HistoryGap"; data: { ch: string; text: string } }
   | { type: "Error"; data: { code: string; text: string } }
   | { type: "NeedsSignIn" };
 
@@ -47,6 +50,7 @@ export const hub = writable({
   presence: new Map<string, string[]>(),
   bots: new Map<string, string[]>(),
   typing: new Map<string, Set<string>>(),
+  historyGaps: new Map<string, string>(),
   needsSignIn: false,
   error: "",
 });
@@ -87,6 +91,7 @@ export function receive(event: HubEvent) {
           model.bots.delete(name);
           for (const user of model.typing.get(name) ?? []) clearTyping(model.typing, name, user);
           model.typing.delete(name);
+          model.historyGaps.delete(name);
         }
         break;
       }
@@ -109,6 +114,10 @@ export function receive(event: HubEvent) {
         model.messages.set(ch, (model.messages.get(ch) ?? []).filter(({ id }) => !removed.has(id)));
         break;
       }
+      case "HistoryGap":
+        if (event.data.text) model.historyGaps.set(event.data.ch, event.data.text);
+        else model.historyGaps.delete(event.data.ch);
+        break;
       case "Presence": {
         const { ch, peers, bots } = event.data;
         model.bots.set(ch, bots);
@@ -151,6 +160,7 @@ export function receive(event: HubEvent) {
         model.error = event.data.text;
         break;
       case "NeedsSignIn":
+        model.historyGaps.clear();
         model.needsSignIn = true;
         model.messages.clear();
         model.presence.clear();
@@ -173,7 +183,8 @@ export function mergeMessages(older: Message[], newer: Message[]): Message[] {
       system.push(item);
     }
   }
-  return [...identified.values(), ...system]
-    .sort((a, b) => a.ts - b.ts || a.id - b.id)
-    .slice(-2000);
+  const ordered = [...identified.values(), ...system].sort((a, b) => a.ts - b.ts || a.id - b.id);
+  const peerEntries = ordered.filter((item) => item.seq).sort((a, b) => a.seq! - b.seq!);
+  let nextPeer = 0;
+  return ordered.map((item) => item.seq ? peerEntries[nextPeer++] : item).slice(-2000);
 }

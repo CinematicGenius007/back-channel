@@ -1050,7 +1050,24 @@ is reported when no online device has the missing range.
 - Still not in 5.5b: `keybackup`, the Rust client, and switching the DM default to
   `store=peers`.
 
-**5.5 key backup built (Go hub and both Go TUIs).** Differences from §4.2:
+**5.5 desktop peer storage built.** The Rust session advertises `peers`, pins the hub
+signing key per hub, verifies live and replayed headers, and requests missing ranges
+when the hub synchronizes a channel or another peer joins. Desktop shows both missing
+history and files with no online holder. The create-room sheet offers peer storage.
+The desktop signing pin can be reset or replaced under Settings → Hubs after the hub
+owner confirms the change.
+
+Desktop keeps signed history in an encrypted archive scoped to the hub, account, and
+channel UID. It keeps the original E2E ciphertext and uses memory for self-destructing
+history. Desktop keeps a private copy of the exact file bytes it offered or downloaded,
+including ciphertext for E2E offers. It can announce and serve these copies again after
+restart when it has the signed offers. The desktop HTTP client buffers files locally.
+The hub pipes them without writing the bytes to disk. The Go classic and Rust session
+tests run both transfer directions, plain and E2E, and exercise catch-up across restarts.
+A real-hub test sends a mixed replay batch to check that Rust discards the tampered entry.
+
+**5.5 key backup built (Go hub and both Go TUIs).** Rust key backup is unimplemented.
+Differences from §4.2:
 
 - The recovery code uses 256 random bits plus a 24-bit checksum in 14 groups of four
   Crockford base32 characters in place of 24 words. Restore uses a hidden prompt.

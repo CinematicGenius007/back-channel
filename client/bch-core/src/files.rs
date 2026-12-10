@@ -17,6 +17,29 @@ pub enum Error {
     Status { status: u16, body: Vec<u8> },
     #[error("missing or invalid {0} in file response")]
     Header(&'static str),
+    #[error("no online device holds this file")]
+    NoHolder,
+    #[error("peer file SHA-256 differs from the signed offer")]
+    Digest,
+}
+
+pub(crate) async fn download_peer(
+    http: &HubHttp,
+    session: &str,
+    offer: &crate::proto::Msg,
+) -> Result<Vec<u8>, Error> {
+    let path = format!("/f/{}?device={}", escape(&offer.fid), escape(&http.device));
+    let response = http
+        .request_with_size("GET", &path, session, None, Some(offer.size as u64))
+        .await?;
+    if response.status == 503 {
+        return Err(Error::NoHolder);
+    }
+    let bytes = success(response)?.body;
+    if crate::peers::sha256(&bytes) != offer.sha256 {
+        return Err(Error::Digest);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Deserialize)]

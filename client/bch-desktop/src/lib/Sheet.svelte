@@ -15,6 +15,7 @@
   let error = $state("");
   let roomName = $state("");
   let encrypted = $state(false);
+  let peerStorage = $state(false);
   let inviteLink = $state("");
   let inviteRole = $state("member");
   let inviteUses = $state("1");
@@ -46,7 +47,7 @@
     event.preventDefault();
     void perform(async () => {
       const name = roomName.trim().toLowerCase();
-      await invoke("create_channel", { name, encrypted });
+      await invoke("create_channel", { name, encrypted, peerStorage });
       select(name);
       close();
     });
@@ -97,6 +98,7 @@
     <form onsubmit={createRoom}>
       <label>Name<input bind:value={roomName} use:focusInput placeholder="incident-0412" required maxlength="32" /><small>1–32 characters using letters, digits, dashes or underscores.</small></label>
       <label class="sheet-row"><span>End-to-end encrypted<small>Encryption is set when the room is created.</small></span><input type="checkbox" bind:checked={encrypted} /></label>
+      <label class="sheet-row"><span>Peer storage<small>Member devices keep messages and files.</small></span><input type="checkbox" bind:checked={peerStorage} /></label>
       <div class="sheet-actions"><button type="button" class="pill" disabled={busy} onclick={close}>Cancel</button><button class="primary" disabled={busy || !roomName.trim()}>Create room</button></div>
     </form>
   {:else if sheet === "dm"}

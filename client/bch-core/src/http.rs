@@ -96,6 +96,18 @@ impl HubHttp {
         session: &str,
         body: Option<&[u8]>,
     ) -> Result<Response, Error> {
+        self.request_with_size(method, path, session, body, None)
+            .await
+    }
+
+    pub(crate) async fn request_with_size(
+        &self,
+        method: &str,
+        path: &str,
+        session: &str,
+        body: Option<&[u8]>,
+        expected_size: Option<u64>,
+    ) -> Result<Response, Error> {
         if [method, path, &self.host, session].iter().any(|s| {
             s.bytes()
                 .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -133,7 +145,7 @@ impl HubHttp {
                 Box::new(raced)
             }
         };
-        Ok(exchange(BufReader::new(stream), method, &head, body).await?)
+        Ok(exchange(BufReader::new(stream), method, &head, body, expected_size).await?)
     }
 }
 
@@ -204,6 +216,7 @@ async fn exchange(
     method: &str,
     head: &str,
     mut body: Option<&[u8]>,
+    expected_size: Option<u64>,
 ) -> io::Result<Response> {
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await?;
@@ -221,6 +234,27 @@ async fn exchange(
             _ => break response,
         }
     };
+    if let Some(expected) = expected_size {
+        if (200..300).contains(&response.status) {
+            let length = response
+                .headers
+                .get("content-length")
+                .and_then(|s| s.parse().ok());
+            if length != Some(expected) || response.headers.contains_key("transfer-encoding") {
+                return Err(invalid("peer file size differs from the signed offer"));
+            }
+            read_exact_body(&mut stream, expected, &mut response.body).await?;
+        } else if let Some(length) = response
+            .headers
+            .get("content-length")
+            .and_then(|s| s.parse().ok())
+            && length <= 8192
+            && !response.headers.contains_key("transfer-encoding")
+        {
+            read_exact_body(&mut stream, length, &mut response.body).await?;
+        }
+        return Ok(response);
+    }
     if method == "HEAD" || matches!(response.status, 204 | 304) {
         return Ok(response);
     }
@@ -284,7 +318,7 @@ mod tests {
             server.write_all(reply).await.unwrap();
         };
         let (response, ()) = tokio::join!(
-            exchange(BufReader::new(client), "GET", "head", upload),
+            exchange(BufReader::new(client), "GET", "head", upload, None),
             peer
         );
         response
@@ -337,7 +371,13 @@ mod tests {
                 }
             };
             let (response, ()) = tokio::join!(
-                exchange(BufReader::new(client), "PUT", "head\r\n", Some(b"abc")),
+                exchange(
+                    BufReader::new(client),
+                    "PUT",
+                    "head\r\n",
+                    Some(b"abc"),
+                    None
+                ),
                 peer
             );
             assert_eq!(response.unwrap().status, if permitted { 200 } else { 403 });

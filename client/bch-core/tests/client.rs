@@ -62,6 +62,190 @@ async fn login_owner(hub: &Hub) -> (Conn, String) {
     )
 }
 
+async fn wire_event(conn: &mut Conn, predicate: impl Fn(&Msg) -> bool) -> Msg {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let msg = conn.recv().await.unwrap();
+            if predicate(&msg) {
+                return msg;
+            }
+        }
+    })
+    .await
+    .expect("expected hub frame")
+}
+
+#[tokio::test]
+async fn peers_pin_and_reject_tampered_history_in_a_mixed_batch() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let mut holder = Conn::connect(hub.addr(), None).await.unwrap();
+    let welcome = holder
+        .login(&Msg {
+            t: "hello".into(),
+            v: 3,
+            caps: vec!["peers".into()],
+            device: "history-holder".into(),
+            auth: Some(Auth {
+                user: "owner".into(),
+                pass: hub.password.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ch = "signed-history";
+    holder
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "create".into(),
+            rid: "create-peer".into(),
+            args: [("name".into(), ch.into()), ("store".into(), "peers".into())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        wire_event(&mut holder, |msg| msg.rid == "create-peer")
+            .await
+            .ok
+    );
+    holder
+        .send(&Msg {
+            t: "sub".into(),
+            ch: ch.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wire_event(&mut holder, |msg| msg.t == "synced" && msg.ch == ch).await;
+    let mut signed = Vec::new();
+    for text in [
+        "first valid message",
+        "second valid message",
+        "original third message",
+    ] {
+        holder
+            .send(&Msg {
+                t: "msg".into(),
+                ch: ch.into(),
+                text: text.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        signed.push(wire_event(&mut holder, |msg| msg.t == "msg" && msg.text == text).await);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (rust, mut events) =
+        Client::start_with_store(root.path(), Arc::new(MemoryKeyStore::default()));
+    rust.set_hub(hub.addr(), None).await.unwrap();
+    let bogus_key = bch_core::e2e::encode_key(&[7; 32]);
+    rust.reset_hub_signing_key(Some(bogus_key)).await.unwrap();
+    assert!(matches!(
+        rust.sign_in("owner", &hub.password).await,
+        Err(bch_core::client::Error::HubSigningKey { .. })
+    ));
+    event(&mut events, |item| matches!(item, Event::Error { text, .. } if text.contains("HUB SIGNING KEY CHANGED"))).await;
+    rust.reset_hub_signing_key(None).await.unwrap();
+    rust.sign_in("owner", &hub.password).await.unwrap();
+    assert!(
+        ClientConfig::load(root.path())
+            .unwrap()
+            .hub_sign_pubs
+            .values()
+            .any(|key| key == &welcome.hub_pub)
+    );
+
+    let req = wire_event(&mut holder, |msg| msg.t == "histreq" && msg.ch == ch).await;
+    let mut tampered = signed[2].clone();
+    tampered.text = "forged third message".into();
+    let reply = |req: Msg, msgs| Msg {
+        t: "histdata".into(),
+        ch: ch.into(),
+        rid: req.rid,
+        to_user: req.from_user,
+        to_device: req.from_dev,
+        msgs,
+        ..Default::default()
+    };
+    holder
+        .send(&reply(
+            req,
+            vec![tampered, signed[1].clone(), signed[0].clone()],
+        ))
+        .await
+        .unwrap();
+    event(&mut events, |item| matches!(item, Event::Error { code, text } if code == "signature" && text.contains("tampered history"))).await;
+    let req = wire_event(&mut holder, |msg| {
+        msg.t == "histreq" && msg.ch == ch && msg.after == 2
+    })
+    .await;
+    holder.send(&reply(req, vec![])).await.unwrap();
+    event(&mut events, |item| matches!(item, Event::HistoryGap { ch: room, text } if room == ch && text == "1 message is not on any online device")).await;
+    let history = rust.history(ch).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|msg| msg.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first valid message", "second valid message"]
+    );
+    // Re-subscribing emits peerjoin without a user-level join. The client retries the gap.
+    holder
+        .send(&Msg {
+            t: "sub".into(),
+            ch: ch.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let req = wire_event(&mut holder, |msg| {
+        msg.t == "histreq" && msg.ch == ch && msg.after == 2
+    })
+    .await;
+    holder
+        .send(&reply(req, vec![signed[2].clone()]))
+        .await
+        .unwrap();
+    event(&mut events, |item| matches!(item, Event::HistoryGap { ch: room, text } if room == ch && text.is_empty())).await;
+    assert!(
+        rust.history(ch)
+            .await
+            .unwrap()
+            .iter()
+            .any(|msg| msg.text == "original third message")
+    );
+    holder
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "del".into(),
+            ch: ch.into(),
+            rid: "delete-peer".into(),
+            args: [("id".into(), signed[2].id.to_string())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        wire_event(&mut holder, |msg| msg.rid == "delete-peer")
+            .await
+            .ok
+    );
+    event(&mut events, |item| matches!(item, Event::RemovedMessages { ch: room, ids } if room == ch && ids.contains(&signed[2].id))).await;
+    assert!(
+        !rust
+            .history(ch)
+            .await
+            .unwrap()
+            .iter()
+            .any(|msg| msg.id == signed[2].id)
+    );
+    rust.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn invite_signup_message_and_resume() {
     let _guard = HUB_TEST.lock().await;

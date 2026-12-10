@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-fn is_zero(v: &i64) -> bool {
+pub(crate) fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 fn is_false(v: &bool) -> bool {
@@ -27,6 +27,24 @@ pub struct Msg {
     #[serde(skip_serializing_if = "is_zero")]
     pub id: i64,
     #[serde(skip_serializing_if = "is_zero")]
+    pub seq: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sig: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seqs: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fids: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub after: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub before: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub msgs: Vec<Msg>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub done: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hub_pub: String,
+    #[serde(skip_serializing_if = "is_zero")]
     pub ts: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
@@ -35,7 +53,11 @@ pub struct Msg {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub wire_text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wire_name: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub size: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -165,6 +187,10 @@ pub struct ChanInfo {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub uid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub store: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub seq: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

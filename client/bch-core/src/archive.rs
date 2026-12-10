@@ -338,9 +338,9 @@ impl Archive {
         Ok(())
     }
 
-    /// Store a decrypted message or file announcement. Ephemeral frames are rejected.
+    /// Store a message or file announcement. Signed peer entries retain their wire fields.
     pub fn add(&mut self, name: &str, kind: &str, e2e: bool, msg: &Msg) -> io::Result<bool> {
-        if msg.id <= 0 || !matches!(msg.t.as_str(), "msg" | "file") {
+        if msg.id <= 0 || !matches!(msg.t.as_str(), "msg" | "file" | "fileoffer") {
             return Ok(false);
         }
         let month = month_of(msg.ts)?;
@@ -358,18 +358,43 @@ impl Archive {
             ts: msg.ts,
             from: msg.from.clone(),
             device: msg.device.clone(),
+            seq: msg.seq,
+            sig: msg.sig.clone(),
+            bot: msg.bot,
+            epoch: if msg.t == "msg" && msg.sig.is_empty() {
+                0
+            } else {
+                msg.epoch
+            },
             ..if msg.t == "msg" {
                 Msg {
-                    text: msg.text.clone(),
+                    text: if e2e && msg.seq > 0 {
+                        String::new()
+                    } else {
+                        msg.text.clone()
+                    },
+                    wire_text: if e2e && msg.seq > 0 {
+                        msg.text.clone()
+                    } else {
+                        String::new()
+                    },
                     ..Default::default()
                 }
             } else {
                 Msg {
-                    name: msg.name.clone(),
+                    name: if e2e && msg.t == "fileoffer" {
+                        String::new()
+                    } else {
+                        msg.name.clone()
+                    },
+                    wire_name: if e2e && msg.t == "fileoffer" {
+                        msg.name.clone()
+                    } else {
+                        String::new()
+                    },
                     size: msg.size,
                     fid: msg.fid.clone(),
                     sha256: msg.sha256.clone(),
-                    epoch: msg.epoch,
                     ..Default::default()
                 }
             }

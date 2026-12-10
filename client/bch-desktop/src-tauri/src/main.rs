@@ -176,10 +176,23 @@ async fn create_channel(
     state: State<'_, Desktop>,
     name: String,
     encrypted: bool,
+    peer_storage: bool,
 ) -> Result<(), String> {
     state
         .client
-        .create_channel(name, encrypted)
+        .create_channel_with_storage(name, encrypted, peer_storage)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn reset_hub_signing_key(
+    state: State<'_, Desktop>,
+    replacement: Option<String>,
+) -> Result<(), String> {
+    state
+        .client
+        .reset_hub_signing_key(replacement)
         .await
         .map_err(error)
 }
@@ -705,6 +718,7 @@ fn deliver(app: &tauri::AppHandle, event: Event) {
             | Event::Presence { ch, .. }
             | Event::Typing { ch, .. }
             | Event::RemovedMessages { ch, .. }
+            | Event::HistoryGap { ch, .. }
                 if ch == channel =>
             {
                 Some(event.clone())
@@ -784,6 +798,7 @@ fn main() {
             typing,
             history,
             create_channel,
+            reset_hub_signing_key,
             set_device_name,
             discover_hubs,
             attach,
@@ -845,6 +860,7 @@ mod tests {
             fid: String::new(),
             size: 0,
             epoch: 0,
+            seq: 0,
         };
         let cases = [
             (

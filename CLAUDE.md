@@ -156,6 +156,13 @@ offline. The client keeps the derived key in `secrets.bin` and merges UID-bound
 channel keys through revision-checked writes. See ENCRYPTION.md, PROTOCOL.md §6.6
 and PLAN.md §15.
 
+**Phase 5.5 desktop peer storage, built.** The Rust session pins `ok.hub_pub`, verifies
+signed messages and file offers, and serves catch-up from encrypted local archives
+and memory. Desktop can create peer-stored rooms and shows history gaps and unavailable
+files. It keeps verified file bytes in a private cache scoped to the hub, account, and
+channel UID. Settings → Hubs can reset or replace the signing pin. Rust key backup is
+unimplemented. See README.md and PLAN.md §15.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and

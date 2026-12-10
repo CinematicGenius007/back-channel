@@ -28,6 +28,7 @@
   let newPassword = $state("");
   let repeat = $state("");
   let keep = $state(false);
+  let signingKey = $state("");
 
   $effect(() => {
     let active = true;
@@ -130,6 +131,14 @@
         <dt>Certificate fingerprint</dt><dd><code>{$hub.state.fingerprint || "Unavailable"}</code></dd>
       </dl>
       <button class="pill" onclick={switchHub}>Switch hub…</button>
+      <form onsubmit={(event) => {
+        event.preventDefault();
+        if (!window.confirm("Did the hub owner confirm that its signing key changed?")) return;
+        void run(() => invoke("reset_hub_signing_key", { replacement: signingKey.trim() || null }), "Signing pin updated");
+      }}>
+        <label>Hub signing key <input bind:value={signingKey} placeholder="Leave empty to reset the pin" /></label>
+        <button class="pill" disabled={busy || !hubName}>{signingKey.trim() ? "Replace signing pin" : "Reset signing pin"}</button>
+      </form>
     {:else if section === "Appearance"}
       <label>Theme
         <select value={selectedTheme} disabled={!info || busy} onchange={(event) => save(event.currentTarget.value, notifications)}>
