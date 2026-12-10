@@ -105,7 +105,7 @@ mapping is wired in (`portmap=on|off`, `-portmap`; default on with `-public`, ne
 tested against fake gateways only, never a real router. PLAN.md §15 ("5.1 built
 differences") records what differs from the plan.
 
-**Phase 5.3 (2026-12-05): Rust core and desktop, built; CI has never run.**
+**Phase 5.3 (2026-12-05): Rust core and desktop, built.**
 `client/` is a Cargo workspace: `bch-core` (wire types, pinned TLS, HTTP files, e2e
 `KeyRing`, sealed secrets via `keyring`, the Go-compatible archive, path race, relay
 WebSocket, profile sync, LAN discovery, join and DM links, and `client.rs`, a UI-agnostic

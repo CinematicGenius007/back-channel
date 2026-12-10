@@ -33,26 +33,26 @@ array at the top of `site/src/pages/index.astro`.
 | Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
 | E2E key backup | Optional encrypted backup of channel keys. Restore with a recovery code in either the Go terminal or desktop client. |
 | Replies | `/reply #ID TEXT` in either terminal interface or **Reply** on desktop shows the first line of the referenced message, including signed replies in peer-stored channels. |
+| Desktop app | A Rust core and a Tauri 2 app for macOS and Windows, beside the Go terminal client. Runs data packs and local process extensions |
+| Connect from anywhere | Port mapping (PCP, NAT-PMP, UPnP), IPv6, and a relay the hub owner deploys to their own free Cloudflare account. Pinned TLS runs inside the relay. Not yet verified on real networks (see Next) |
 
 ## Next
 
 | Item | Why it matters |
 |---|---|
+| Try connecting over real networks | Port mapping has only been run against fake gateways, and peer transfers have not been run over a real relay |
+| Check the desktop app by hand | Its main window, sheets, settings screens and reply controls have tests behind them but have not been checked by eye |
 | Run the secret stores on real machines | The Windows DPAPI and Linux `secret-tool` code cross-compiles and the logic is tested with the file store, but neither has run on its platform yet |
 | Check macOS and Linux by hand | The test suite and cross-compilation cover them, but raw mode, focus reports and the `osascript` and `notify-send` notifications have only been run on Windows. The Windows toast was sent without error but has not been seen on screen |
 
 ## Planned
 
 Larger pieces of work the owner intends to build. [PLAN.md](PLAN.md) has the design,
-the order of work and what "done" means for each. None is started, except that the
-release config for the last item is written.
+the order of work and what "done" means for each.
 
 | Item | Why it matters |
 |---|---|
-| Connect from anywhere | Invite links are built (see Shipped). Next, the hub maps a port on the router itself (UPnP, NAT-PMP, PCP) and uses IPv6 where it can. When neither works, traffic goes through a relay the hub owner deploys to their own free Cloudflare account. TLS with the pinned fingerprint runs inside the relay, so it sees only ciphertext |
-| Desktop app | A Rust core library and a Tauri 2 app for macOS and Windows, built from the designs already made. The Go terminal client stays and keeps parity |
-| Extensions | Desktop packs and a desktop process extension host |
-| Releases through Homebrew and Scoop | Last on purpose: nothing is published until the items above are in. The GoReleaser config and release workflow are written and build locally. Publishing means creating the tap and bucket repositories, tagging a version, and installing from both on clean machines. Until then, build from source |
+| Releases through Homebrew and Scoop | Last on purpose. The release config and workflow are written and a local dry run builds. Nothing is published yet, so build from source |
 
 ## Considered
 
