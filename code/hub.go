@@ -1230,7 +1230,31 @@ func (h *hub) handleMsg(s *session, m Msg) {
 		h.noteRateHit(s.user, ch)
 		return
 	}
-	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch, Bot: s.user.Bot})
+	if m.Re != 0 && !h.hasReplyTarget(ch, m.Re) {
+		s.push(Msg{T: "err", Code: codeBadArg, RID: m.RID, Ch: ch.Name, Text: "no such reply target in this channel"})
+		return
+	}
+	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch, Bot: s.user.Bot, Re: m.Re})
+}
+
+// hasReplyTarget checks the destination channel only. Caller holds h.mu.
+func (h *hub) hasReplyTarget(ch *Channel, id int64) bool {
+	if id < 0 {
+		return false
+	}
+	cut := int64(0)
+	if ch.ExpireSec > 0 {
+		cut = nowMs() - ch.ExpireSec*1000
+	}
+	if ms := h.msgs[ch.ID]; len(ms) > 0 {
+		i := sort.Search(len(ms), func(i int) bool { return ms[i].ID >= id })
+		if i < len(ms) && ms[i].ID == id {
+			return ms[i].T == "msg" && ms[i].TS >= cut
+		}
+	}
+	pm := ch.PeerMeta
+	i := sort.Search(len(pm), func(i int) bool { return pm[i].ID >= id })
+	return i < len(pm) && pm[i].ID == id && pm[i].FID == "" && pm[i].TS >= cut && pm[i].Seq > ch.PeerDelBase
 }
 
 // handleKeyReq relays "I don't have this channel's key" to every other device currently

@@ -83,6 +83,8 @@ impl ClientConfig {
 #[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub id: i64,
+    #[serde(skip_serializing_if = "crate::proto::is_zero")]
+    pub re: i64,
     pub ts: i64,
     pub from: String,
     pub bot: bool,
@@ -128,6 +130,7 @@ pub enum Event {
         fingerprint: String,
         user: String,
         role: String,
+        replies: bool,
     },
     Channels(Vec<ChanInfo>),
     Message {
@@ -220,7 +223,7 @@ enum Command {
     ExtensionList(Reply<Vec<crate::extensions::Entry>>),
     ExtensionRefresh(Reply<()>),
     ExtensionActive(String, Reply<()>),
-    Compose(String, String, Reply<()>),
+    Compose(String, String, i64, Reply<()>),
     Authenticate(Auth, Reply<()>),
     SignOut(Reply<()>),
     Setup(RouteConfig, Reply<()>),
@@ -350,7 +353,12 @@ impl ClientHandle {
     }
 
     pub async fn compose(&self, ch: String, text: String) -> Result<(), Error> {
-        self.call(|reply| Command::Compose(ch, text, reply)).await
+        self.compose_reply(ch, text, 0).await
+    }
+
+    pub async fn compose_reply(&self, ch: String, text: String, re: i64) -> Result<(), Error> {
+        self.call(|reply| Command::Compose(ch, text, re, reply))
+            .await
     }
 
     async fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Error> {
@@ -395,10 +403,20 @@ impl ClientHandle {
     }
 
     pub async fn send(&self, ch: impl Into<String>, text: impl Into<String>) -> Result<(), Error> {
+        self.send_reply(ch, text, 0).await
+    }
+
+    pub async fn send_reply(
+        &self,
+        ch: impl Into<String>,
+        text: impl Into<String>,
+        re: i64,
+    ) -> Result<(), Error> {
         self.submit(Msg {
             t: "msg".into(),
             ch: ch.into(),
             text: text.into(),
+            re,
             ..Default::default()
         })
         .await
@@ -819,6 +837,7 @@ struct Session<'a> {
     role: String,
     typing_enabled: bool,
     typing_supported: bool,
+    reply_supported: bool,
     profile: Profile,
     clipboard: ClipboardSync,
     hub_sign_key: Option<[u8; 32]>,
@@ -994,6 +1013,7 @@ impl<'a> Session<'a> {
             role: String::new(),
             typing_enabled: false,
             typing_supported: false,
+            reply_supported: false,
             profile,
             clipboard: ClipboardSync::default(),
             hub_sign_key: None,
@@ -1018,6 +1038,7 @@ impl<'a> Session<'a> {
             fingerprint: self.config.routes.fingerprint.clone(),
             user: self.config.user.clone(),
             role: self.role.clone(),
+            replies: connected && self.reply_supported,
         })
         .await;
     }
@@ -1066,7 +1087,7 @@ impl<'a> Session<'a> {
             v: 3,
             device: self.config.device.clone(),
             r#pub: self.keys.public_key(),
-            caps: ["dm", "typing", "relay", "prefs", "peers", "keybackup"]
+            caps: ["dm", "typing", "relay", "prefs", "peers", "keybackup", "re"]
                 .map(str::to_owned)
                 .into(),
             auth: Some(auth),
@@ -1098,6 +1119,7 @@ impl<'a> Session<'a> {
         self.file_pulls.abort_all();
         self.archive = None;
         self.hub_sign_key = None;
+        self.reply_supported = false;
         self.infos.clear();
         self.channels.clear();
         self.role.clear();
@@ -1223,13 +1245,17 @@ impl<'a> Session<'a> {
                         self.active = ch;
                         let _ = reply.send(Ok(()));
                     }
-                    Some(Command::Compose(ch, text, reply)) => {
+                    Some(Command::Compose(ch, text, re, reply)) => {
                         self.active.clone_from(&ch);
                         let channel = self.extension_channel(&ch);
-                        let result = match self.extensions.command(&text, &channel, &self.extension_hub_addrs()) {
-                            Ok(true) => Ok(()),
-                            Err(err) => Err(Error::Extension(err)),
-                            Ok(false) => self.send_frame(conn.as_mut(), Msg { text, ..frame("msg", &ch) }).await,
+                        let result = if re != 0 {
+                            self.send_frame(conn.as_mut(), Msg { text, re, ..frame("msg", &ch) }).await
+                        } else {
+                            match self.extensions.command(&text, &channel, &self.extension_hub_addrs()) {
+                                Ok(true) => Ok(()),
+                                Err(err) => Err(Error::Extension(err)),
+                                Ok(false) => self.send_frame(conn.as_mut(), Msg { text, ..frame("msg", &ch) }).await,
+                            }
                         };
                         if matches!(result, Err(Error::Connection(_) | Error::Timeout(_))) {
                             drop(conn.take());
@@ -1239,7 +1265,9 @@ impl<'a> Session<'a> {
                         let _ = reply.send(result);
                     }
                     Some(Command::History(ch, reply)) => {
+                        let cutoff = self.expire_cutoff(&ch);
                         let messages = self.channels.get(&ch).into_iter().flat_map(|state| &state.messages)
+                            .filter(|(msg, _)| cutoff == 0 || msg.ts <= 0 || msg.ts >= cutoff)
                             .map(|(msg, _)| msg.clone()).collect();
                         let _ = reply.send(Ok(messages));
                     }
@@ -1542,6 +1570,7 @@ impl<'a> Session<'a> {
         self.file_pulls.abort_all();
         self.role.clear();
         self.hub_sign_key = None;
+        self.reply_supported = false;
         self.state(false, String::new()).await;
         let mut cleared = Vec::new();
         for (ch, state) in &mut self.channels {
@@ -1599,6 +1628,7 @@ impl<'a> Session<'a> {
         self.role = ok.role;
         self.typing_supported = ok.caps.iter().any(|cap| cap == "typing");
         self.typing_enabled = self.typing_supported && !ok.typing_off;
+        self.reply_supported = ok.caps.iter().any(|cap| cap == "re");
         if !ok.session.is_empty() {
             self.blob.session = ok.session;
         }
@@ -1697,6 +1727,18 @@ impl<'a> Session<'a> {
             state.last_typing = Some(now);
         }
         if msg.t == "msg" {
+            if msg.re < 0 {
+                return Err(Error::Rejected {
+                    code: "badarg".into(),
+                    text: "invalid reply target".into(),
+                });
+            }
+            if msg.re != 0 && !self.reply_supported {
+                return Err(Error::Rejected {
+                    code: "unsupported".into(),
+                    text: "this hub does not support replies".into(),
+                });
+            }
             let name = msg.ch.trim();
             let info = self
                 .infos
@@ -1786,13 +1828,33 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    fn expire_cutoff(&self, ch: &str) -> i64 {
+        let expire = self
+            .infos
+            .iter()
+            .find(|info| info.name == ch)
+            .map_or(0, |info| info.expire);
+        if expire > 0 {
+            (crate::storage::unix_time().as_millis() as i64)
+                .saturating_sub(expire.saturating_mul(1000))
+        } else {
+            0
+        }
+    }
+
     async fn release_held_keys(&mut self, ch: &str) -> Result<(), Error> {
         let mut released = Vec::new();
+        let mut expired_ids = Vec::new();
+        let cutoff = self.expire_cutoff(ch);
         if let Some(state) = self.channels.get_mut(ch) {
             state
                 .requested
                 .retain(|&epoch| self.keys.chan_key(ch, epoch).is_none());
-            for (item, held) in &mut state.messages {
+            state.messages.retain_mut(|(item, held)| {
+                if cutoff > 0 && item.ts > 0 && item.ts < cutoff {
+                    expired_ids.push(item.id);
+                    return false;
+                }
                 if let Some(raw) = held
                     && let Ok(clear) = display_message(raw, &self.keys)
                     && !clear.held
@@ -1801,7 +1863,15 @@ impl<'a> Session<'a> {
                     *held = None;
                     released.push(clear);
                 }
-            }
+                true
+            });
+        }
+        if !expired_ids.is_empty() {
+            self.emit(Event::RemovedMessages {
+                ch: ch.into(),
+                ids: expired_ids,
+            })
+            .await;
         }
         if !released.is_empty() {
             self.save_config()?;
@@ -1889,12 +1959,16 @@ impl<'a> Session<'a> {
             }
             "settings" => {
                 let mut changed = Vec::new();
+                let mut expiring = Vec::new();
                 for update in msg.channels {
                     if let Some(info) = self.infos.iter_mut().find(|info| info.name == update.name)
                     {
                         info.topic = update.topic;
                         info.readonly = update.readonly;
                         info.expire = update.expire;
+                        if info.expire > 0 {
+                            expiring.push(info.name.clone());
+                        }
                         if !update.store.is_empty() && info.store != update.store {
                             info.store = update.store;
                             changed.push(info.clone());
@@ -1902,6 +1976,25 @@ impl<'a> Session<'a> {
                     }
                 }
                 self.emit(Event::Channels(self.infos.clone())).await;
+                for name in expiring {
+                    if let Some(archive) = self.archive.as_mut() {
+                        let _ = archive.remove(&name);
+                    }
+                    let cutoff = self.expire_cutoff(&name);
+                    let mut ids = Vec::new();
+                    if let Some(state) = self.channels.get_mut(&name) {
+                        state.messages.retain(|(entry, _)| {
+                            let keep = entry.ts <= 0 || entry.ts >= cutoff;
+                            if !keep {
+                                ids.push(entry.id);
+                            }
+                            keep
+                        });
+                    }
+                    if !ids.is_empty() {
+                        self.emit(Event::RemovedMessages { ch: name, ids }).await;
+                    }
+                }
                 for info in changed {
                     self.channels
                         .entry(info.name.clone())
@@ -2176,6 +2269,14 @@ impl<'a> Session<'a> {
 
     async fn receive_message(&mut self, conn: &mut Conn, raw: Msg) -> Result<(), Error> {
         let ch = raw.ch.clone();
+        let cutoff = self.expire_cutoff(&ch);
+        if cutoff > 0 && raw.ts > 0 && raw.ts < cutoff {
+            if raw.id > 0 {
+                let last = self.config.last_ids.entry(ch).or_default();
+                *last = (*last).max(raw.id);
+            }
+            return Ok(());
+        }
         let Some(state) = self.channels.get_mut(&ch) else {
             return Ok(());
         };
@@ -2236,6 +2337,7 @@ fn display_message(raw: &Msg, keys: &KeyRing) -> Result<Message, Error> {
     };
     Ok(Message {
         id: raw.id,
+        re: if file { 0 } else { raw.re.max(0) },
         ts: raw.ts,
         from: raw.from.clone(),
         bot: raw.bot,

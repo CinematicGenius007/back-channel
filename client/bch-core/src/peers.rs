@@ -40,6 +40,9 @@ fn payload(uid: &str, msg: &Msg) -> Vec<u8> {
         string(&mut out, &msg.sha256);
     } else {
         out.extend_from_slice(&Sha256::digest(msg.text.as_bytes()));
+        if msg.re != 0 {
+            out.extend_from_slice(&(msg.re as u64).to_be_bytes());
+        }
     }
     out
 }
@@ -52,12 +55,17 @@ pub(crate) fn verify(key: Option<[u8; 32]>, uid: &str, msg: &Msg) -> bool {
         || msg.id <= 0
         || msg.ts <= 0
         || u32::try_from(msg.epoch).is_err()
-        || !matches!(msg.t.as_str(), "msg" | "fileoffer")
-        || (msg.t == "fileoffer"
-            && (!lower_hex(&msg.fid, 16)
-                || msg.name.is_empty()
-                || msg.size < 0
-                || !lower_hex(&msg.sha256, 64)))
+        || match msg.t.as_str() {
+            "msg" => msg.re < 0 || msg.re >= msg.id,
+            "fileoffer" => {
+                msg.re != 0
+                    || !lower_hex(&msg.fid, 16)
+                    || msg.name.is_empty()
+                    || msg.size < 0
+                    || !lower_hex(&msg.sha256, 64)
+            }
+            _ => true,
+        }
     {
         return false;
     }
@@ -143,15 +151,53 @@ mod tests {
             if case.get("file_name").is_some() {
                 fields["name"] = case["file_name"].clone();
             }
-            let mut msg: Msg = serde_json::from_value(fields).unwrap();
+            let msg: Msg = serde_json::from_value(fields).unwrap();
             assert_eq!(
                 hex::encode(payload(uid, &msg)),
                 case["payload_hex"].as_str().unwrap()
             );
             assert!(verify(key, uid, &msg));
             assert!(!verify(key, "another-channel", &msg));
-            msg.from.push('x');
-            assert!(!verify(key, uid, &msg));
+            if msg.re != 0 {
+                let mut stripped = msg.clone();
+                stripped.re = 0;
+                assert!(!verify(key, uid, &stripped));
+            }
+            for mut tampered in [
+                {
+                    let mut m = msg.clone();
+                    m.from.push('x');
+                    m
+                },
+                {
+                    let mut m = msg.clone();
+                    m.re += 1;
+                    m
+                },
+                {
+                    let mut m = msg.clone();
+                    m.re = -1;
+                    m
+                },
+                {
+                    let mut m = msg.clone();
+                    m.re = m.id;
+                    m
+                },
+            ] {
+                assert!(!verify(key, uid, &tampered));
+                if tampered.t == "fileoffer" {
+                    tampered.re = 1;
+                    assert!(!verify(key, uid, &tampered));
+                }
+            }
         }
+        assert!(
+            vectors["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|case| case["name"].as_str() == Some("reply"))
+        );
     }
 }

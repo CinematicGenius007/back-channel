@@ -368,6 +368,7 @@ impl Archive {
             },
             ..if msg.t == "msg" {
                 Msg {
+                    re: msg.re.max(0),
                     text: if e2e && msg.seq > 0 {
                         String::new()
                     } else {

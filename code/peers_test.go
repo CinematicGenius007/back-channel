@@ -171,7 +171,11 @@ func TestPeersNoBytesOnDiskAndRestartCatchup(t *testing.T) {
 	const marker = "NEVER_ON_HUB_DISK_77319"
 	ownerApp.c.switchTo(ownerApp.c.chanByName("priv"))
 	ownerApp.c.handleInput(marker + " one")
-	ownerApp.c.handleInput(marker + " two")
+	pump(t, "owner receives reply target", func() bool {
+		return ownerApp.c.active.peerMem[1].ID > 0
+	}, ownerApp)
+	target := ownerApp.c.active.peerMem[1].ID
+	ownerApp.c.handleInput(fmt.Sprintf("/reply #%d %s two", target, marker))
 	pump(t, "owner receives own messages", func() bool {
 		ch := ownerApp.c.chanByName("priv")
 		return len(ch.texts) == 2 && ch.peerSeq == 2
@@ -210,9 +214,13 @@ func TestPeersNoBytesOnDiskAndRestartCatchup(t *testing.T) {
 		return ch != nil && len(ch.texts) == 2
 	}, ownerApp2, annApp)
 
-	got := chanMsgOrder(annApp.c.chanByName("priv"))
+	annCh := annApp.c.chanByName("priv")
+	got := chanMsgOrder(annCh)
 	if len(got) != 2 || got[0] != marker+" one" || got[1] != marker+" two" {
 		t.Fatalf("ann caught up wrong messages: %v", got)
+	}
+	if annCh.peerMem[2].Re != target || !strings.Contains(strings.Join(annCh.rendered(), "\n"), "> "+marker+" one") {
+		t.Fatal("reply target or quote lost in archive catch-up")
 	}
 
 	// Compact log and flush state, then scan EVERY file in hubDir for the marker.
@@ -763,7 +771,11 @@ func TestPeersE2EKeyArrivingAfterHistory(t *testing.T) {
 	ownerApp.c.handleInput("/add ann")
 	ownerApp.c.handleInput("/add bob")
 	ownerApp.c.handleInput("top secret alpha")
-	ownerApp.c.handleInput("top secret beta")
+	pump(t, "owner receives encrypted reply target", func() bool {
+		return ownerApp.c.active.peerMem[1].ID > 0
+	}, ownerApp)
+	target := ownerApp.c.active.peerMem[1].ID
+	ownerApp.c.handleInput(fmt.Sprintf("/reply %d top secret beta", target))
 	pump(t, "owner sent 2 e2e peers msgs", func() bool {
 		ch := ownerApp.c.chanByName("vault")
 		return len(ch.texts) == 2 && ch.peerSeq == 2
@@ -777,6 +789,9 @@ func TestPeersE2EKeyArrivingAfterHistory(t *testing.T) {
 	// histdata BEFORE keyshare to ann deterministically.
 	vch := ownerApp.c.chanByName("vault")
 	ct1, ct2 := vch.peerMem[1], vch.peerMem[2]
+	if ct2.Re != target || strings.Contains(ct2.Text, "top secret") {
+		t.Fatalf("encrypted reply wire fields: %+v", ct2)
+	}
 	chanKey, ok := ownerApp.c.chanKey("vault", 1)
 	if !ok {
 		t.Fatal("owner missing channel key")
@@ -845,8 +860,12 @@ func TestPeersE2EKeyArrivingAfterHistory(t *testing.T) {
 		ch := bobApp.c.chanByName("vault")
 		return ch != nil && len(ch.texts) == 2
 	}, annApp, bobApp)
-	if got := chanMsgOrder(bobApp.c.chanByName("vault")); strings.Join(got, ",") != "top secret alpha,top secret beta" {
+	bobCh := bobApp.c.chanByName("vault")
+	if got := chanMsgOrder(bobCh); strings.Join(got, ",") != "top secret alpha,top secret beta" {
 		t.Fatalf("bob got %v", got)
+	}
+	if !strings.Contains(strings.Join(bobCh.rendered(), "\n"), "> top secret alpha") {
+		t.Fatal("catch-up did not render decrypted quote")
 	}
 }
 
@@ -900,14 +919,18 @@ func TestPeersForgedBatchSkipsToNextPeer(t *testing.T) {
 	mustOK(t, o.cmd("create", "", map[string]string{"name": "fg", "store": "peers"}))
 	mustOK(t, o.cmd("add", "fg", map[string]string{"user": "ann"}))
 	o.sub("fg")
-	o.send(Msg{T: "msg", Ch: "fg", Text: "one"})
-	m1 := o.recvT("msg")
+	o.send(Msg{T: "msg", Ch: "fg", Text: "target"})
+	target := o.recvT("msg")
+	o.send(Msg{T: "msg", Ch: "fg", Text: "other"})
+	other := o.recvT("msg")
+	o.send(Msg{T: "msg", Ch: "fg", Text: "reply", Re: target.ID})
+	reply := o.recvT("msg")
 	o2, _ := dialPeers(t, th, "owner", th.pass, "o2")
 	o2.sub("fg")
 	ann, _ := dialPeers(t, th, "ann", "timber-wolf-41", "a1")
 	ann.sub("fg")
 
-	ann.send(Msg{T: "histreq", Ch: "fg", RID: "q1", After: 0})
+	ann.send(Msg{T: "histreq", Ch: "fg", RID: "q1", After: other.Seq})
 	// The first request goes to whichever of the two owner sessions rotation picks.
 	var asked string
 	for deadline := time.Now().Add(3 * time.Second); asked == "" && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
@@ -922,14 +945,14 @@ func TestPeersForgedBatchSkipsToNextPeer(t *testing.T) {
 		first, second = o2, o
 	}
 	req := first.recvT("histreq")
-	forged := m1
-	forged.Text = "forged"
+	forged := reply
+	forged.Re = other.ID
 	first.send(Msg{T: "histdata", Ch: "fg", RID: req.RID, ToUser: "ann", ToDevice: "a1", Msgs: []Msg{forged}})
 	req = second.recvT("histreq")
-	second.send(Msg{T: "histdata", Ch: "fg", RID: req.RID, ToUser: "ann", ToDevice: "a1", Msgs: []Msg{m1}})
+	second.send(Msg{T: "histdata", Ch: "fg", RID: req.RID, ToUser: "ann", ToDevice: "a1", Msgs: []Msg{reply}})
 	got := ann.recvT("histdata")
-	if len(got.Msgs) != 1 || got.Msgs[0].Text != "one" {
-		t.Fatalf("requester got %+v, want only the signed message", got.Msgs)
+	if len(got.Msgs) != 1 || got.Msgs[0].Text != "reply" || got.Msgs[0].Re != target.ID {
+		t.Fatalf("requester got %+v, want only the reply with its signed target", got.Msgs)
 	}
 }
 

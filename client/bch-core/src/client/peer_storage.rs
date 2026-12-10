@@ -416,6 +416,7 @@ impl Session<'_> {
                     Msg {
                         t: msg.t,
                         id: msg.id,
+                        re: msg.re,
                         seq: msg.seq,
                         ts: msg.ts,
                         from: msg.from,

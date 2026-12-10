@@ -1,8 +1,12 @@
 <script lang="ts">
   import { packs } from "../packs";
-  import { hub } from "../hub";
-  let { typers, error, gap, draft, setDraft, canSend, transferring, sending, placeholder, composerKey, send, attach }: { typers: string[]; error: string; gap: string; draft: string; setDraft: (text: string) => void; canSend: boolean; transferring: boolean; sending: boolean; placeholder: string; composerKey: (event: KeyboardEvent) => void; send: () => void; attach: () => void } = $props();
+  import { firstQuoteLine, hub } from "../hub";
+  import type { Message } from "../hub";
+  let { typers, error, gap, replyTo, cancelReply, draft, setDraft, canSend, transferring, sending, placeholder, composerKey, send, attach }: { typers: string[]; error: string; gap: string; replyTo?: Message; cancelReply: () => void; draft: string; setDraft: (text: string) => void; canSend: boolean; transferring: boolean; sending: boolean; placeholder: string; composerKey: (event: KeyboardEvent) => void; send: () => void; attach: () => void } = $props();
   let input: HTMLTextAreaElement;
+  export function focus() {
+    input?.focus();
+  }
   const snippets = $derived.by(() => {
     const entries = new Map<string, string>();
     for (const pack of $packs) {
@@ -27,6 +31,12 @@
         <div class="typing" aria-live="polite">{#if typers.length}{typers.join(", ")} {typers.length === 1 ? "is" : "are"} typing…{/if}</div>
         {#if error || $hub.error}<p class="error" role="alert">{error || $hub.error}</p>{/if}
         {#if gap}<p class="typing" role="status">{gap}</p>{/if}
+        {#if replyTo}
+          <div class="reply-banner">
+            <span>Replying to <strong>{replyTo.from}</strong>: {firstQuoteLine(replyTo.text)}</span>
+            <button type="button" class="link" aria-label="Cancel reply" onclick={cancelReply}>Cancel</button>
+          </div>
+        {/if}
         <div class="composer">
           <textarea bind:this={input} aria-label="Message" {placeholder} bind:value={() => draft, setDraft} onkeydown={composerKey} disabled={!canSend}></textarea>
           <div class="composer-actions"><button class="link attach" disabled={!canSend || transferring} onclick={attach}>{transferring ? "Transferring…" : "Attach"}</button>{#if snippets.length}

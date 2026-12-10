@@ -21,6 +21,11 @@ it: who is in the channel, who is online, roughly how large each message or file
 (ciphertext is the plaintext size plus 28 bytes), and when everything happened. If that
 metadata matters to you, it is not hidden by this feature — see §7.
 
+For a reply, the hub also sees the `re` field, a plaintext message ID that links the
+reply to another message in the same channel. Clients take the quoted line from locally
+decrypted text. They send the ID and the encrypted reply body, and never send the
+quoted text.
+
 ## 2. Using it
 
 ```
@@ -270,7 +275,7 @@ the later key, as above.
 - **Combining with peer storage (`e2e=on store=peers`).** Peer storage keeps message
   bodies and files off the hub's disk, but does not encrypt them in transit; `e2e=on`
   does. When both are enabled, the hub signs the canonical header over
-  `SHA-256(ciphertext)` and `epoch` for `msg`, and over `fid`, encrypted `name`,
+  `SHA-256(ciphertext)`, `epoch` and any nonzero `re` for `msg`, and over `fid`, encrypted `name`,
   ciphertext `size`, ciphertext `sha256`, and `epoch` for `fileoffer` (PROTOCOL.md §3c).
   A returning device verifies the hub's signature before the channel key arrives, holds
   the verified frames in memory, decrypts and displays them once `keyshare` arrives, and

@@ -89,11 +89,12 @@ const roadmap = [
   ['SHIPPED', 'Tailscale extension', 'Check tailnet status and find peer routes for the hub from the terminal client.'],
   ['SHIPPED', 'Terminal packs', 'Install themes, aliases, snippets, and device presets from a local directory or pin them to a Git commit.'],
   ['SHIPPED', 'Peer storage and key backup', 'Channels and new DMs where the hub relays messages and files and stores neither. Devices catch up from each other. Optional encrypted key backup works across terminal and desktop.'],
+  ['SHIPPED', 'Replies', '/reply #ID TEXT in either terminal interface or Reply on desktop shows the first line of the referenced message, including signed peer replies.'],
   ['NEXT', 'Check macOS and Linux by hand', 'Raw mode, focus reports, and notifications are tested by cross-compiling, but have only been run on Windows.'],
   ['PLANNED', 'Connect from anywhere', 'Automatic port mapping, IPv6, and a relay on the owner\'s own free Cloudflare account that sees only ciphertext.'],
   ['PLANNED', 'Desktop app and extensions', 'A Rust and Tauri app for macOS and Windows beside the terminal client. Desktop packs and a desktop process extension host.'],
   ['PLANNED', 'Releases through Homebrew and Scoop', 'Last on purpose: nothing is published until the planned features are in. Until then, build from source.'],
-  ['CONSIDERED', 'Replies, Android', 'Replies quote a message by id. Android via Tauri.'],
+  ['CONSIDERED', 'Android', 'Deferred. Tauri 2 can build an APK on a free runner.'],
   ['NOT PLANNED', 'Edits, iOS, Go dependencies, retroactive e2e', 'No message edits. iOS needs a paid Apple account. The hub stays standard library only, and e2e is chosen when a channel is created.'],
 ];
 

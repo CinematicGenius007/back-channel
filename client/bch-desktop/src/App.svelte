@@ -35,6 +35,7 @@
   let error = $state("");
   let selected = $state("");
   let drafts = $state<Record<string, string>>({});
+  let replyTarget = $state<{ channel: string; uid?: string; id: number } | null>(null);
   let sending = $state(false);
   let sheet = $state<{ kind: "room" | "invite" | "verify" | "dm"; room: string; peer: string }>();
   let tab = $state<(typeof tabs)[number]>("People");
@@ -45,6 +46,8 @@
   let transferring = $state(false);
   let lastTyping = -Infinity;
   let scroll = $state<HTMLElement>();
+  let composer = $state<{ focus: () => void }>();
+  let now = $state(Date.now());
   let startupFailed = $state(false);
 
   const active = $derived(popChannel ? $hub.channels.find((room) => room.name === popChannel) :
@@ -55,13 +58,24 @@
   const draftKey = $derived(JSON.stringify([channel, channelUid]));
   const draft = $derived(drafts[draftKey] ?? "");
   const messages = $derived($hub.messages.get(channel) ?? []);
-  const roomFiles = $derived(messages.filter(({ kind }) => kind === "file").reverse());
+  const visibleMessages = $derived.by(() => {
+    const expire = active?.expire ?? 0;
+    if (!expire) return messages;
+    const cutoff = Math.max(now, Date.now()) - expire * 1000;
+    return messages.filter((msg) => !(msg.ts > 0 && msg.ts < cutoff));
+  });
+  const roomFiles = $derived(visibleMessages.filter(({ kind }) => kind === "file").reverse());
   const peers = $derived($hub.presence.get(channel) ?? []);
   const typers = $derived([...($hub.typing.get(channel) ?? [])]);
   const account = $derived(!switching && Boolean(configured) && $hub.needsSignIn);
   const main = $derived(!switching && Boolean(configured) && !account && ($hub.state.connected || $hub.channels.length > 0));
   const hubName = $derived((configured || preview?.address || "").replace(/^tls:\/\//, ""));
   const canSend = $derived(Boolean(active && $hub.state.connected && !active.readonly));
+  const canReply = $derived(canSend && $hub.state.replies);
+  const replyTo = $derived.by(() => {
+    if (!canReply || !replyTarget || replyTarget.channel !== channel || replyTarget.uid !== channelUid) return undefined;
+    return visibleMessages.find((msg) => msg.id === replyTarget!.id && msg.kind === "msg" && !msg.held);
+  });
   const isLink = $derived(inviteMode || /^['"<>]*bch:\/\//i.test(input.trim()));
   const findingHub = $derived((configured === "" || switching) && step === 1 && !startupFailed);
   const canInvite = $derived(Boolean(active && active.kind !== "dm" && $hub.state.connected &&
@@ -162,9 +176,32 @@
     return () => { cancelled = true; };
   });
 
+  $effect(() => {
+    void channel;
+    void channelUid;
+    replyTarget = null;
+  });
+
+  $effect(() => {
+    const expire = active?.expire ?? 0;
+    if (!expire) return;
+    const current = Math.max(now, Date.now());
+    let next = Infinity;
+    for (const msg of visibleMessages) {
+      if (msg.ts > 0) {
+        const at = msg.ts + expire * 1000;
+        if (at < next) next = at;
+      }
+    }
+    if (!Number.isFinite(next)) return;
+    const delay = Math.min(Math.max(next - current + 50, 50), 2_147_483_647);
+    const timer = setTimeout(() => { now = Date.now(); }, delay);
+    return () => clearTimeout(timer);
+  });
+
   $effect.pre(() => {
     const name = channel;
-    const count = messages.length;
+    const count = visibleMessages.length;
     if (!scroll || !name || !count) return;
     const element = scroll;
     if (element.dataset.channel !== name || element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
@@ -228,15 +265,23 @@
   }
 
 
+  function startReply(msg: Message) {
+    if (!canReply || msg.kind !== "msg" || msg.id <= 0 || msg.held) return;
+    replyTarget = { channel, uid: channelUid, id: msg.id };
+    composer?.focus();
+  }
+
   async function send() {
     const key = draftKey;
     const text = draft;
+    const re = replyTo?.id ?? 0;
     if (!canSend || !text.trim() || sending) return;
     sending = true;
     error = "";
     try {
-      await invoke("send", { ch: channel, text });
+      await invoke("send", { ch: channel, text, ...(re ? { re } : {}) });
       if (drafts[key] === text) delete drafts[key];
+      if (re && replyTarget?.id === re) replyTarget = null;
     } catch (err) {
       error = String(err);
     } finally {
@@ -246,6 +291,11 @@
 
   function composerKey(event: KeyboardEvent) {
     if (event.isComposing || !canSend) return;
+    if (event.key === "Escape" && replyTo) {
+      event.preventDefault();
+      replyTarget = null;
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void send();
@@ -325,8 +375,8 @@
           </div>
         {:else}<strong>No rooms yet</strong>{/if}
       </header>
-    <MessageList {messages} {channel} {dragging} {fileCard} bind:scroll />
-    <Composer {typers} {error} gap={$hub.historyGaps.get(channel) ?? ""} {draft} setDraft={(text) => drafts[draftKey] = text} {canSend} {transferring} {sending} placeholder={active ? `Message ${roomLabel(active)}${active.e2e ? " · encrypted" : ""}` : "Select a room"} {composerKey} {send} attach={() => void transfer("attach", { ch: channel })} />
+    <MessageList messages={visibleMessages} {channel} {dragging} {canReply} reply={startReply} {fileCard} bind:scroll />
+    <Composer bind:this={composer} {typers} {error} gap={$hub.historyGaps.get(channel) ?? ""} {replyTo} cancelReply={() => replyTarget = null} {draft} setDraft={(text) => drafts[draftKey] = text} {canSend} {transferring} {sending} placeholder={active ? `Message ${roomLabel(active)}${active.e2e ? " · encrypted" : ""}` : "Select a room"} {composerKey} {send} attach={() => void transfer("attach", { ch: channel })} />
     </main>
     {#if !popChannel}<RightPanel {tab} setTab={(item) => tab = item} {active} {roomLabel} {roomFiles} {peers} {fingerprint} {canInvite} {openSheet} {fileCard} />{/if}
   </div>

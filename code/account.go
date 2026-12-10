@@ -1080,7 +1080,8 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 		}
 	}
 
-	// messages: re-appended with new ids and their original time
+	// Messages get new IDs and keep their original time. Drop reply references
+	// because the original IDs need not refer to the same messages on this hub.
 	nmsg, nskip := 0, 0
 	maxEpoch := map[int64]int{}
 	for _, x := range msgs {

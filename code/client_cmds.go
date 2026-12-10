@@ -85,7 +85,7 @@ func (c *client) handleInput(line string) bool {
 		return true
 	}
 	if !strings.HasPrefix(line, "/") {
-		c.sendTypedText(line)
+		c.sendTypedText(line, 0)
 		return true
 	}
 	cmd, arg, _ := strings.Cut(line[1:], " ")
@@ -114,6 +114,23 @@ func (c *client) handleInput(line string) bool {
 		return false
 	case "help", "h", "?":
 		c.help(arg)
+	case "reply":
+		i := strings.IndexAny(arg, " \t\r\n")
+		if i < 0 {
+			c.sys("usage: /reply #id TEXT")
+			return true
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(arg[:i], "#"), 10, 64)
+		body := strings.TrimSpace(arg[i:])
+		if err != nil || id <= 0 || body == "" {
+			c.sys("usage: /reply #id TEXT")
+			return true
+		}
+		if !c.hubHas(capReply) {
+			c.sys("this hub does not support replies")
+			return true
+		}
+		c.sendTypedText(body, id)
 
 	// ---- channels ----------------------------------------------------------------
 	case "c", "ch", "switch", "go":
@@ -796,7 +813,7 @@ var builtins = map[string]bool{}
 func isBuiltin(cmd string) bool { return builtins[cmd] }
 
 func init() {
-	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet ext") {
+	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet ext reply") {
 		builtins[k] = true
 	}
 }
@@ -817,7 +834,7 @@ func (c *client) help(topic string) {
 		bold("files") + "      drag a file in + Enter   /send PATH   /get [#id]   /open [#id]   /watch [NAME] [device]   (outbox/<channel>/ also works)",
 		bold("clipboard") + "  /paste (clipboard → channel)   /copy [#id] (message → clipboard)   /clip on|off|push|pull (sync between my devices)",
 		bold("direct") + "     /dm NAME (someone you share a channel with)   /dm link (one-time link for anyone else)   /dm LINK   /c @NAME",
-		bold("messages") + "   /del #id   @NAME to mention   /notify on|desktop|off|test   /typing on|off   /clear",
+		bold("messages") + "   /reply #id TEXT   /del #id   @NAME to mention   /notify on|desktop|off|test   /typing on|off   /clear",
 		bold("settings") + "   /theme NAME   /mouse on|off   /notify …   /typing …   /watch …   are saved to your account and follow you to",
 		"           your other devices; add  device  at the end for this device only, and  reset device  to follow the account again",
 		bold("encryption") + " /create NAME e2e=on   /e2e status|rotate|reshare   /verify NAME [FINGERPRINT] (compare, then mark checked)   /unverify NAME FINGERPRINT — see ENCRYPTION.md",

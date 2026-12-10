@@ -27,6 +27,8 @@ pub struct Msg {
     #[serde(skip_serializing_if = "is_zero")]
     pub id: i64,
     #[serde(skip_serializing_if = "is_zero")]
+    pub re: i64,
+    #[serde(skip_serializing_if = "is_zero")]
     pub seq: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sig: String,
@@ -208,8 +210,9 @@ mod tests {
     #[test]
     fn frames_round_trip() {
         for frame in [
-            r#"{"t":"hello","v":3,"auth":{"user":"a","pass":"b"},"caps":["dm"]}"#,
+            r#"{"t":"hello","v":3,"auth":{"user":"a","pass":"b"},"caps":["dm","re"]}"#,
             r#"{"t":"msg","id":42,"ch":"general","text":"hi"}"#,
+            r#"{"t":"msg","id":43,"re":42,"ch":"general","text":"reply"}"#,
         ] {
             let value: serde_json::Value = serde_json::from_str(frame).unwrap();
             let msg: Msg = serde_json::from_value(value.clone()).unwrap();

@@ -171,6 +171,14 @@ and PLAN.md §15.
 `peers` cap; `store=hub` opts out. Switching existing hub-stored DMs is not built
 (PLAN.md §15).
 
+**Phase 5.6 replies, built for the Go hub, both Go TUIs, and the Rust desktop client.**
+`/reply #ID TEXT` in the terminal and **Reply** on desktop send `msg.re` when the hub
+advertises `re`. The hub checks retained targets in the same channel. Peer replies sign
+the ID (`code/testdata/peers-sig-vectors.json`), archives and `histreq`/`histdata` carry
+`re`, held e2e replies keep `re` across key arrival, and clients resolve the first line
+from local non-expired text without sending quote text to the hub. Account restore drops
+the ID. Android is deferred. See PROTOCOL.md §3, §3c and PLAN.md §15.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
@@ -363,7 +371,7 @@ Read it before starting any of it. Decisions the owner made that the plan rests 
   could not host it.
 - **Secrets** move to the OS store (Keychain via `security`, DPAPI via `crypt32.dll`,
   `secret-tool`; `keyring` 3.6.x in Rust). `config.json` is to hold no token or key.
-- **No message edits.** Replies optional and last. DMs and typing indicators are in.
+- **No message edits.** DMs, typing indicators and replies (terminal and desktop) are built.
 - **PLAN.md §16 answers (2026-12-04):** leaving a hub offers export (enough to restore
   the account later) or permanent delete; DMs reach people who share a channel or who
   connected once through a link sent some other way, never anyone on the hub; one

@@ -69,8 +69,11 @@ func TestMeExportRestore(t *testing.T) {
 	ann.sub("general")
 	ann.send(Msg{T: "msg", Ch: "general", Text: "hello general"})
 	ann.recvT("msg")
+	owner.sub("design")
+	owner.send(Msg{T: "msg", Ch: "design", Text: "design target"})
+	target := owner.recvT("msg").ID
 	ann.sub("design")
-	ann.send(Msg{T: "msg", Ch: "design", Text: "hello design"})
+	ann.send(Msg{T: "msg", Ch: "design", Text: "hello design", Re: target})
 	ann.recvT("msg")
 	if st, b := do(annOK.Session, "PUT", "/up?ch=design&name=spec.txt", []byte("spec bytes")); st != 200 {
 		t.Fatalf("upload: %d %s", st, b)
@@ -134,6 +137,9 @@ func TestMeExportRestore(t *testing.T) {
 		t.Fatalf("memberships: %+v", acct.Memberships)
 	}
 	msgs := string(z["messages.jsonl"])
+	if !strings.Contains(msgs, fmt.Sprintf("\"re\":%d", target)) {
+		t.Error("account export lost the reply target")
+	}
 	for _, want := range []string{"hello general", "hello design", "hello ben", "spec.txt"} {
 		if !strings.Contains(msgs, want) {
 			t.Errorf("messages.jsonl lacks %q", want)
@@ -200,6 +206,9 @@ func TestMeExportRestore(t *testing.T) {
 			break
 		}
 		got[m.Text+m.Name] = m.TS
+		if m.Re != 0 {
+			t.Fatalf("restore carried an old reply ID into new history: %+v", m)
+		}
 		if m.T == "file" {
 			file = m
 		}

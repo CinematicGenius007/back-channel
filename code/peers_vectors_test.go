@@ -31,6 +31,7 @@ type peersSigCase struct {
 	Bot           bool   `json:"bot"`
 	Epoch         int    `json:"epoch"`
 	Text          string `json:"text,omitempty"`
+	Re            int64  `json:"re,omitempty"`
 	BodySha256Hex string `json:"body_sha256_hex,omitempty"`
 	FID           string `json:"fid,omitempty"`
 	FileName      string `json:"file_name,omitempty"`
@@ -81,7 +82,7 @@ func TestPeersSigVectors(t *testing.T) {
 	for _, tc := range v.Cases {
 		m := Msg{
 			T: tc.Kind, Seq: tc.Seq, ID: tc.ID, TS: tc.TS, From: tc.From, Bot: tc.Bot, Epoch: tc.Epoch,
-			Text: tc.Text, FID: tc.FID, Name: tc.FileName, Size: tc.Size, Sha: tc.Sha256,
+			Text: tc.Text, FID: tc.FID, Name: tc.FileName, Size: tc.Size, Sha: tc.Sha256, Re: tc.Re,
 		}
 		if tc.Kind == "msg" {
 			sum := sha256.Sum256([]byte(tc.Text))
@@ -101,6 +102,13 @@ func TestPeersSigVectors(t *testing.T) {
 		if !verifyMsgSig(pub, tc.UID, m) {
 			t.Fatalf("%s: valid sig rejected", tc.Name)
 		}
+		if m.Re != 0 {
+			stripped := m
+			stripped.Re = 0
+			if verifyMsgSig(pub, tc.UID, stripped) {
+				t.Fatalf("%s: signature verified with reply target removed", tc.Name)
+			}
+		}
 		// Altering any bound field must break verification.
 		tamper := []struct {
 			what string
@@ -115,6 +123,7 @@ func TestPeersSigVectors(t *testing.T) {
 			{"from", tc.UID, func(x *Msg) { x.From += "x" }},
 			{"bot", tc.UID, func(x *Msg) { x.Bot = !x.Bot }},
 			{"epoch", tc.UID, func(x *Msg) { x.Epoch++ }},
+			{"re", tc.UID, func(x *Msg) { x.Re++ }},
 		}
 		if tc.Kind == "fileoffer" {
 			tamper = append(tamper,
@@ -180,6 +189,7 @@ func writePeersVectors(t *testing.T) {
 			From:       m.From,
 			Bot:        m.Bot,
 			Epoch:      m.Epoch,
+			Re:         m.Re,
 			PayloadHex: hex.EncodeToString(payload),
 			Sig:        signMsg(priv, uid, m),
 			SigHex:     hex.EncodeToString(rawSig),
@@ -225,6 +235,10 @@ func writePeersVectors(t *testing.T) {
 				From: "ci-bot", Bot: true, Epoch: 3,
 				FID: "deadbeef01020304", Name: "c2VhbGVkLW5hbWVfMTIz", Size: 4124,
 				Sha: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			}),
+			makeCase("reply", "2.1700000000000", Msg{
+				T: "msg", Seq: 9, ID: 44, TS: 1700000003456,
+				From: "bob", Text: "I got it.", Re: 42,
 			}),
 		},
 	}

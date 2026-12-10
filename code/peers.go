@@ -124,6 +124,7 @@ func parseEdPub(s string) (ed25519.PublicKey, error) {
 //
 //	kind == "msg":
 //	  sha256(text)                (32 bytes: SHA-256 of m.Text as relayed)
+//	  u64be(re)                   (only when re is nonzero)
 //	kind == "fileoffer":
 //	  u32be(len(fid))  || fid     (hub-assigned file id)
 //	  u32be(len(name)) || name    (file name; encrypted name for e2e)
@@ -135,6 +136,9 @@ func msgSigPayload(uid string, m Msg) []byte {
 		n += 4 + len(m.FID) + 4 + len(m.Name) + 8 + 4 + len(m.Sha)
 	} else {
 		n += sha256.Size
+		if m.Re != 0 {
+			n += 8
+		}
 	}
 	buf := make([]byte, 0, n)
 	buf = append(buf, msgSigDomain...)
@@ -159,6 +163,9 @@ func msgSigPayload(uid string, m Msg) []byte {
 	}
 	sum := sha256.Sum256([]byte(m.Text))
 	buf = append(buf, sum[:]...)
+	if m.Re != 0 {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(m.Re))
+	}
 	return buf
 }
 
@@ -178,8 +185,11 @@ func verifyMsgSig(pub ed25519.PublicKey, uid string, m Msg) bool {
 	}
 	switch m.T {
 	case "msg":
+		if m.Re < 0 || m.Re >= m.ID {
+			return false
+		}
 	case "fileoffer":
-		if m.FID == "" || m.Name == "" || m.Size < 0 || !isLowerHex(m.Sha, 64) {
+		if m.Re != 0 || m.FID == "" || m.Name == "" || m.Size < 0 || !isLowerHex(m.Sha, 64) {
 			return false
 		}
 	default:
@@ -485,7 +495,7 @@ func (h *hub) handleHistData(s *session, m Msg, rawBytes int) {
 			}
 			filtered = append(filtered, Msg{
 				T: "msg", Ch: ch.Name, ID: x.ID, Seq: x.Seq, TS: x.TS,
-				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: x.Text, Sig: x.Sig, Hist: true,
+				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: x.Text, Sig: x.Sig, Hist: true, Re: x.Re,
 			})
 		case "fileoffer":
 			if x.FID == "" || x.Name == "" || len(x.Name) > maxPeerFileName || x.Size < 0 || !isLowerHex(x.Sha, 64) {
@@ -494,7 +504,7 @@ func (h *hub) handleHistData(s *session, m Msg, rawBytes int) {
 			filtered = append(filtered, Msg{
 				T: "fileoffer", Ch: ch.Name, ID: x.ID, Seq: x.Seq, TS: x.TS,
 				From: x.From, Bot: x.Bot, Epoch: x.Epoch, FID: x.FID, Name: x.Name,
-				Size: x.Size, Sha: x.Sha, Sig: x.Sig, Hist: true,
+				Size: x.Size, Sha: x.Sha, Sig: x.Sig, Hist: true, Re: x.Re,
 			})
 		}
 	}

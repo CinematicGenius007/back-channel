@@ -32,6 +32,7 @@ array at the top of `site/src/pages/index.astro`.
 | Local archive | Each device keeps an encrypted archive: history after a restart, offline reading, `/find all`, `/export`, retention per channel. A new device gets the newest 400 messages of each channel from the hub |
 | Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
 | E2E key backup | Optional encrypted backup of channel keys. Restore with a recovery code in either the Go terminal or desktop client. |
+| Replies | `/reply #ID TEXT` in either terminal interface or **Reply** on desktop shows the first line of the referenced message, including signed replies in peer-stored channels. |
 
 ## Next
 
@@ -60,8 +61,7 @@ none is started.
 
 | Idea | Note |
 |---|---|
-| Reply to a message | An optional `re` field with the quoted message id. Low priority, and it comes after everything in Planned |
-| Android app | Tauri 2 can build an APK on a free runner. Nice to have, after the desktop app |
+| Android app | Deferred. Tauri 2 can build an APK on a free runner. |
 | Image previews in the terminal | Depends on what the terminal supports (Kitty, iTerm2 and Sixel graphics differ) and needs a plain fallback |
 
 ## Not planned

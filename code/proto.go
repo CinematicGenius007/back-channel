@@ -31,6 +31,7 @@ type Msg struct {
 
 	// messages / files
 	ID       int64    `json:"id,omitempty"`        // hub-assigned, monotonic across all channels
+	Re       int64    `json:"re,omitempty"`        // msg: id of a quoted text message in this channel
 	Seq      int64    `json:"seq,omitempty"`       // peers: per-channel consecutive sequence number (msg, fileoffer, deleted, synced)
 	TS       int64    `json:"ts,omitempty"`        // unix millis, UTC
 	From     string   `json:"from,omitempty"`      // sender (username, guest nick, or device for clip)
@@ -103,6 +104,7 @@ type Msg struct {
 const (
 	capDM        = "dm"     // cmd dm, cmd dmlink, ChanInfo.kind "dm"
 	capTyping    = "typing" // typing frames (typing.go)
+	capReply     = "re"     // msg.re
 	capPrefs     = "prefs"  // cmd prefs, prefs push frames (prefs.go)
 	capMe        = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
 	capRelay     = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
@@ -114,10 +116,10 @@ func isFileMsg(t string) bool { return t == "file" || t == "fileoffer" }
 
 // hubCaps is what every hub announces. Later features append to it. capRelay is added
 // per hub, when it has a relay.
-var hubCaps = []string{capDM, capTyping, capPrefs, capMe, capPeers, capKeyBackup}
+var hubCaps = []string{capDM, capTyping, capPrefs, capMe, capPeers, capKeyBackup, capReply}
 
 // clientCaps is what this client announces in hello.
-var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay, capPeers, capKeyBackup}
+var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay, capPeers, capKeyBackup, capReply}
 
 func hasCap(caps []string, c string) bool {
 	for _, x := range caps {

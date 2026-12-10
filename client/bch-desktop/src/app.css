@@ -136,6 +136,16 @@ i.online { background: #28c840; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .message { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 12px; padding-block: 6px; }
 .message time { color: var(--quiet); font-size: 10px; align-self: start; }
+.message-head { display: flex; align-items: baseline; gap: 6px; }
+.reply-action { padding: 0; margin-left: auto; font-size: 11px; color: var(--quiet); opacity: 0; }
+.message:hover .reply-action, .message:focus-within .reply-action { opacity: 1; }
+.reply-action:hover { color: var(--link); }
+.reply-quote { margin-top: 3px; padding-left: 8px; border-left: 2px solid var(--border); color: var(--muted); font-size: 12px; line-height: 16px; min-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reply-quote.unavailable { color: var(--quiet); font-style: italic; }
+.reply-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; margin-bottom: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--people); color: var(--muted); font-size: 12px; }
+.reply-banner > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reply-banner strong { color: var(--ink); font-weight: 600; }
+.reply-banner button { flex-shrink: 0; padding: 0; font-size: 12px; }
 .message strong, .person strong { color: var(--peer); font-weight: 600; }
 .message strong.own { color: var(--own); }
 .message p { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 3px; }
@@ -244,7 +254,10 @@ i.online { background: #28c840; }
 .popout .room-header { gap: 10px; padding-inline: 14px; }
 .popout .message { display: flex; flex-direction: column-reverse; align-items: flex-start; gap: 3px; }
 .popout .message > div { max-width: 85%; }
-.popout .message > div > strong { display: none; }
+.popout .message-head strong, .popout .message-head .bot-tag { display: none; }
+.popout .message:has(.own) .message-head { justify-content: flex-end; }
+.popout .message .reply-action { margin-left: 0; font-size: 10px; line-height: 14px; }
+.popout .message:has(.own) .reply-quote { border-left: 0; border-right: 2px solid var(--border); padding-left: 0; padding-right: 8px; text-align: right; }
 .popout .message p { background: var(--tabs); border-radius: 10px; padding: 6px 10px; }
 .popout .message:has(.own) { align-items: flex-end; }
 .popout .message:has(.own) p { background: var(--blue); color: white; }

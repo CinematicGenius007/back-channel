@@ -413,7 +413,7 @@ func (a *app) msgRows(w int) (rows [][]run, lineOf []int) {
 		return nil, nil
 	}
 	for i, l := range ch.lines {
-		for _, r := range wrapRuns(ansiRuns(l.text, a.stBase(), a.pal), w, 6) {
+		for _, r := range wrapRuns(ansiRuns(ch.renderLine(l), a.stBase(), a.pal), w, 6) {
 			rows = append(rows, r)
 			lineOf = append(lineOf, i)
 		}

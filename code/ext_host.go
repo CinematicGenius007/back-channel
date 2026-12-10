@@ -374,7 +374,7 @@ func (h *extHost) handle(r *extRun, q extRequest) {
 			r.reply(q.ID, "invalid", "channel unavailable", nil)
 			return
 		}
-		if err := c.sendChannelText(ch, q.Text); err != nil {
+		if err := c.sendChannelText(ch, q.Text, 0); err != nil {
 			r.reply(q.ID, "send", err.Error(), nil)
 			return
 		}

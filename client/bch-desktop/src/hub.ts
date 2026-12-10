@@ -16,6 +16,7 @@ export type Channel = {
 
 export type Message = {
   id: number;
+  re?: number;
   seq?: number;
   ts: number;
   from: string;
@@ -29,7 +30,14 @@ export type Message = {
   epoch: number;
 };
 
-type State = { connected: boolean; path: string; fingerprint: string; user: string; role: string };
+export const UNAVAILABLE_QUOTE = "reply to a message you don't have";
+
+export function firstQuoteLine(text: string): string {
+  const index = text.search(/[\r\n]/);
+  return index >= 0 ? text.slice(0, index) : text;
+}
+
+type State = { connected: boolean; path: string; fingerprint: string; user: string; role: string; replies: boolean };
 
 export type HubEvent =
   | { type: "State"; data: State }
@@ -45,7 +53,7 @@ export type HubEvent =
   | { type: "NeedsSignIn" };
 
 export const hub = writable({
-  state: { connected: false, path: "", fingerprint: "", user: "", role: "" },
+  state: { connected: false, path: "", fingerprint: "", user: "", role: "", replies: false },
   channels: [] as Channel[],
   messages: new Map<string, Message[]>(),
   presence: new Map<string, string[]>(),

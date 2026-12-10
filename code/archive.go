@@ -717,6 +717,28 @@ func (s *archStore) all(name string, cutoff int64) ([]Msg, error) {
 	return out, err
 }
 
+// quote looks up one text message without loading its month into scrollback.
+func (s *archStore) quote(name string, id, cutoff int64) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil || id > ac.LastID || s.deadIDs(ac)[id] {
+		return "", false
+	}
+	for mo, month := range ac.Months {
+		if month.MaxID < id || !s.monthIDs(ac, mo)[id] {
+			continue
+		}
+		msgs, _, _ := s.readRecords(ac.Name, filepath.Join(ac.dir, mo+".bcha"))
+		for _, m := range msgs {
+			if m.ID == id && m.T == "msg" && m.TS >= cutoff {
+				return firstQuoteLine(m.Text), true
+			}
+		}
+	}
+	return "", false
+}
+
 // peerSeqs returns every live archived seq (> 0) for a channel not older than cutoff.
 func (s *archStore) peerSeqs(name string, cutoff int64) map[int64]bool {
 	s.mu.Lock()
@@ -913,6 +935,8 @@ func writeExport(w io.Writer, label, format string, msgs []Msg) error {
 		body := m.Text
 		if isFileMsg(m.T) {
 			body = fmt.Sprintf("[file] %s (%s)", m.Name, humanSize(m.Size))
+		} else if m.Re != 0 {
+			body = fmt.Sprintf("(reply to #%d) %s", m.Re, body)
 		}
 		body = strings.ReplaceAll(body, "\n", "\n  ")
 		if _, err := fmt.Fprintf(w, "- %s **%s**: %s\n", t, m.From, body); err != nil {

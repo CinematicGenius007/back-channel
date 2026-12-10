@@ -583,3 +583,271 @@ async fn attachment_round_trips_and_device_comparison() {
     peer.shutdown().await.unwrap();
     owner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn tampered_reply_rejected_and_held_e2e_reply_preserves_target() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let mut holder = Conn::connect(hub.addr(), None).await.unwrap();
+    let welcome = holder
+        .login(&Msg {
+            t: "hello".into(),
+            v: 3,
+            caps: vec!["peers".into(), "re".into()],
+            device: "holder".into(),
+            auth: Some(Auth {
+                user: "owner".into(),
+                pass: hub.password.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(welcome.caps.iter().any(|cap| cap == "re"));
+
+    let ch = "peer-re-tamper";
+    holder
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "create".into(),
+            rid: "create-peer-re".into(),
+            args: [("name".into(), ch.into()), ("store".into(), "peers".into())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        wire_event(&mut holder, |msg| msg.rid == "create-peer-re")
+            .await
+            .ok
+    );
+    holder
+        .send(&Msg {
+            t: "sub".into(),
+            ch: ch.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wire_event(&mut holder, |msg| msg.t == "synced" && msg.ch == ch).await;
+
+    holder
+        .send(&Msg {
+            t: "msg".into(),
+            ch: ch.into(),
+            text: "target message".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let target = wire_event(&mut holder, |msg| {
+        msg.t == "msg" && msg.text == "target message"
+    })
+    .await;
+    holder
+        .send(&Msg {
+            t: "msg".into(),
+            ch: ch.into(),
+            text: "other message".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let other = wire_event(&mut holder, |msg| {
+        msg.t == "msg" && msg.text == "other message"
+    })
+    .await;
+    holder
+        .send(&Msg {
+            t: "msg".into(),
+            ch: ch.into(),
+            text: "signed reply".into(),
+            re: target.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reply = wire_event(&mut holder, |msg| {
+        msg.t == "msg" && msg.text == "signed reply"
+    })
+    .await;
+    assert_eq!(reply.re, target.id);
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let (rust, mut events) = Client::start_with_store(root.path(), store.clone());
+    rust.set_hub(hub.addr(), None).await.unwrap();
+    rust.sign_in("owner", &hub.password).await.unwrap();
+    event(&mut events, |item| {
+        matches!(
+            item,
+            Event::State {
+                connected: true,
+                replies: true,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let req = wire_event(&mut holder, |msg| msg.t == "histreq" && msg.ch == ch).await;
+    let mut forged = reply.clone();
+    forged.re = other.id;
+    let histdata = |req: Msg, msgs| Msg {
+        t: "histdata".into(),
+        ch: ch.into(),
+        rid: req.rid,
+        to_user: req.from_user,
+        to_device: req.from_dev,
+        msgs,
+        ..Default::default()
+    };
+    holder
+        .send(&histdata(req, vec![target.clone(), other.clone(), forged]))
+        .await
+        .unwrap();
+    event(&mut events, |item| {
+        matches!(item, Event::Error { code, text } if code == "signature" && text.contains("tampered history"))
+    })
+    .await;
+    let req = wire_event(&mut holder, |msg| {
+        msg.t == "histreq" && msg.ch == ch && msg.after == other.seq
+    })
+    .await;
+    let mut stripped = reply.clone();
+    stripped.re = 0;
+    holder.send(&histdata(req, vec![stripped])).await.unwrap();
+    event(&mut events, |item| {
+        matches!(item, Event::HistoryGap { ch: room, text } if room == ch && text == "1 message is not on any online device")
+    })
+    .await;
+    holder
+        .send(&Msg {
+            t: "sub".into(),
+            ch: ch.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let req = wire_event(&mut holder, |msg| {
+        msg.t == "histreq" && msg.ch == ch && msg.after == other.seq
+    })
+    .await;
+    holder
+        .send(&histdata(req, vec![reply.clone()]))
+        .await
+        .unwrap();
+    event(&mut events, |item| {
+        matches!(item, Event::Message { ch: room, msg } if room == ch && msg.id == reply.id && msg.re == target.id)
+    })
+    .await;
+
+    // Held E2E reply preserves `re` through key arrival.
+    rust.shutdown().await.unwrap();
+    let mut sender_keys = bch_core::keys::KeyRing::new();
+    let mut sender = Conn::connect(hub.addr(), None).await.unwrap();
+    sender
+        .login(&Msg {
+            t: "hello".into(),
+            v: 3,
+            caps: vec!["re".into()],
+            device: "e2e-sender".into(),
+            r#pub: sender_keys.public_key(),
+            auth: Some(Auth {
+                user: "owner".into(),
+                pass: hub.password.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let vault = "held-reply-vault";
+    sender
+        .send(&Msg {
+            t: "cmd".into(),
+            name: "create".into(),
+            rid: "create-vault".into(),
+            args: [("name".into(), vault.into()), ("e2e".into(), "on".into())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let created = wire_event(&mut sender, |msg| msg.rid == "create-vault").await;
+    assert!(created.ok);
+    let info = created
+        .channels
+        .into_iter()
+        .find(|info| info.name == vault)
+        .unwrap();
+    sender_keys.rotate(info);
+    sender
+        .send(&Msg {
+            t: "sub".into(),
+            ch: vault.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wire_event(&mut sender, |msg| msg.t == "synced" && msg.ch == vault).await;
+
+    let (sealed_first, epoch) = sender_keys
+        .seal_text(vault, "secret original\nline 2")
+        .unwrap();
+    sender
+        .send(&Msg {
+            t: "msg".into(),
+            ch: vault.into(),
+            text: sealed_first,
+            epoch,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let first = wire_event(&mut sender, |msg| msg.t == "msg" && msg.ch == vault).await;
+    let (sealed_reply, epoch) = sender_keys.seal_text(vault, "secret answer").unwrap();
+    sender
+        .send(&Msg {
+            t: "msg".into(),
+            ch: vault.into(),
+            text: sealed_reply,
+            epoch,
+            re: first.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let second = wire_event(&mut sender, |msg| {
+        msg.t == "msg" && msg.ch == vault && msg.id != first.id
+    })
+    .await;
+    assert_eq!(second.re, first.id);
+
+    // Restart Rust so it receives the encrypted history while held, before sender shares the key.
+    let (rust, mut events) = Client::start_with_store(root.path(), store);
+    let held_reply = event(&mut events, |item| {
+        matches!(item, Event::Message { ch: room, msg } if room == vault && msg.id == second.id)
+    })
+    .await;
+    let Event::Message { msg, .. } = held_reply else {
+        unreachable!()
+    };
+    assert!(msg.held);
+    assert_eq!(msg.re, first.id);
+
+    let keyreq = wire_event(&mut sender, |msg| msg.t == "keyreq" && msg.ch == vault).await;
+    let share = sender_keys.on_keyreq(&keyreq).unwrap();
+    sender.send(&share).await.unwrap();
+
+    let decrypted = event(&mut events, |item| {
+        matches!(item, Event::Message { ch: room, msg } if room == vault && msg.id == second.id && !msg.held)
+    })
+    .await;
+    let Event::Message { msg, .. } = decrypted else {
+        unreachable!()
+    };
+    assert_eq!(msg.text, "secret answer");
+    assert_eq!(msg.re, first.id);
+    rust.shutdown().await.unwrap();
+}

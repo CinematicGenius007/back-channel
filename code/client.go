@@ -42,6 +42,7 @@ const maxLines = 500 // scrollback kept per channel
 // seq orders replayed messages in peer-stored channels.
 type line struct {
 	id, seq, ts int64
+	re          int64
 	text        string
 }
 
@@ -63,6 +64,8 @@ type chanState struct {
 	keyReqSent        bool  // avoid spamming keyreq while we wait for a reply
 	pendingEnc        []Msg // ciphertext frames received before we had the key to open them
 	texts             map[int64]string
+	textTimes         map[int64]int64  // text timestamps survive scrollback eviction for local expiry
+	archivedQuotes    map[int64]string // first lines of quoted messages outside loaded history
 	files             map[int64]Msg
 	saved             map[int64]string // message id → path we downloaded to (for cleanup on expiry)
 	lines             []line
@@ -122,13 +125,36 @@ func dmPeer(name, me string) string {
 func (ch *chanState) rendered() []string {
 	out := make([]string, len(ch.lines))
 	for i, l := range ch.lines {
-		out[i] = l.text
+		out[i] = ch.renderLine(l)
 	}
 	return out
 }
 
+const unavailableQuote = "reply to a message you don't have"
+
+func (ch *chanState) renderLine(l line) string {
+	if l.re == 0 {
+		return l.text
+	}
+	quote, ok := ch.texts[l.re]
+	if !ok && ch.expire == 0 {
+		quote, ok = ch.archivedQuotes[l.re]
+	}
+	if !ok {
+		quote = unavailableQuote
+	}
+	return dim("  > "+firstQuoteLine(quote)) + "\n" + l.text
+}
+
+func firstQuoteLine(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
 // forget drops messages by id from the channel's maps and scrollback; returns how many
-// lines went away (so the caller can redraw). In self-destruct channels it also removes
+// entries changed (so the caller can redraw). In self-destruct channels it also removes
 // files this client downloaded automatically for those messages.
 func (ch *chanState) forget(ids []int64) int {
 	gone := map[int64]bool{}
@@ -136,6 +162,8 @@ func (ch *chanState) forget(ids []int64) int {
 		gone[id] = true
 		delete(ch.held, id)
 		delete(ch.texts, id)
+		delete(ch.textTimes, id)
+		delete(ch.archivedQuotes, id)
 		delete(ch.files, id)
 		if p, ok := ch.saved[id]; ok {
 			if ch.expire > 0 {
@@ -158,6 +186,9 @@ func (ch *chanState) forget(ids []int64) int {
 			n++
 			continue
 		}
+		if l.re != 0 && gone[l.re] {
+			n++
+		}
 		kept = append(kept, l)
 	}
 	ch.lines = kept
@@ -171,16 +202,16 @@ func (ch *chanState) expireLocal() int {
 		return 0
 	}
 	cut := nowMs() - ch.expire*1000
-	var ids []int64
-	for _, l := range ch.lines {
-		if l.ts > 0 && l.ts < cut {
-			ids = append(ids, l.id)
+	var oldTexts []int64
+	for id, ts := range ch.textTimes {
+		if ts > 0 && ts < cut {
+			oldTexts = append(oldTexts, id)
 		}
 	}
-	if len(ids) == 0 {
-		return 0
-	}
 	n := 0
+	if len(oldTexts) > 0 {
+		n = ch.forget(oldTexts)
+	}
 	kept := ch.lines[:0]
 	for _, l := range ch.lines {
 		if l.ts > 0 && l.ts < cut {
@@ -211,6 +242,15 @@ func (ch *chanState) expireLocal() int {
 		}
 	}
 	return n
+}
+
+func (ch *chanState) rememberText(id, ts int64, text string) {
+	ch.texts[id] = text
+	if ch.textTimes == nil {
+		ch.textTimes = map[int64]int64{}
+	}
+	ch.textTimes[id] = ts
+	delete(ch.archivedQuotes, id)
 }
 
 type client struct {
@@ -1191,7 +1231,7 @@ func runClient(args []string) {
 				if c.active != draftChannel {
 					c.sys("snippet discarded because the active channel changed")
 				} else if line != "/cancel" {
-					c.sendTypedText(strings.TrimSpace(draft + line))
+					c.sendTypedText(strings.TrimSpace(draft+line), 0)
 				}
 				continue
 			}
@@ -1251,21 +1291,20 @@ func (c *client) chanFor(name string) *chanState {
 func (c *client) addLine(ch *chanState, text string) { c.addLineID(ch, 0, nowMs(), text) }
 
 func (c *client) addLineID(ch *chanState, id, ts int64, text string) {
-	c.addLineMsg(ch, id, 0, ts, text)
+	c.addLineMsg(ch, line{id: id, ts: ts, text: text})
 }
 
-func (c *client) addLineMsg(ch *chanState, id, seq, ts int64, text string) {
+func (c *client) addLineMsg(ch *chanState, entry line) {
 	if ch == nil {
 		ch = c.active
 	}
 	if ch == nil {
 		return
 	}
-	entry := line{id: id, seq: seq, ts: ts, text: text}
 	inserted := false
-	if ch.isPeers() && seq > 0 {
+	if ch.isPeers() && entry.seq > 0 {
 		for i, l := range ch.lines {
-			if l.seq > seq {
+			if l.seq > entry.seq {
 				ch.lines = append(ch.lines, line{})
 				copy(ch.lines[i+1:], ch.lines[i:])
 				ch.lines[i] = entry
@@ -1281,10 +1320,10 @@ func (c *client) addLineMsg(ch *chanState, id, seq, ts int64, text string) {
 		ch.lines = ch.lines[len(ch.lines)-limit:]
 	}
 	if ch == c.active && c.ui != nil {
-		if inserted {
+		if inserted || (entry.id > 0 && slices.ContainsFunc(ch.lines, func(l line) bool { return l.re == entry.id })) {
 			c.ui.redraw(ch.rendered())
 		} else {
-			c.ui.print(text)
+			c.ui.print(ch.renderLine(entry))
 		}
 	}
 }
@@ -1918,7 +1957,8 @@ func (c *client) onMsg(m Msg) {
 // we can already read, and again from onKeyShare for whatever an e2e channel had to
 // hold back in ch.pendingEnc until its key arrived.
 func (c *client) renderMsg(ch *chanState, m Msg) {
-	if c.shown(ch, m.ID) { // already on screen: loaded from the archive, or replayed twice
+	if c.shown(ch, m.ID) || (ch.expire > 0 && m.TS > 0 && m.TS < c.clock().UnixMilli()-ch.expire*1000) {
+		// A held message can expire while waiting for its channel key.
 		c.release(ch, m.ID)
 		return
 	}
@@ -1952,18 +1992,20 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 		ch.authors[m.From] = true
 	}
 	c.maybeNotify(ch, m, text, mention, mine)
-	var line string
+	entry := line{id: m.ID, seq: m.Seq, ts: m.TS}
 	if m.T == "msg" {
 		if c.extensions != nil && ch.kind != kindDM && !m.Hist {
 			c.extensions.message("#"+ch.name, m.From, text, m.TS, ch.e2e)
 		}
-		ch.texts[m.ID] = text
-		line = fmtMsg(Msg{ID: m.ID, TS: m.TS, From: m.From, Text: text, Bot: m.Bot}, mention)
+		ch.rememberText(m.ID, m.TS, text)
+		entry.re = m.Re
+		c.loadArchivedQuote(ch, m.Re)
+		entry.text = fmtMsg(Msg{ID: m.ID, TS: m.TS, From: m.From, Text: text, Bot: m.Bot}, mention)
 	} else {
 		ch.files[m.ID] = m // keep the frame as the hub sent it (maybe a ciphertext name) for /get
-		line = fmtFile(Msg{ID: m.ID, TS: m.TS, From: m.From, Name: displayName, Size: m.Size, Bot: m.Bot})
+		entry.text = fmtFile(Msg{ID: m.ID, TS: m.TS, From: m.From, Name: displayName, Size: m.Size, Bot: m.Bot})
 	}
-	c.addLineMsg(ch, m.ID, m.Seq, m.TS, line)
+	c.addLineMsg(ch, entry)
 	if ch == c.active {
 		if !m.Hist {
 			c.markRead(ch)

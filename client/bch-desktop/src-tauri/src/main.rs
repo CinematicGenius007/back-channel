@@ -192,8 +192,17 @@ async fn sign_out(state: State<'_, Desktop>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn send(state: State<'_, Desktop>, ch: String, text: String) -> Result<(), String> {
-    state.client.compose(ch, text).await.map_err(error)
+async fn send(
+    state: State<'_, Desktop>,
+    ch: String,
+    text: String,
+    re: Option<i64>,
+) -> Result<(), String> {
+    state
+        .client
+        .compose_reply(ch, text, re.unwrap_or(0))
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -969,6 +978,7 @@ mod tests {
     fn hub_event_matches_the_frontend_wire_contract() {
         let sample = Message {
             id: 1,
+            re: 0,
             ts: 2,
             from: "sam".into(),
             bot: true,
@@ -981,6 +991,11 @@ mod tests {
             epoch: 0,
             seq: 0,
         };
+        let reply = Message {
+            id: 2,
+            re: 1,
+            ..sample.clone()
+        };
         let cases = [
             (
                 Event::State {
@@ -989,8 +1004,9 @@ mod tests {
                     fingerprint: "fp".into(),
                     user: "sam".into(),
                     role: "owner".into(),
+                    replies: true,
                 },
-                json!({"type":"State","data":{"connected":true,"path":"direct","fingerprint":"fp","user":"sam","role":"owner"}}),
+                json!({"type":"State","data":{"connected":true,"path":"direct","fingerprint":"fp","user":"sam","role":"owner","replies":true}}),
             ),
             (
                 Event::Channels(vec![bch_core::proto::ChanInfo {
@@ -1005,6 +1021,13 @@ mod tests {
                     msg: sample,
                 },
                 json!({"type":"Message","data":{"ch":"general","msg":{"id":1,"ts":2,"from":"sam","bot":true,"text":"hello","held":false,"hist":true,"kind":"msg","fid":"","size":0,"epoch":0}}}),
+            ),
+            (
+                Event::Message {
+                    ch: "general".into(),
+                    msg: reply,
+                },
+                json!({"type":"Message","data":{"ch":"general","msg":{"id":2,"re":1,"ts":2,"from":"sam","bot":true,"text":"hello","held":false,"hist":true,"kind":"msg","fid":"","size":0,"epoch":0}}}),
             ),
             (
                 Event::Presence {

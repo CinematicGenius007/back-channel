@@ -309,6 +309,7 @@ Everything about running a hub for other people — roles, bans, limits, setting
 | Action | How |
 |---|---|
 | Send text | type, Enter |
+| Reply to a text message | `/reply #12 Thanks!` in either terminal interface, or **Reply** on a message on desktop |
 | Send a file | drag it into the terminal window, Enter — or `/send C:\path\file.png` — or drop it in `~/backchannel/outbox` (→ active channel) or `~/backchannel/outbox/<channel>/` |
 | Fetch a file that didn't auto-download | `/get 13` (or `/get` for the latest in this channel) |
 | Open this channel's inbox folder | `/open` · the folder a saved file is in: `/open 13` |
@@ -333,6 +334,13 @@ Everything about running a hub for other people — roles, bans, limits, setting
 The **channel list** on the left shows unread counts and which channels are encrypted. Files
 auto-download (≤ 50 MB, `-auto N` to change) in the channel you are looking at; for a channel
 you want to receive files from in the background, `/watch design`.
+
+Replies show the first line of the referenced message above the reply. When the
+original is deleted, expires, or is missing from your device, you see “reply to a
+message you don't have.” The hub accepts targets from its retained history or peer
+headers in the current channel. Older clients can read replies as ordinary text in
+hub-stored channels. Reading signed replies in peer-stored channels requires an
+updated client.
 
 ### The interface
 
@@ -488,8 +496,10 @@ archive is, how much each channel holds and its retention.
 searches every archived channel of this hub, case-insensitive, newest first, up to 50
 results with channel, time and sender; it works in both interfaces. `/export [channel]
 [format=md|jsonl]` writes a channel's archive to
-`~/backchannel/exports/<channel>-<yyyymmdd>.md` (or `.jsonl`) and prints the path. An
-export is plain text, including for end-to-end channels.
+`~/backchannel/exports/<channel>-<yyyymmdd>.md` (or `.jsonl`) and prints the path.
+Both formats preserve reply IDs. An export is plain text, including for end-to-end
+channels. Account ZIP exports also keep reply IDs, and account restore drops them
+when it assigns new message IDs.
 
 Two accounts on the same hub signed in from the same data directory share one archive.
 If `secrets.bin` is lost, the archive can't be opened; the app moves it aside to

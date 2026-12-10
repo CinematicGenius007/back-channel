@@ -939,3 +939,202 @@ async fn peer_rooms_exchange_messages_files_and_archive_history() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn replies_interoperate_between_classic_tui_and_rust() {
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&[]).unwrap();
+    let go_dir = tempfile::tempdir().unwrap();
+    let rust_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryKeyStore::default());
+    let mut go = GoClient::start(&hub, go_dir.path());
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+    go.input("/admin useradd rust-peer cross-client-password");
+    go.expect("created rust-peer").await;
+    go.input("/admin set allow_user_channels on");
+    go.expect("settings updated").await;
+
+    let (rust, mut events) = Client::start_with_store(rust_dir.path(), store.clone());
+    go.call("configure Rust hub", rust.set_hub(hub.addr(), None))
+        .await;
+    go.call(
+        "sign in Rust peer",
+        rust.sign_in("rust-peer", "cross-client-password"),
+    )
+    .await;
+    go.event(
+        &mut events,
+        "Rust connected with replies cap",
+        |event| match event {
+            Event::State {
+                connected: true,
+                replies: true,
+                ..
+            } => Some(()),
+            _ => None,
+        },
+    )
+    .await;
+
+    // 1. Hub-stored plain room: Go -> Rust reply and Rust -> Go reply.
+    go.input("/create reply-plain");
+    go.expect("created #reply-plain").await;
+    go.input("/add rust-peer");
+    go.expect("added rust-peer to #reply-plain").await;
+    go.event(
+        &mut events,
+        "Rust reply-plain membership",
+        |event| match event {
+            Event::Channels(channels) if channels.iter().any(|ch| ch.name == "reply-plain") => {
+                Some(())
+            }
+            _ => None,
+        },
+    )
+    .await;
+
+    go.input("first line from Go");
+    let from_go = go
+        .message(&mut events, "reply-plain", "first line from Go")
+        .await;
+    go.call(
+        "Rust replies to Go",
+        rust.compose_reply("reply-plain".into(), "rust answer".into(), from_go.id),
+    )
+    .await;
+    let rust_reply = go.message(&mut events, "reply-plain", "rust answer").await;
+    assert_eq!(rust_reply.re, from_go.id);
+    go.expect("> first line from Go").await;
+    go.expect("rust answer").await;
+
+    go.call(
+        "Rust sends multiline target",
+        rust.compose("reply-plain".into(), "rust line one\nrust line two".into()),
+    )
+    .await;
+    let from_rust = go
+        .message(&mut events, "reply-plain", "rust line one\nrust line two")
+        .await;
+    go.expect("rust line one").await;
+    go.input(&format!("/reply #{} go answer", from_rust.id));
+    let go_reply = go.message(&mut events, "reply-plain", "go answer").await;
+    assert_eq!(go_reply.re, from_rust.id);
+    assert_eq!(go_reply.from, "owner");
+
+    // 2. Peer-stored e2e room: both directions live + archive catch-up both ways.
+    go.call(
+        "create peer e2e reply room",
+        rust.create_channel_with_storage("reply-vault", true, true),
+    )
+    .await;
+    let invite = go
+        .call(
+            "invite Go to peer e2e reply room",
+            rust.invite("reply-vault", Default::default()),
+        )
+        .await;
+    go.input(&format!("/join {invite}"));
+    go.expect("joined #reply-vault").await;
+    go.expect("channel key received for #reply-vault").await;
+
+    go.input("vault target from Go");
+    let vault_go = go
+        .message(&mut events, "reply-vault", "vault target from Go")
+        .await;
+    assert_eq!(vault_go.epoch, 1);
+    go.call(
+        "Rust encrypted peer reply",
+        rust.compose_reply(
+            "reply-vault".into(),
+            "vault reply from Rust".into(),
+            vault_go.id,
+        ),
+    )
+    .await;
+    let vault_rust = go
+        .message(&mut events, "reply-vault", "vault reply from Rust")
+        .await;
+    assert_eq!(vault_rust.re, vault_go.id);
+    go.expect("> vault target from Go").await;
+    go.expect("vault reply from Rust").await;
+
+    // Go replies while Rust is offline; Rust catches up via histreq/histdata.
+    go.call("shut down Rust session", rust.shutdown()).await;
+    go.input(&format!(
+        "/reply #{} vault offline reply from Go",
+        vault_rust.id
+    ));
+    go.expect("vault offline reply from Go").await;
+
+    let (rust, mut events) = Client::start_with_store(rust_dir.path(), store.clone());
+    go.within("Rust catches up signed encrypted reply from Go", async {
+        loop {
+            if let Some(msg) = rust
+                .history("reply-vault")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|msg| msg.text == "vault offline reply from Go" && !msg.held)
+            {
+                assert_eq!(msg.re, vault_rust.id);
+                return;
+            }
+            if let Ok(Event::Error { code, text }) = events.try_recv() {
+                panic!("{code}: {text}");
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    // Rust replies while Go is offline, restarts (serving from archive), and Go catches up.
+    drop(go);
+    rust.compose_reply(
+        "reply-vault".into(),
+        "vault offline reply from Rust".into(),
+        vault_go.id,
+    )
+    .await
+    .unwrap();
+    timeout(WAIT, async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                Event::Message { ch, msg }
+                    if ch == "reply-vault"
+                        && msg.text == "vault offline reply from Rust"
+                        && msg.re == vault_go.id
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rust.shutdown().await.unwrap();
+
+    let (_rust, mut events) = Client::start_with_store(rust_dir.path(), store);
+    timeout(WAIT, async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                Event::State {
+                    connected: true,
+                    replies: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut go = GoClient::start(&hub, go_dir.path());
+    go.expect("connected · owner@").await;
+    go.input("/c reply-vault");
+    go.expect("vault offline reply from Rust").await;
+    go.expect("> vault target from Go").await;
+}

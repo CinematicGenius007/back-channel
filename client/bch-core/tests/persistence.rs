@@ -214,3 +214,36 @@ fn reads_go_written_archive() {
     assert!(list[0].e2e);
     assert_eq!(archive.last_id("con").unwrap(), 3);
 }
+
+#[test]
+fn archive_preserves_reply_target_on_messages_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut archive = Archive::open(dir.path(), FP, "", [9; 32]).unwrap();
+    let target = frame(10, JAN);
+    let reply = Msg {
+        re: 10,
+        ..frame(11, JAN + 1)
+    };
+    let file = Msg {
+        t: "file".into(),
+        ch: "con".into(),
+        id: 12,
+        re: 10,
+        ts: JAN + 2,
+        name: "note.txt".into(),
+        fid: "deadbeef01020304".into(),
+        ..Default::default()
+    };
+    assert!(archive.add("con", "channel", false, &target).unwrap());
+    assert!(archive.add("con", "channel", false, &reply).unwrap());
+    assert!(archive.add("con", "channel", false, &file).unwrap());
+    drop(archive);
+
+    let mut archive = Archive::open(dir.path(), FP, "", [9; 32]).unwrap();
+    let (messages, damaged) = archive.read("con").unwrap();
+    assert!(!damaged);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].re, 0);
+    assert_eq!(messages[1].re, 10);
+    assert_eq!(messages[2].re, 0);
+}

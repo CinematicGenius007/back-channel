@@ -583,7 +583,7 @@ func (a *app) submitEditor() {
 	a.in.set("")
 	if a.hasLiteralDraft() {
 		delete(a.literalDrafts, a.c.active.name)
-		a.c.sendTypedText(strings.TrimSpace(line))
+		a.c.sendTypedText(strings.TrimSpace(line), 0)
 		return
 	}
 	a.submit(line)

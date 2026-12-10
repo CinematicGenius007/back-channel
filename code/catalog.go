@@ -20,6 +20,7 @@ var catalog = []cmdInfo{
 	{"who", "", "who is online here", "channels"},
 	{"members", "", "everyone in this channel", "channels"},
 	{"topic", "TEXT", "set the channel topic", "channels"},
+	{"reply", "#id TEXT", "reply to a message in this channel", "channels"},
 
 	{"send", "PATH", "send a file (or drag one in and press Enter)", "files"},
 	{"get", "[#id]", "download a file (latest if no id)", "files"},

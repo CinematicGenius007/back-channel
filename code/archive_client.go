@@ -116,6 +116,7 @@ func (c *client) archiveMsg(ch *chanState, m Msg, text, name string) {
 	rec := Msg{T: m.T, Ch: ch.name, ID: m.ID, Seq: m.Seq, TS: m.TS, From: m.From, Device: m.Device, Bot: m.Bot, Sig: m.Sig}
 	if m.T == "msg" {
 		rec.Text = text
+		rec.Re = m.Re
 		if ch.isPeers() && ch.e2e && m.Sig != "" {
 			rec.Epoch = m.Epoch
 			rec.WireText = m.Text
@@ -159,9 +160,33 @@ func (c *client) archDropIfExpiring(ch *chanState) {
 	if ch == nil || ch.expire <= 0 || c.legacy {
 		return
 	}
+	ch.archivedQuotes = nil
 	if s := c.archive(); s != nil {
 		s.remove(ch.name)
 		ch.archLast = 0
+	}
+}
+
+func (c *client) loadArchivedQuote(ch *chanState, id int64) {
+	if id <= 0 || ch.peerDeadID[id] || !c.archives(ch) {
+		return
+	}
+	if _, ok := ch.texts[id]; ok {
+		return
+	}
+	if _, ok := ch.archivedQuotes[id]; ok {
+		return
+	}
+	s := c.archive()
+	if s == nil {
+		return
+	}
+	cut, _ := keepCutoff(c.archKeep(ch.name), time.Now())
+	if text, ok := s.quote(ch.name, id, cut); ok {
+		if ch.archivedQuotes == nil {
+			ch.archivedQuotes = map[int64]string{}
+		}
+		ch.archivedQuotes[id] = text
 	}
 }
 
@@ -393,17 +418,20 @@ func (c *client) showArchived(ch *chanState, msgs []Msg) int {
 			ch.files[m.ID] = m
 			text = fmtFile(m)
 		} else {
-			ch.texts[m.ID] = m.Text
+			ch.rememberText(m.ID, m.TS, m.Text)
 			mention := me != "" && !strings.EqualFold(m.From, me) && strings.Contains(strings.ToLower(m.Text), "@"+strings.ToLower(me))
 			text = fmtMsg(m, mention)
 		}
-		ls = append(ls, line{id: m.ID, seq: m.Seq, ts: m.TS, text: text})
+		ls = append(ls, line{id: m.ID, seq: m.Seq, ts: m.TS, re: m.Re, text: text})
 	}
 	if len(ls) == 0 {
 		return 0
 	}
 	ch.lines = append(ls, ch.lines...)
 	ch.keep = max(ch.keep, len(ch.lines))
+	for _, l := range ls {
+		c.loadArchivedQuote(ch, l.re)
+	}
 	return len(ls)
 }
 
@@ -487,8 +515,19 @@ func (c *client) archPrefsChanged(before json.RawMessage) {
 		if err := s.sweep(name, is, now); err != nil {
 			c.archFail(err)
 		}
-		if ch := c.chanByName(name); ch != nil && is == "off" {
-			ch.archLast, ch.archMore = 0, false
+		if ch := c.chanByName(name); ch != nil {
+			if is == "off" {
+				ch.archLast, ch.archMore = 0, false
+			}
+			if len(ch.archivedQuotes) > 0 {
+				ch.archivedQuotes = nil
+				for _, l := range ch.lines {
+					c.loadArchivedQuote(ch, l.re)
+				}
+				if ch == c.active && c.ui != nil {
+					c.ui.redraw(ch.rendered())
+				}
+			}
 		}
 	}
 }

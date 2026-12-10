@@ -98,7 +98,7 @@ func (c *client) packCommand(args []string) {
 
 // sendTypedText also handles submitted snippet drafts, which are literal text
 // even when their contents look like a slash command or local file path.
-func (c *client) sendTypedText(line string) {
+func (c *client) sendTypedText(line string, re int64) {
 	if line == "" {
 		return
 	}
@@ -106,7 +106,7 @@ func (c *client) sendTypedText(line string) {
 		c.sys("not in a channel — /join CODE first")
 		return
 	}
-	if err := c.sendChannelText(c.active, line); err != nil {
+	if err := c.sendChannelText(c.active, line, re); err != nil {
 		if !c.online.Load() {
 			c.sys("offline — not sent, and not queued (you are reading the archive until the hub answers): " + line)
 			return
@@ -115,7 +115,7 @@ func (c *client) sendTypedText(line string) {
 	}
 }
 
-func (c *client) sendChannelText(ch *chanState, line string) error {
+func (c *client) sendChannelText(ch *chanState, line string, re int64) error {
 	if line == "" {
 		return fmt.Errorf("empty message")
 	}
@@ -133,7 +133,7 @@ func (c *client) sendChannelText(ch *chanState, line string) error {
 	if !c.online.Load() {
 		return fmt.Errorf("not sent (offline)")
 	}
-	if err := c.write(Msg{T: "msg", Ch: channel, Text: text, Epoch: epoch}); err != nil {
+	if err := c.write(Msg{T: "msg", Ch: channel, Text: text, Epoch: epoch, Re: re}); err != nil {
 		return fmt.Errorf("not sent (offline)")
 	}
 	return nil

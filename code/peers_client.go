@@ -120,7 +120,7 @@ func (ch *chanState) peerRecord(m Msg) {
 			From: m.From, Bot: m.Bot, Epoch: m.Epoch, Sig: m.Sig,
 		}
 		if m.T == "msg" {
-			wire.Text = m.Text
+			wire.Text, wire.Re = m.Text, m.Re
 		} else {
 			wire.FID, wire.Name, wire.Size, wire.Sha = m.FID, m.Name, m.Size, m.Sha
 		}
@@ -475,7 +475,7 @@ func (c *client) onHistReq(m Msg) {
 				}
 				bySeq[x.Seq] = Msg{
 					T: "msg", ID: x.ID, Seq: x.Seq, TS: x.TS,
-					From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: wire, Sig: x.Sig,
+					From: x.From, Bot: x.Bot, Epoch: x.Epoch, Text: wire, Sig: x.Sig, Re: x.Re,
 				}
 			}
 		}
@@ -490,7 +490,7 @@ func (c *client) onHistReq(m Msg) {
 		if _, exists := bySeq[seq]; !exists {
 			wire := Msg{
 				T: x.T, ID: x.ID, Seq: x.Seq, TS: x.TS,
-				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Sig: x.Sig,
+				From: x.From, Bot: x.Bot, Epoch: x.Epoch, Sig: x.Sig, Re: x.Re,
 			}
 			if x.T == "fileoffer" {
 				wire.FID, wire.Name, wire.Size, wire.Sha = x.FID, x.Name, x.Size, x.Sha

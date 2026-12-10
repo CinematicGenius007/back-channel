@@ -455,9 +455,10 @@ a catalog line.
 - Nothing is sent while idle, so the client's zero-traffic idle is unchanged.
 - Off per person in the profile, and off per hub with `typing=off`.
 
-**Replies (last, optional).** An optional `re` field holding a message id. The client shows
-the first line of the quoted message above the reply. If the quoted message is gone or not
-in the archive, it shows "reply to a message you don't have". No threads.
+**Replies.** An optional `re` field holding a message id. Terminal and desktop clients show
+the first line of the quoted text above the reply. If the quoted message is gone or
+unavailable on the device, they show "reply to a message you don't have". No threads.
+See §15 for implementation details.
 
 **Edits.** Not planned. `/del` stays the only way to change what was said.
 
@@ -704,16 +705,16 @@ machine before a release that changes it.
 
 ## 13. Protocol changes
 
-All additive. `hello` gains `proto: 3` and a `caps` list (`dm`, `typing`, `re`, `prefs`,
+All additive. `hello` uses `v: 3` and a `caps` list (`dm`, `typing`, `re`, `prefs`,
 `peers`, `relay`, `keybackup`). A client uses a feature only if the hub lists it.
 
 | Frame or field | Direction | Stored? | Section |
 |---|---|---|---|
-| `hello.proto`, `hello.caps` | both | no | 13 |
+| `hello.v`, `hello.caps` | both | no | 13 |
 | `ChanInfo.kind` (`dm`), `ChanInfo.store` (`hub`/`peers`) | hub to client | yes | 7, 8 |
 | `cmd dm` | client to hub | channel is stored | 7 |
 | `typing {chan}` | both | never | 7 |
-| `msg.re` | both | as part of the message | 7 |
+| `msg.re` | both | in hub-stored messages and device archives | 7 |
 | `msg.seq`, `msg.sig` (hub-signed header) | hub to client | `seq` counter only | 8 |
 | `histreq`, `histdata` | both | never | 8 |
 | `fileoffer`, `cmd filestream` | both | offer metadata only | 8 |
@@ -1091,8 +1092,26 @@ Differences from §4.2:
   `/e2e backup on|restore|off|status`. Desktop offers the same controls in
   Settings → Devices & keys. Both clients restore each other's backups.
 
-**Phase 5.6: replies and Android (optional).**
-`re` field and its display; Tauri Android build in CI, attached to releases from 5.7 on.
+**Phase 5.6: replies.** Built for the Go hub, both Go terminal interfaces, and the Rust
+desktop client. Android is deferred.
+
+**5.6 replies built differences.**
+
+- Both Go terminal interfaces use `/reply #ID TEXT`. Desktop adds a Reply action on text
+  messages, a dismissible "Replying to" line above the composer (cleared on channel switch),
+  and the local quote line above replies. The hub accepts only a retained text message in
+  the same channel as the target. A peer-stored channel uses the hub's bounded header
+  history for that check. File announcements have no reply support.
+- The `re` cap advertises the optional ID. Peer replies append its eight big-endian
+  bytes after the existing text hash in the signed payload. Messages without a reply
+  keep the original signature format. Older clients show hub-stored replies as ordinary
+  messages, and older peer verifiers skip signed replies.
+- Clients resolve the quoted line locally from memory or (in the Go terminal) the
+  encrypted archive, and never send quoted text to the hub. In e2e channels the hub sees
+  the ID and ciphertext. Delete, purge and expiry make the quoted line unavailable when
+  the client learns about them, and self-destruct channels do not show expired quote text.
+- Local archives and exports preserve the reply reference. Account restore drops it
+  because restored messages get new IDs. See PROTOCOL.md §3, §3c and §6.4.
 
 **Phase 5.7: first release through Homebrew and Scoop.** Last, by the owner's choice
 (2026-12-04): nothing is published until the features above are in.
@@ -1124,5 +1143,6 @@ Still open:
 - **Restore across hubs.** Settled by the 5.2 review: an export is signed by its hub.
   Another hub (or an edited file) restores it as unverified: plain user and member only,
   no DMs (ADMIN-GUIDE.md §10.1).
-- **What permanent delete does to replies.** When replies (5.6) quote a deleted person's
-  message, the client shows "reply to a message you don't have". Confirm that is enough.
+- **What permanent delete does to replies.** The same deletion events used by moderation
+  make a deleted person's quoted message unavailable in both clients. Confirm that the
+  fallback is enough.

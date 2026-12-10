@@ -28,7 +28,7 @@ authentication; the hub just remembers it against (account, device) so other dev
 find it later.
 
 `v` is 3 for a client that knows this document's §6.2 and sends `caps`; 2 still works
-and is what older clients send. `"caps":["dm","typing","prefs","me","relay","peers","keybackup"]` lists the optional features the client
+and is what older clients send. `"caps":["dm","typing","prefs","me","relay","peers","keybackup","re"]` lists the optional features the client
 handles. The hub keeps each session's list and answers with its own in `ok`. A client
 uses a feature only when the hub listed it, and a hub without `caps` in `ok` has none.
 
@@ -36,6 +36,7 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 |---|---|
 | `dm` | direct messages: `cmd dm`, `cmd dmlink`, channels of `kind` `"dm"`, `bch://dm` links (§6.2) |
 | `typing` | typing indicators: the `typing` frame (§3b). The hub sends it only to sessions that listed this cap |
+| `re` | message replies: optional `msg.re` (§3) |
 | `prefs` | profile sync: `cmd prefs` and the `prefs` push (§6.3). The hub pushes only to sessions that listed this cap |
 | `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
 | `relay` | `ok.addrs` and `ok.relay`, the other ways to reach this hub (§1.1). The hub lists the cap only while it uses a relay |
@@ -44,7 +45,7 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 
 Replies:
 ```jsonc
-← {"t":"ok","v":3,"caps":["dm","typing","prefs","me","peers","keybackup"],"hub_pub":"<base64 Ed25519 pub>","user":"alice","role":"user","session":"<only after password/invite login>",
+← {"t":"ok","v":3,"caps":["dm","typing","prefs","me","peers","keybackup","re"],"hub_pub":"<base64 Ed25519 pub>","user":"alice","role":"user","session":"<only after password/invite login>",
    "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9,"store":"hub"},
                {"name":"design","role":"mod","expire":3600,"readonly":false,"store":"hub"},
                {"name":"incident-room","role":"mod","e2e":true,"epoch":3,"store":"peers","seq":14},
@@ -185,6 +186,22 @@ After `ok` you are subscribed to nothing. Subscribe to what you want to see:
 `rid` is optional and echoed on errors so you can match them. A missing `ch` means the
 default channel (that is how v1 clients work).
 
+When the hub advertises `re`, a client can send a reply with the optional integer
+`re` set to the earlier text message's hub-assigned `id`.
+
+```jsonc
+→ {"t":"msg","ch":"design","text":"I got it.","re":1302,"rid":"a2"}
+← {"t":"msg","ch":"design","id":1304,"ts":…,"from":"alice","text":"I got it.","re":1302}
+```
+
+Omit `re` or send zero for a standalone message. The hub checks the target against
+retained history or peer headers in the destination channel only. Negative IDs,
+deleted or expired targets, file announcements and IDs outside that retained history
+all get `badarg` with `no such reply target in this channel`. The normal channel
+access checks apply first. The hub keeps `re` on live and replayed replies. Clients
+look up the first line locally and show `reply to a message you don't have` when the
+target is unavailable. There are no threads. File announcements carry no `re`.
+
 Marking read (syncs unread counts across your devices):
 ```jsonc
 → {"t":"read","ch":"design","id":1302}
@@ -317,6 +334,11 @@ Suffix for `t == "msg"`:
 | offset / order | encoding | field |
 |---|---|---|
 | 10 | 32 raw bytes | `SHA-256(UTF-8 bytes of text as relayed)` (ciphertext for e2e) |
+| 11 (optional) | `u64be` | `re` when nonzero (positive and smaller than `id`) |
+
+When `re` is absent or zero, field 11 contributes no bytes. The `re` field is present
+on signed replies in live delivery and `histdata`. For e2e replies, `re` is visible
+metadata and clients use the locally decrypted text for the quoted line.
 
 Suffix for `t == "fileoffer"`:
 
@@ -360,7 +382,7 @@ persisted or replayed by the hub. Both `msg` and `fileoffer` frames are replayed
   `histreq.after` to at least `max(peer_del_base, J - 400)` (matching hub-storage
   `replayCap = 400`). The hub sends that floor in `synced.after`.
 - **Verification, ordering, gaps.** The receiver verifies `sig` (and `uid`, `seq`,
-  `SHA-256(text)` or `fid`/`name`/`size`/`sha256`, expiry, and deletion lists) on every
+  `SHA-256(text)` and `re`, or `fid`/`name`/`size`/`sha256`, expiry, and deletion lists) on every
   replayed entry before showing or archiving it. Tampered entries are dropped and reported
   once; duplicates are dropped by `id`; entries are ordered by `seq`. When no online
   device holds a missing range, the client reports `"N messages are not on any online
@@ -770,7 +792,8 @@ curl -T alice-export.zip -X POST -H "Authorization: Bearer $S" http://hub:7778/r
 - DMs come back only with people who still exist and have no DM with the account. The
   other person gets `invited`.
 - Messages are appended with new ids and their original `ts`, without being sent to
-  anyone live. They are visible on the next `sub`.
+  anyone live. They are visible on the next `sub`. Account exports retain `re`.
+  Restore drops it because the restored messages get new ids.
 - Files go through the same dedup and quota as an upload. A file over the quota is
   skipped.
 - Each line of the reply after the first is a list of what came back or what was
@@ -905,6 +928,9 @@ text**. `nochan` and file `404` follow this rule.
 - A client that does not list `relay` gets no `addrs` or `relay` in `ok` and keeps using
   the address it was given. A link's `r` is a parameter older clients ignore, so they
   join by the `a` addresses.
+- Older clients ignore `re` in hub-stored history and show the reply as ordinary
+  text. Peer-stored replies require a client that understands the extended signature.
+  Older peer verifiers skip those replies and still verify messages without `re`.
 - A client gets `hub_pub` in `ok` only if it lists `peers` or `keybackup`. A client
   that does not list `peers` gets no `histreq`,
   `histdata`, or `peerjoin` frames. In a `store=peers` channel it still receives live
@@ -932,7 +958,7 @@ it.
   the lowercased channel name followed by the record's byte offset in the file as a `u64`
   big-endian.
 - **Plaintext.** One frame as JSON: `t`, `ch`, `id`, `ts`, `from`, `device`, `bot`?,
-  `seq`?, `sig`?, then `text` for a `msg`, or `name`, `size`, `fid`, `sha256`, `epoch` for
+  `seq`?, `sig`?, then `text` and optional `re` for a `msg`, or `name`, `size`, `fid`, `sha256`, `epoch` for
   a `file`. E2E content is stored decrypted; a hub-stored `msg` has no `epoch`, while a
   peer-stored e2e `msg` also keeps `epoch` and `wire_text` (the hub-signed ciphertext) so
   the device can serve `histreq` without losing local plaintext search/export (`wire_text`
