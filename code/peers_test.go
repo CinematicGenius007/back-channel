@@ -1114,3 +1114,29 @@ func (f *fakeClassicUI) bell()                        {}
 func (f *fakeClassicUI) secret(bool)                  {}
 func (f *fakeClassicUI) showRecoveryCode(code string) { f.print(code) }
 func (f *fakeClassicUI) flush()                       {}
+
+// A new DM is peer-stored when its creator's client has the peers cap, unless it asks
+// for hub storage. An older client still gets a hub-stored DM.
+func TestPeersDMDefault(t *testing.T) {
+	th := startHub(t)
+	o, _ := dialPeers(t, th, "owner", th.pass, "o1")
+	for _, n := range []string{"ann", "ben", "cat"} {
+		mustOK(t, o.cmd("useradd", "", map[string]string{"name": n, "pass": "timber-wolf-41"}))
+		mustOK(t, o.cmd("add", th.h.st.Settings.DefaultChannel, map[string]string{"user": n}))
+	}
+	store := func(res Msg) string {
+		mustOK(t, res)
+		return storeMode(res.Channels[0].Store)
+	}
+	if got := store(o.cmd("dm", "", map[string]string{"name": "ann"})); got != storePeers {
+		t.Fatalf("default DM store = %q, want peers", got)
+	}
+	if got := store(o.cmd("dm", "", map[string]string{"name": "ben", "store": "hub"})); got != storeHub {
+		t.Fatalf("store=hub DM = %q", got)
+	}
+	old := th.dial(t)
+	old.login("cat", "timber-wolf-41")
+	if got := store(old.cmd("dm", "", map[string]string{"name": "owner"})); got != storeHub {
+		t.Fatalf("old client DM = %q, want hub", got)
+	}
+}

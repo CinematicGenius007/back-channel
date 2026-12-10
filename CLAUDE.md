@@ -163,6 +163,10 @@ files. It keeps verified file bytes in a private cache scoped to the hub, accoun
 channel UID. Settings → Hubs can reset or replace the signing pin. Rust key backup is
 unimplemented. See README.md and PLAN.md §15.
 
+**Phase 5.5 DM default, built.** New DMs are `store=peers` when the creating client has the
+`peers` cap; `store=hub` opts out. Switching existing hub-stored DMs is not built
+(PLAN.md §15).
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
@@ -315,8 +319,8 @@ Claude Design canvas first; the website-theme TUI board there is the reference f
 look.) If a new idea comes up mid-session, add it here with enough context to resume
 cold, the way this file's Phase 3 entry does.
 
-**Peer storage: a hub that stores nothing** (in ROADMAP.md under Planned, and in the
-site's `roadmap` array). The owner wants a mode where the hub never keeps user content:
+**Peer storage: a hub that stores nothing** (built in Phase 5.5; kept here for the original
+intent).  The owner wants a mode where the hub never keeps user content:
 - Files stay on the sender's device and on each receiver's device, and move directly
   between devices or as a stream relayed through the hub that is never written to its
   disk.

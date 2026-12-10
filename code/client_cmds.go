@@ -505,10 +505,13 @@ func (c *client) dmCmd(f []string) {
 		return
 	}
 	arg := f[0]
-	extra, _ := kv(f[1:]) // e2e=off
+	extra, _ := kv(f[1:]) // e2e=off, store=hub
 	withArgs := func(m map[string]string) map[string]string {
 		if extra["e2e"] == "off" {
 			m["e2e"] = "off"
+		}
+		if v := extra["store"]; v != "" {
+			m["store"] = v
 		}
 		return m
 	}

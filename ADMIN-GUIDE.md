@@ -119,6 +119,19 @@ post; everyone else reads.
 A DM is a channel with exactly two members, shown as `@NAME` in the client and stored as
 `@alice+bob`. It is end-to-end encrypted unless created with `/dm NAME e2e=off`.
 
+**Storage.** A new DM is peer-stored (§8a): the hub relays it and keeps no message or file.
+`/dm NAME store=hub` makes a hub-stored one, unless the hub-wide policy is `peers`. A
+client older than peer storage creates hub-stored DMs. The choice is made at creation; the
+channel setting commands don't work in a DM. For a peer-stored DM:
+- Someone who was offline gets the missed messages only while a device that has them is
+  online. Until then their client reports a gap.
+- Files stay on the sender's and receiver's devices, so a fetch needs one of them online.
+  One-shot `bch send` can't send a file to it.
+- An older client sees live messages only.
+- Messages are not on the hub, so `/me export` does not contain them.
+
+DMs created before this default stay on the hub. There is no command to move one.
+
 **Who can reach whom.** You can open a DM with someone you share a channel with (a DM
 doesn't count), or with someone who redeemed your DM link or whose link you redeemed. A
 link works once and expires after 24 hours. There is no setting that opens DMs to

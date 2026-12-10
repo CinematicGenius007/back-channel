@@ -52,6 +52,21 @@ func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 		return noUser
 	}
 	e2e := strings.TrimSpace(args["e2e"]) != "off"
+	// A new DM is peer-stored when the caller's client can handle that. store only
+	// matters for the call that creates the DM, like e2e.
+	store := strings.ToLower(strings.TrimSpace(args["store"]))
+	if store == "" {
+		store = storeMode(h.st.Settings.Store)
+		if s.has(capPeers) {
+			store = storePeers
+		}
+	}
+	if store != storeHub && store != storePeers {
+		return fail(codeBadArg, "store: hub or peers")
+	}
+	if !canUseChannelStore(store, &h.st.Settings) {
+		return fail(codeBadArg, "this hub requires store=peers for new channels")
+	}
 
 	if code := strings.TrimSpace(args["link"]); code != "" {
 		key := dmLinkKey(code)
@@ -79,7 +94,7 @@ func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 		delete(h.st.DMLinks, key)
 		h.st.DMPairs[dmPairKey(s.user.ID, peer.ID)] = nowMs()
 		h.save()
-		return h.openDM(s, peer, e2e, m.RID)
+		return h.openDM(s, peer, e2e, store, m.RID)
 	}
 
 	name := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(args["name"]), "@"))
@@ -98,14 +113,14 @@ func (h *hub) cmdDM(s *session, m Msg, args map[string]string) Msg {
 	if h.dmBetween(s.user.ID, peer.ID) == nil && !h.canDM(s.user, peer) {
 		return noUser
 	}
-	return h.openDM(s, peer, e2e, m.RID)
+	return h.openDM(s, peer, e2e, store, m.RID)
 }
 
 // openDM returns the DM between s.user and peer, creating it if needed and putting the
 // caller back in if they had left. The reply carries the channel like `create`'s does,
 // with args.created = "on" when this call made it, so the client knows to generate the
 // first e2e key (exactly once, by the creating device). Caller holds h.mu.
-func (h *hub) openDM(s *session, peer *User, e2e bool, rid string) Msg {
+func (h *hub) openDM(s *session, peer *User, e2e bool, store, rid string) Msg {
 	me := s.user
 	now := nowMs()
 	ch := h.dmBetween(me.ID, peer.ID)
@@ -116,6 +131,9 @@ func (h *hub) openDM(s *session, peer *User, e2e bool, rid string) Msg {
 			return Msg{T: "res", RID: rid, Code: codeExists, Text: "an old DM with that name is in the way — ask a server admin"}
 		}
 		ch = h.newDM(me, peer, e2e)
+		if store == storePeers {
+			ch.Store = storePeers
+		}
 		created = true
 		h.save()
 		info := h.chanInfoFor(peer, ch)

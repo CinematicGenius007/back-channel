@@ -315,7 +315,7 @@ Everything about running a hub for other people — roles, bans, limits, setting
 | Switch channel | `/1` … `/9`, `/n` / `/p`, `/c design`, or just `/design` |
 | List your channels | `/channels` |
 | Join with an invite code or link | `/join k7Qz-9mPd2` or `/join bch://join?...` |
-| Direct messages | `/dm sam` with someone you share a channel with; otherwise `/dm link` and send them the link, which they redeem with `/dm bch://dm?...`. Encrypted end to end; server admins can't see them (ADMIN-GUIDE.md §4.2) |
+| Direct messages | `/dm sam` with someone you share a channel with; otherwise `/dm link` and send them the link, which they redeem with `/dm bch://dm?...`. Encrypted end to end and kept on your devices, not the hub (`store=hub` to change that); server admins can't see them (ADMIN-GUIDE.md §4.2) |
 | Change my password | `/passwd` (signs out your other devices; `/passwd keep` doesn't) |
 | Typing indicators | on by default; `/typing off` stops sending and showing them on your devices. Only the full-screen interface sends them |
 | My account, devices and storage | `/me` · download everything: `/me export` · delete it: `/me delete` (ADMIN-GUIDE.md §10.1) |

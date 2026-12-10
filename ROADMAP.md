@@ -30,6 +30,8 @@ array at the top of `site/src/pages/index.astro`.
 | Settings that follow you | Theme, notifications, mouse, typing, watch list and archive retention sync between your devices. `bch config export` and `import` move them as files with no secrets |
 | Your account, your call | `/me` shows devices, storage and channels. Export your account, which an admin of the same hub can restore, or delete it and what it posted |
 | Local archive | Each device keeps an encrypted archive: history after a restart, offline reading, `/find all`, `/export`, retention per channel. A new device gets the newest 400 messages of each channel from the hub |
+| Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
+| E2E key backup | `/e2e backup on` stores your channel keys on the hub, encrypted under a recovery code shown once. Go terminal only |
 
 ## Next
 
@@ -49,7 +51,6 @@ release config for the last item is written.
 | Connect from anywhere | Invite links are built (see Shipped). Next, the hub maps a port on the router itself (UPnP, NAT-PMP, PCP) and uses IPv6 where it can. When neither works, traffic goes through a relay the hub owner deploys to their own free Cloudflare account. TLS with the pinned fingerprint runs inside the relay, so it sees only ciphertext |
 | Desktop app | A Rust core library and a Tauri 2 app for macOS and Windows, built from the designs already made. The Go terminal client stays and keeps parity |
 | Extensions | Desktop packs and a desktop process extension host |
-| Peer storage: a hub that stores nothing | Today the hub keeps every message (`messages.jsonl`) and every file (`files/`), so whoever runs it holds everyone's data. In peer storage mode, a hub setting (possibly per channel), the hub only relays. **Files:** the sender's device keeps the file and serves it. A receiver gets it from the sender directly, or through the hub as a stream that is never written to the hub's disk. **Messages:** delivered live and kept only in each device's own local archive. The hub keeps no history. **Trade-offs:** a file can be fetched only while a device that holds it is online. A device that was offline misses messages unless another member's device replays them. Direct device-to-device connections need NAT traversal, so the hub-streamed relay is the fallback. **Builds on:** the local archive (see Shipped) |
 | Releases through Homebrew and Scoop | Last on purpose: nothing is published until the items above are in. The GoReleaser config and release workflow are written and build locally. Publishing means creating the tap and bucket repositories, tagging a version, and installing from both on clean machines. Until then, build from source |
 
 ## Considered
@@ -60,7 +61,6 @@ none is started.
 | Idea | Note |
 |---|---|
 | Reply to a message | An optional `re` field with the quoted message id. Low priority, and it comes after everything in Planned |
-| Optional e2e key backup | A recovery phrase that encrypts your channel keys into a blob the hub stores but cannot read, so a lost laptop does not lose e2e history |
 | Android app | Tauri 2 can build an APK on a free runner. Nice to have, after the desktop app |
 | Image previews in the terminal | Depends on what the terminal supports (Kitty, iTerm2 and Sixel graphics differ) and needs a plain fallback |
 

@@ -445,7 +445,7 @@ a catalog line.
   used to find out who has an account.
 - Storage (decided in §16): DMs are created with `store=peers` once peer storage exists
   (5.5). DMs built in 5.2 are stored on the hub, e2e, and move to peer storage as an
-  offered switch when 5.5 lands.
+  offered switch when 5.5 lands. The default is built; the switch is not (§15).
 
 **Typing indicators.** New frame `typing {chan}`.
 
@@ -1049,6 +1049,11 @@ is reported when no online device has the missing range.
   and verify ciphertext `size` and `sha256` before streaming.
 - Still not in 5.5b: `keybackup`, the Rust client, and switching the DM default to
   `store=peers`.
+
+**5.5 DM default built.** A DM created by a session with the `peers` cap is `store=peers`;
+`/dm NAME store=hub` opts out, and older clients still create hub-stored DMs. The offered
+switch of existing hub-stored DMs (§7) is not built: removing the hub's copy deletes
+history both people share, so it needs both to agree, and no frame for that exists.
 
 **5.5 desktop peer storage built.** The Rust session advertises `peers`, pins the hub
 signing key per hub, verifies live and replayed headers, and requests missing ranges

@@ -48,7 +48,7 @@ Replies:
    "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9,"store":"hub"},
                {"name":"design","role":"mod","expire":3600,"readonly":false,"store":"hub"},
                {"name":"incident-room","role":"mod","e2e":true,"epoch":3,"store":"peers","seq":14},
-               {"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1,"store":"hub"}],
+               {"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1,"store":"peers"}],
    "limits":{"max_msg":65536,"max_file":2147483648,"quota_left":5368709120},"text":"backchannel hub 2.1.0"}
 ← {"t":"err","code":"auth","text":"bad username or password"}
 ← {"t":"err","code":"banned","text":"you are banned from this hub: spam"}
@@ -591,7 +591,7 @@ Open or create a DM by name:
 ```jsonc
 → {"t":"cmd","rid":"d1","name":"dm","args":{"name":"bob"}}            // "@bob" works too
 ← {"t":"res","rid":"d1","ok":true,"text":"direct messages with bob","args":{"created":"on"},
-   "channels":[{"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1}]}
+   "channels":[{"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1,"store":"peers"}]}
 ← {"t":"res","rid":"d1","code":"notfound","text":"no such user"}
 ```
 - Allowed when the two share a channel (not a DM), or a DM link connected them once.
@@ -600,6 +600,10 @@ Open or create a DM by name:
 - DMs are end-to-end encrypted unless `"e2e":"off"` is passed when the DM is created.
   `args.created` is `"on"` only on the reply that created it: that device generates the
   epoch-1 key, as after `create` with `e2e=on`. A reopen never sets it.
+- A new DM is `store=peers` (§3c) when the creating session has the `peers` cap, and
+  `store=hub` otherwise, unless the hub-wide policy is `peers`. `"store":"hub"` or
+  `"store":"peers"` chooses at creation; `hub` is refused with `badarg` when the policy is
+  `peers`. Reopening a DM never changes its storage.
 - The other person gets `invited` with `by` set; the caller's other devices get `invited`
   without `by`, on creation and when the caller rejoins.
 - Your own name is `badarg`.
