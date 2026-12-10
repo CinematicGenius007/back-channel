@@ -7,7 +7,7 @@
 
   const sections = ["General", "Account", "Hubs", "Appearance", "Packs", "Extensions", "Notifications", "Clipboard", "Devices & keys", "Advanced"] as const;
   type Section = (typeof sections)[number];
-  type Info = { device: string; theme: string; notifications: boolean; data_folder: string; secrets_backend: string };
+  type Info = { device: string; theme: string; notifications: boolean; clip_sync: boolean; data_folder: string; secrets_backend: string };
   type Backup = { enabled: boolean; sync_enabled: boolean; revision: number };
 
   let { hubName, fingerprint, close, switchHub, signOut }: {
@@ -22,6 +22,7 @@
   const baseTheme = $derived(theme.split(":")[0]);
   const selectedTheme = $derived(theme.includes(":") && !$packs.some((p) => p.id === theme.split(":")[1] && p.content?.theme) ? baseTheme : theme);
   let notifications = $state(false);
+  let clipSync = $state(false);
   let busy = $state(false);
   let error = $state("");
   let status = $state("");
@@ -45,6 +46,7 @@
       device = result.device;
       theme = result.theme || "system";
       notifications = result.notifications;
+      clipSync = result.clip_sync;
     }).catch((err) => { if (active) error = String(err); });
     return () => { active = false; };
   });
@@ -91,6 +93,13 @@
       await invoke("save_preferences", { theme: nextTheme, notifications: nextNotifications });
       theme = nextTheme;
       notifications = nextNotifications;
+    });
+  }
+
+  function saveClipboard(enabled: boolean) {
+    void run(async () => {
+      await invoke("set_clipboard_sync", { enabled });
+      clipSync = enabled;
     });
   }
 
@@ -218,7 +227,20 @@
         onchange={(event) => save(selectedTheme, event.currentTarget.checked)} /> Desktop notifications</label>
       <small>Show a notification for new messages when backchannel is unfocused.</small>
     {:else if section === "Clipboard"}
-      <p>Clipboard sync is unavailable on desktop.</p>
+      <label><input type="checkbox" checked={clipSync} disabled={!info || busy}
+        onchange={(event) => {
+          const enabled = event.currentTarget.checked;
+          event.currentTarget.checked = clipSync;
+          saveClipboard(enabled);
+        }} /> Sync clipboard</label>
+      <small>Sync clipboard text with your other devices on this hub. The hub can read what you send.</small>
+      <div>
+        <button class="pill" disabled={busy || !$hub.state.connected}
+          onclick={() => void run(() => invoke("push_clipboard"))}>Push once</button>
+        <button class="pill" disabled={busy || !$hub.clipboard.pending}
+          onclick={() => void run(() => invoke("pull_clipboard"))}>Pull last received</button>
+      </div>
+      {#if $hub.clipboard.status}<small role="status">{$hub.clipboard.status}</small>{/if}
     {:else if section === "Devices & keys"}
       <dl><dt>This device’s fingerprint</dt><dd><code>{fingerprint || "Unavailable"}</code></dd></dl>
       <div class="settings-key">

@@ -116,10 +116,12 @@ classic TUI over pipes against a Rust session (messages, files, e2e keys, both w
 desktop app keeps its own data dir; its secrets sit sealed in `private/`. Sealed file
 names write '/' as '_' in both clients (the hub keeps only what follows the last '/').
 `release.yml` builds the desktop ZIPs natively and a script writes the `backchannel` cask
-and Scoop manifest, because GoReleaser OSS cannot feed prebuilt files into those. Not
-built: desktop clipboard sync, signed account export, the settings boards' extra
-controls. The main window, sheets and pop-outs have not been checked by eye: synthetic
-input could not drive the app. PLAN.md 5.3 has the details.
+and Scoop manifest, because GoReleaser OSS cannot feed prebuilt files into those.
+Desktop clipboard sync uses the same live relay as the Go terminal, with a device-local
+toggle and one-off Push and Pull in Settings → Clipboard. Signed account export and the
+settings boards' extra controls remain open. The main window, sheets and pop-outs have
+not been checked by eye because synthetic input could not drive the app. PLAN.md 5.3
+has the details.
 
 **Phase 5.4, built.** Bot accounts and examples, data packs in both clients,
 and local process extensions in the Go terminal and Rust desktop. The clients

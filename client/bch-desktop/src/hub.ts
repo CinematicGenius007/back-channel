@@ -38,6 +38,7 @@ export type HubEvent =
   | { type: "Message"; data: { ch: string; msg: Message } }
   | { type: "Presence"; data: { ch: string; peers: string[]; bots: string[] } }
   | { type: "Typing"; data: { ch: string; user: string } }
+  | { type: "Clipboard"; data: { pending: boolean; status: string } }
   | { type: "RemovedMessages"; data: { ch: string; ids: number[] } }
   | { type: "HistoryGap"; data: { ch: string; text: string } }
   | { type: "Error"; data: { code: string; text: string } }
@@ -50,6 +51,7 @@ export const hub = writable({
   presence: new Map<string, string[]>(),
   bots: new Map<string, string[]>(),
   typing: new Map<string, Set<string>>(),
+  clipboard: { pending: false, status: "" },
   historyGaps: new Map<string, string>(),
   needsSignIn: false,
   error: "",
@@ -159,7 +161,11 @@ export function receive(event: HubEvent) {
       case "Error":
         model.error = event.data.text;
         break;
+      case "Clipboard":
+        model.clipboard = event.data;
+        break;
       case "NeedsSignIn":
+        model.clipboard = { pending: false, status: "" };
         model.historyGaps.clear();
         model.needsSignIn = true;
         model.messages.clear();

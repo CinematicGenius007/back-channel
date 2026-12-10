@@ -34,9 +34,12 @@ use tokio::{
     time::{self, Instant},
 };
 
+mod clipboard;
 pub(crate) mod key_backup;
 mod peer_storage;
 
+pub use clipboard::Clipboard;
+use clipboard::ClipboardSync;
 pub use key_backup::KeyBackupStatus;
 
 const MESSAGE_LIMIT: usize = 2000;
@@ -50,6 +53,7 @@ pub struct ClientConfig {
     pub device: String,
     pub desktop_theme: String,
     pub desktop_notifications: bool,
+    pub clip_sync: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_typing: Option<bool>,
     pub profile: PrefsConfig,
@@ -138,6 +142,10 @@ pub enum Event {
         ch: String,
         user: String,
     },
+    Clipboard {
+        pending: bool,
+        status: String,
+    },
     RemovedMessages {
         ch: String,
         ids: Vec<i64>,
@@ -159,6 +167,8 @@ pub enum Error {
     Extension(String),
     #[error("{0}")]
     KeyBackup(&'static str),
+    #[error("{0}")]
+    Clipboard(String),
     #[error("client is stopped")]
     Stopped,
     #[error("client is disconnected")]
@@ -232,6 +242,9 @@ enum Command {
     Config(Reply<ClientConfig>),
     DesktopPrefs(String, bool, Reply<()>),
     DeviceTyping(bool, Reply<()>),
+    ClipboardSync(bool, Reply<()>),
+    ClipboardPush(Reply<()>),
+    ClipboardPull(Reply<()>),
     File(String, Option<i64>, Reply<FileContext>),
     Fingerprint(Reply<String>),
     History(String, Reply<Vec<Message>>),
@@ -242,19 +255,28 @@ impl Client {
     /// Start in a Tokio runtime. Drain events concurrently with commands so
     /// replay and other bursts can apply backpressure without stalling the UI.
     pub fn start(data_dir: impl Into<PathBuf>) -> (ClientHandle, mpsc::Receiver<Event>) {
-        Self::spawn(data_dir.into(), None)
+        Self::spawn(data_dir.into(), None, None)
     }
 
     pub fn start_with_store(
         data_dir: impl Into<PathBuf>,
         store: Arc<dyn KeyStore + Send>,
     ) -> (ClientHandle, mpsc::Receiver<Event>) {
-        Self::spawn(data_dir.into(), Some(store))
+        Self::spawn(data_dir.into(), Some(store), None)
+    }
+
+    pub fn start_with_clipboard(
+        data_dir: impl Into<PathBuf>,
+        clipboard: Arc<dyn Clipboard>,
+        store: Option<Arc<dyn KeyStore + Send>>,
+    ) -> (ClientHandle, mpsc::Receiver<Event>) {
+        Self::spawn(data_dir.into(), store, Some(clipboard))
     }
 
     fn spawn(
         dir: PathBuf,
         store: Option<Arc<dyn KeyStore + Send>>,
+        clipboard: Option<Arc<dyn Clipboard>>,
     ) -> (ClientHandle, mpsc::Receiver<Event>) {
         let (send, commands) = mpsc::channel(32);
         let weak = send.downgrade();
@@ -294,6 +316,7 @@ impl Client {
             ) {
                 Ok(mut session) => {
                     session.backup_signal = Some(backup_signal);
+                    session.clipboard.device = clipboard;
                     session.run(commands, weak).await;
                 }
                 Err(err) => {
@@ -478,6 +501,19 @@ impl ClientHandle {
     pub async fn set_device_typing(&self, enabled: bool) -> Result<(), Error> {
         self.call(|reply| Command::DeviceTyping(enabled, reply))
             .await
+    }
+
+    pub async fn set_clipboard_sync(&self, enabled: bool) -> Result<(), Error> {
+        self.call(|reply| Command::ClipboardSync(enabled, reply))
+            .await
+    }
+
+    pub async fn push_clipboard(&self) -> Result<(), Error> {
+        self.call(Command::ClipboardPush).await
+    }
+
+    pub async fn pull_clipboard(&self) -> Result<(), Error> {
+        self.call(Command::ClipboardPull).await
     }
 
     pub async fn key_status(&self) -> Result<Vec<(String, i64)>, Error> {
@@ -782,6 +818,7 @@ struct Session<'a> {
     typing_enabled: bool,
     typing_supported: bool,
     profile: Profile,
+    clipboard: ClipboardSync,
     hub_sign_key: Option<[u8; 32]>,
     backup_supported: bool,
     backup_link: u64,
@@ -956,6 +993,7 @@ impl<'a> Session<'a> {
             typing_enabled: false,
             typing_supported: false,
             profile,
+            clipboard: ClipboardSync::default(),
             hub_sign_key: None,
             backup_supported: false,
             backup_link: 0,
@@ -1054,6 +1092,7 @@ impl<'a> Session<'a> {
     }
 
     fn clear_channels(&mut self) {
+        self.clipboard.clear_pending();
         self.file_pulls.abort_all();
         self.archive = None;
         self.hub_sign_key = None;
@@ -1101,6 +1140,7 @@ impl<'a> Session<'a> {
         let mut dialing = None;
         let mut backoff = 1;
         let mut retry_at = Instant::now();
+        let mut clip_at = None;
         for note in &self.secrets.notes {
             self.emit(error_event("storage", note)).await;
         }
@@ -1109,6 +1149,8 @@ impl<'a> Session<'a> {
             self.emit(Event::NeedsSignIn).await;
         }
         loop {
+            self.clipboard
+                .schedule(conn.is_some() && self.config.clip_sync, &mut clip_at);
             if conn.is_none()
                 && dialing.is_none()
                 && (auth.is_some() || !self.blob.session.is_empty())
@@ -1143,6 +1185,21 @@ impl<'a> Session<'a> {
             }
             tokio::select! {
                 _ = self.events.closed() => break,
+                _ = async { time::sleep_until(clip_at.unwrap()).await }, if clip_at.is_some() => {
+                    clip_at = None;
+                    let result = self.clipboard.send(conn.as_mut().unwrap(), self.profile.max_msg(), false).await;
+                    match result {
+                        Ok(Some(event)) => self.emit(event).await,
+                        Ok(None) => {}
+                        Err(err @ Error::Clipboard(_)) => self.emit(self.clipboard.status(err.to_string())).await,
+                        Err(err) => {
+                            drop(conn.take());
+                            self.disconnected().await;
+                            self.emit(error_event("connection", err)).await;
+                            retry_at = retry_time(&mut backoff);
+                        }
+                    }
+                }
                 Some(request) = self.extension_requests.recv() => {
                     self.handle_extension(conn.as_mut(), request).await;
                 }
@@ -1198,6 +1255,40 @@ impl<'a> Session<'a> {
                     Some(Command::DeviceTyping(enabled, reply)) => {
                         self.config.desktop_typing = Some(enabled);
                         let _ = reply.send(self.save_config().map_err(Error::from));
+                    }
+                    Some(Command::ClipboardSync(enabled, reply)) => {
+                        let mut config = self.config.clone();
+                        config.clip_sync = enabled;
+                        let result = config.save(&self.dir).map_err(Error::from);
+                        if result.is_ok() {
+                            self.config = config;
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::ClipboardPush(reply)) => {
+                        let result = match conn.as_mut() {
+                            Some(conn) => self.clipboard.send(conn, self.profile.max_msg(), true).await,
+                            None => Err(Error::Disconnected),
+                        };
+                        if matches!(result, Err(Error::Connection(_) | Error::Timeout(_))) {
+                            drop(conn.take());
+                            self.disconnected().await;
+                            retry_at = retry_time(&mut backoff);
+                        }
+                        let _ = reply.send(match result {
+                            Ok(event) => {
+                                if let Some(event) = event { self.emit(event).await; }
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        });
+                    }
+                    Some(Command::ClipboardPull(reply)) => {
+                        let result = self.clipboard.pull().await;
+                        let _ = reply.send(match result {
+                            Ok(event) => { self.emit(event).await; Ok(()) }
+                            Err(err) => Err(err),
+                        });
                     }
                     Some(Command::KeyStatus(reply)) => {
                         let keys = self.infos.iter().filter(|info| info.e2e)
@@ -1343,6 +1434,7 @@ impl<'a> Session<'a> {
                                 continue;
                             }
                             self.state(false, String::new()).await;
+                            self.emit(self.clipboard.status(String::new())).await;
                             self.emit(Event::Channels(Vec::new())).await;
                         }
                         if conn.take().is_some() {
@@ -1715,6 +1807,11 @@ impl<'a> Session<'a> {
     async fn incoming(&mut self, conn: &mut Conn, msg: Msg) -> Result<(), Error> {
         let ch = msg.ch.clone();
         match msg.t.as_str() {
+            "clip" => {
+                if let Some(event) = self.clipboard.receive(msg, self.config.clip_sync).await {
+                    self.emit(event).await;
+                }
+            }
             "prefs" | "res" if msg.t == "prefs" || msg.rid == "desktop-prefs-get" => {
                 let result = if msg.t == "prefs" {
                     self.profile.on_push(&msg)

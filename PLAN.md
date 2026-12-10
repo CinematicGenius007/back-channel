@@ -893,16 +893,19 @@ Build order (set 2026-12-05):
    end is Svelte 5 with TypeScript (decided 2026-12-05). Built: `bch-core`'s
    `client.rs` session, setup with LAN discovery, sign-on, the main window (rooms, DMs,
    messages, attachments, People, Files and Info), the New room, Invite and Verify
-   sheets, DM pop-out windows, and settings. Not built: clipboard sync (`bch-core` has
-   no clipboard transport), signed account export, and the settings boards' extra
-   controls (launch and reconnect options, saved hubs, notification rules, session
-   management, diagnostics). Appearance and notifications are local to the device.
+   sheets, DM pop-out windows, and settings. Clipboard settings include an opt-in
+   device toggle and one-off Push and Pull. Desktop watches the clipboard only while
+   connected with sync on. Remaining work includes signed account export and the
+   settings boards' extra controls (launch and reconnect options, saved hubs,
+   notification rules, session management, diagnostics). Appearance and notifications
+   are local to the device.
 5. The cross-client test: the Go client and the Rust client exchange messages, files and
    e2e keys in both directions, in CI. Built: `client/bch-core/tests/cross_client.rs` drives the Go
    classic TUI over pipes against one hub with a Rust session: plain messages and files
    both ways, an e2e room created on each side whose key reaches the other through
-   `keyreq`/`keyshare`, and a sealed file from Rust that Go decrypts. It runs in the
-   client CI matrix, which has not run yet.
+   `keyreq`/`keyshare`, and a sealed file from Rust that Go decrypts. A separate
+   Unix test exchanges clipboard text both ways through a Go hub using fake
+   clipboards for the terminal and Rust clients.
 6. Packaging: GoReleaser builds the desktop app; cask and Scoop entries (published in
    5.7). Built: a `desktop` job in `release.yml` builds the app natively on macOS arm64,
    macOS x86_64 and Windows x64 and passes the ZIPs to the GoReleaser job, which

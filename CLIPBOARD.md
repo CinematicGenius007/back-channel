@@ -15,14 +15,14 @@ Three clipboard features exist; they are different things:
 | `/copy [#id]` | Puts a message's text into **your** clipboard | nobody |
 | `/clip on` | **Sync**: from now on, whatever you copy on this device is placed into the clipboard of your *other* devices that also have sync on | only devices logged in as you; never stored |
 
-Turn sync on where you want it:
+On desktop, open **Settings → Clipboard** and turn on **Sync clipboard**. In the
+terminal client, run:
 ```
-/clip on        # on the Mac
-/clip on        # on the Windows PC
+/clip on
 ```
-Copy a URL on the Mac → about a second later Ctrl-V on Windows pastes it. The status bar
-shows `📋 sync` while it is on, and a short note `📋 clipboard ← mac (42 B)` appears when
-something arrives. The setting is remembered per device in `config.json`.
+Enable it on each device you want to keep in sync. Terminal and desktop clients can
+sync with each other. Desktop shows clipboard activity in Settings. The terminal status
+bar shows `📋 sync` while it is on. Each client's `config.json` remembers its own setting.
 
 One-off variants, useful when you don't want it always on:
 ```
@@ -31,6 +31,9 @@ One-off variants, useful when you don't want it always on:
 /clip off
 /clip           # status
 ```
+
+On desktop, use **Push once** to send the current text while connected and
+**Pull last received** to apply the last clipboard received while sync was off.
 
 Only **text** is synced. Images and copied files are ignored (nothing is sent).
 
@@ -41,8 +44,8 @@ Only **text** is synced. Images and copied files are ignored (nothing is sent).
   — get an account if that matters.
 - **Never stored, never replayed.** `clip` frames are not written to `messages.jsonl`, are
   not part of history, and a device that was offline never receives old clipboards.
-- **Never on by default.** Each device opts in with `/clip on`. A device with sync off
-  keeps the last received value only in memory for `/clip pull` and shows a status-bar hint.
+- **Never on by default.** Each device opts in. A device with sync off keeps the last
+  received value in memory for Pull and shows a hint with the sender and byte count.
 - **Never larger than a message.** The hub's `max_msg_kb` (default 64 KB) applies; bigger
   clipboards are skipped with a status-bar note. That keeps a 200 MB accidental copy from
   crossing the network every second.
@@ -51,8 +54,9 @@ Only **text** is synced. Images and copied files are ignored (nothing is sent).
 
 What it *cannot* protect against: the hub operator can read clipboard traffic like
 everything else (it is TLS-protected on the wire with `-public`, plaintext inside the hub),
-and anything you copy — passwords included — will land on your other device. Turn it off
-before copying something you don't want to travel.
+and text you copy can include passwords. Desktop skips standalone backchannel key
+backup recovery codes in the displayed or ungrouped format. Turn sync off before
+copying other sensitive text.
 
 ## 3. How it works
 
@@ -66,7 +70,7 @@ before copying something you don't want to travel.
                                        (not back to the sender)     remember value (don't echo)
 ```
 
-Client side (`clipboard.go`):
+Terminal client (`clipboard.go`):
 1. A goroutine wakes every 0.5 s (Windows) or 1.5 s (macOS/Linux) **only while sync is on
    and the client is online**; otherwise it just sleeps.
 2. On Windows it first calls `GetClipboardSequenceNumber()` — one cheap syscall that
@@ -76,14 +80,22 @@ Client side (`clipboard.go`):
 3. A new, non-empty, not-too-large value that differs from the last one sent/applied is
    sent as one `clip` frame over the existing chat connection.
 
+Desktop uses the same frame and the hub's advertised text limit. It polls through
+`arboard` every 0.5 s on Windows and 1.5 s on macOS and Linux. When sync is off or
+the connection is down, desktop has no clipboard polling timer. Push once explicitly
+reads the clipboard even with sync off.
+
 Hub side (`hub.go: handleClip`):
 1. Size check against `max_msg_kb`, rate check against the message bucket (`clip/<user>`).
 2. Fan-out to every other session with the same user id. Nothing is logged.
 
-Receiving side: if sync is on, write to the clipboard and remember the value; otherwise
-store it for `/clip pull` and show a status-bar hint.
+Receiving side: if sync is on, write to the clipboard and remember the value. With
+sync off, hold it in memory for Pull and show a hint.
 
 ## 4. Platform notes
+
+The desktop app uses the system clipboard through `arboard`. It needs a graphical
+session. The table describes the terminal client.
 
 | OS | Read | Write | Change detection | Notes |
 |---|---|---|---|---|
@@ -99,10 +111,11 @@ console code page, mangling non-ASCII text. The native calls fix both and also m
 
 ## 5. Cost
 
-Sync off: nothing (the goroutine sleeps). Sync on, Windows: one syscall every 0.5 s,
-unmeasurable. Sync on, macOS/Linux: one `pbpaste`/`xclip` process every 1.5 s — a few
-milliseconds of CPU each, roughly 0.2–0.5 % of one core. If that bothers you on a laptop,
-leave sync off and use `/clip push` when you need it.
+With sync off, neither client reads the clipboard automatically. The terminal watcher
+sleeps between checks. With sync on, the Windows terminal checks the sequence number
+every 0.5 s. On macOS and Linux, the terminal runs the clipboard helper every 1.5 s.
+Desktop reads clipboard text through its native backend without launching those
+helpers.
 
 ## 6. Troubleshooting
 

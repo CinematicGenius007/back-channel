@@ -16,7 +16,7 @@ array at the top of `site/src/pages/index.astro`.
 | Terminal process extensions | [Local programs](EXTENSIONS.md) with declared capabilities, verified files and hub policy |
 | Tailscale extension | [Tailnet status and peer routes](examples/extensions/tailscale/README.md) for the Go terminal client |
 | Terminal packs | [Data packs](EXTENSIONS.md) for themes, aliases, snippets and device presets, installed locally or pinned to a Git commit |
-| Files and clipboard | Drag-a-file transfer with dedup and quotas, opt-in clipboard sync between your own devices |
+| Files and clipboard | Drag-a-file transfer with dedup and quotas, opt-in clipboard sync between your terminal and desktop sessions |
 | Encryption | End-to-end encrypted channels: per-device X25519 identities, AES-256-GCM, hub-relayed key exchange, `/verify` with a verify screen |
 | Public hub | TLS 1.3 with fingerprint pinning for internet-facing hubs |
 | Interface | Full-screen terminal app with mouse and touch input, setup flow, Manage screens, themes. Tab completion, per-channel drafts, tappable file lines, find in channel, transfer progress, desktop notifications |

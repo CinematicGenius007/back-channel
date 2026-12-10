@@ -1,9 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use bch_core::{
-    client::{Client, ClientConfig, ClientHandle, DeviceFingerprint, Event, Message},
+    client::{Client, ClientConfig, ClientHandle, Clipboard, DeviceFingerprint, Event, Message},
     conn::{Conn, Error as ConnError},
     extensions, joinlink, packs, transport,
 };
@@ -18,12 +23,42 @@ struct Desktop {
     client: ClientHandle,
     data_dir: PathBuf,
     ready: Mutex<Option<oneshot::Sender<()>>>,
-    clipboard: Mutex<Option<arboard::Clipboard>>,
+    clipboard: Arc<SystemClipboard>,
     windows: Mutex<Windows>,
     next_window: AtomicUsize,
     notifications: AtomicBool,
     extension_reviews: Mutex<BTreeMap<String, (usize, extensions::Candidate)>>,
     pack_reviews: Mutex<BTreeMap<String, (usize, packs::Candidate)>>,
+}
+
+#[derive(Default)]
+struct SystemClipboard(Mutex<Option<arboard::Clipboard>>);
+
+impl SystemClipboard {
+    fn access<T>(
+        &self,
+        operation: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+    ) -> Result<T, String> {
+        let mut clipboard = self.0.lock().map_err(error)?;
+        if clipboard.is_none() {
+            *clipboard = Some(arboard::Clipboard::new().map_err(error)?);
+        }
+        operation(clipboard.as_mut().ok_or("Clipboard unavailable")?).map_err(error)
+    }
+}
+
+impl Clipboard for SystemClipboard {
+    fn read_text(&self) -> Result<Option<String>, String> {
+        self.access(|clipboard| match clipboard.get_text() {
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(err) => Err(err),
+        })
+    }
+
+    fn write_text(&self, text: String) -> Result<(), String> {
+        self.access(|clipboard| clipboard.set_text(text))
+    }
 }
 
 #[derive(Default)]
@@ -279,19 +314,7 @@ async fn device_fingerprint(state: State<'_, Desktop>) -> Result<String, String>
 
 #[tauri::command]
 fn copy_invite(state: State<'_, Desktop>, link: String) -> Result<(), String> {
-    copy_text(&state, link)
-}
-
-fn copy_text(state: &Desktop, text: String) -> Result<(), String> {
-    let mut clipboard = state.clipboard.lock().map_err(error)?;
-    if clipboard.is_none() {
-        *clipboard = Some(arboard::Clipboard::new().map_err(error)?);
-    }
-    clipboard
-        .as_mut()
-        .ok_or("Clipboard unavailable")?
-        .set_text(text)
-        .map_err(error)
+    state.clipboard.write_text(link)
 }
 
 #[tauri::command]
@@ -375,6 +398,7 @@ struct SettingsInfo {
     device: String,
     theme: String,
     notifications: bool,
+    clip_sync: bool,
     data_folder: PathBuf,
     secrets_backend: String,
 }
@@ -390,9 +414,29 @@ async fn settings_info(state: State<'_, Desktop>) -> Result<SettingsInfo, String
         device: config.device,
         theme: config.desktop_theme,
         notifications: config.desktop_notifications,
+        clip_sync: config.clip_sync,
         data_folder: state.data_dir.clone(),
         secrets_backend: backend.unwrap_or_else(|| "Unavailable".into()),
     })
+}
+
+#[tauri::command]
+async fn set_clipboard_sync(state: State<'_, Desktop>, enabled: bool) -> Result<(), String> {
+    state
+        .client
+        .set_clipboard_sync(enabled)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn push_clipboard(state: State<'_, Desktop>) -> Result<(), String> {
+    state.client.push_clipboard().await.map_err(error)
+}
+
+#[tauri::command]
+async fn pull_clipboard(state: State<'_, Desktop>) -> Result<(), String> {
+    state.client.pull_clipboard().await.map_err(error)
 }
 
 async fn pack_entries(dir: PathBuf) -> Result<Vec<packs::Entry>, String> {
@@ -705,7 +749,10 @@ async fn key_backup_disable(state: State<'_, Desktop>) -> Result<(), String> {
 
 #[tauri::command]
 fn copy_recovery_code(state: State<'_, Desktop>, code: String) -> Result<(), String> {
-    copy_text(&state, code).map_err(|_| "Could not copy the recovery code".into())
+    state
+        .clipboard
+        .write_text(code)
+        .map_err(|_| "Could not copy the recovery code".into())
 }
 
 #[tauri::command]
@@ -799,15 +846,17 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            let (client, mut events) =
-                tauri::async_runtime::block_on(async { Client::start(data_dir.clone()) });
+            let clipboard = Arc::new(SystemClipboard::default());
+            let (client, mut events) = tauri::async_runtime::block_on(async {
+                Client::start_with_clipboard(data_dir.clone(), clipboard.clone(), None)
+            });
             let (ready, subscribed) = oneshot::channel();
             let config = ClientConfig::load(&data_dir).unwrap_or_default();
             app.manage(Desktop {
                 client,
                 data_dir,
                 ready: Mutex::new(Some(ready)),
-                clipboard: Mutex::new(None),
+                clipboard,
                 windows: Mutex::new(Windows::default()),
                 next_window: AtomicUsize::new(0),
                 notifications: AtomicBool::new(config.desktop_notifications),
@@ -849,6 +898,9 @@ fn main() {
             open_dm,
             pop_out,
             settings_info,
+            set_clipboard_sync,
+            push_clipboard,
+            pull_clipboard,
             save_preferences,
             list_extensions,
             change_extension,
@@ -944,6 +996,13 @@ mod tests {
                     user: "sam".into(),
                 },
                 json!({"type":"Typing","data":{"ch":"general","user":"sam"}}),
+            ),
+            (
+                Event::Clipboard {
+                    pending: true,
+                    status: "laptop sent a clipboard (42 bytes)".into(),
+                },
+                json!({"type":"Clipboard","data":{"pending":true,"status":"laptop sent a clipboard (42 bytes)"}}),
             ),
             (
                 Event::Error {

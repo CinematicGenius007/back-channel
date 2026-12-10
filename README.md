@@ -322,7 +322,7 @@ Everything about running a hub for other people — roles, bans, limits, setting
 | Who is online here | `/who` · all members and roles: `/members` |
 | Clipboard → channel | `/paste` |
 | Message → clipboard | `/copy 12` (or `/copy` for the latest) |
-| Keep clipboards in sync across my devices | `/clip on` on each device (see below) |
+| Keep clipboards in sync across my devices | `/clip on` in the terminal or **Settings → Clipboard** on desktop |
 | Mention someone | `@name` — rings their terminal bell even in a background channel |
 | Delete my message | `/del 12` |
 | Desktop notifications | `/notify desktop` (bell plus a system notification; `/notify test` to try it) |
@@ -496,14 +496,12 @@ If `secrets.bin` is lost, the archive can't be opened; the app moves it aside to
 
 ### Clipboard sync
 
-```
-/clip on          # on each of your devices
-```
-Copy something on the Mac; a moment later it is in the Windows clipboard, and vice versa.
-It only ever goes to devices logged in as **you**, the hub never stores it, and it is off
-until you turn it on. `/clip push` sends the current clipboard once without turning sync
-on; `/clip pull` applies the last one received. Text only. Full details, including what
-it costs and how loop-prevention works, in **CLIPBOARD.md**.
+On each device, run `/clip on` in the terminal or turn on **Sync clipboard** in
+**Settings → Clipboard** on desktop. Clipboard text goes through the hub to your other
+connected sessions, across both clients. The hub can read the text and never stores it.
+Sync starts off. Use `/clip push` or **Push once** to send without enabling sync.
+Use `/clip pull` or **Pull last received** to apply text received while sync was off.
+See [CLIPBOARD.md](CLIPBOARD.md) for limits and platform details.
 
 ### Self-destruct channels
 

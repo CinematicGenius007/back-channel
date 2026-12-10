@@ -73,7 +73,11 @@ fn plain(output: &Mutex<VecDeque<u8>>) -> String {
 
 impl GoClient {
     fn start(hub: &Hub, dir: &Path) -> Self {
-        let mut child = Command::new(common::binary().unwrap())
+        Self::start_command(hub, dir, Command::new(common::binary().unwrap()))
+    }
+
+    fn start_command(hub: &Hub, dir: &Path, mut command: Command) -> Self {
+        let mut child = command
             .args(["-classic", "-dir"])
             .arg(dir)
             .args([
@@ -187,6 +191,170 @@ impl Drop for GoClient {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+// The Go terminal uses helper executables on macOS and Linux. Put fakes on
+// its PATH so neither client opens the host clipboard.
+#[cfg(unix)]
+#[tokio::test]
+async fn clipboard_sync_between_classic_tui_and_rust() {
+    use bch_core::client::{ClientConfig, Clipboard};
+    use std::{
+        env, fs,
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    #[derive(Default)]
+    struct FakeClipboard {
+        text: Mutex<Option<String>>,
+        reads: AtomicUsize,
+    }
+    impl Clipboard for FakeClipboard {
+        fn read_text(&self) -> Result<Option<String>, String> {
+            self.reads.fetch_add(1, Relaxed);
+            Ok(self.text.lock().unwrap().clone())
+        }
+
+        fn write_text(&self, text: String) -> Result<(), String> {
+            *self.text.lock().unwrap() = Some(text);
+            Ok(())
+        }
+    }
+
+    let _guard = HUB_TEST.lock().await;
+    let hub = Hub::start(&["-max-msg", "1"]).unwrap();
+    let go_dir = tempfile::tempdir().unwrap();
+    let rust_dir = tempfile::tempdir().unwrap();
+    let helpers = tempfile::tempdir().unwrap();
+    let go_clip = helpers.path().join("clipboard");
+    for (name, script) in [
+        ("pbpaste", "#!/bin/sh\ncat \"$BCH_TEST_CLIP\"\n"),
+        ("wl-paste", "#!/bin/sh\ncat \"$BCH_TEST_CLIP\"\n"),
+        ("pbcopy", "#!/bin/sh\ncat > \"$BCH_TEST_CLIP\"\n"),
+        ("wl-copy", "#!/bin/sh\ncat > \"$BCH_TEST_CLIP\"\n"),
+    ] {
+        let path = helpers.path().join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = env::join_paths(
+        [helpers.path().to_owned()]
+            .into_iter()
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = Command::new(common::binary().unwrap());
+    command.env("PATH", path).env("BCH_TEST_CLIP", &go_clip);
+    let mut go = GoClient::start_command(&hub, go_dir.path(), command);
+    go.expect("password for owner@").await;
+    go.input(&hub.password);
+    go.expect("connected · owner@").await;
+
+    let fake = Arc::new(FakeClipboard::default());
+    let (rust, mut events) = Client::start_with_clipboard(
+        rust_dir.path(),
+        fake.clone(),
+        Some(Arc::new(MemoryKeyStore::default())),
+    );
+    assert!(!rust.config().await.unwrap().clip_sync);
+    rust.set_clipboard_sync(true).await.unwrap();
+    assert!(ClientConfig::load(rust_dir.path()).unwrap().clip_sync);
+    sleep(Duration::from_millis(1650)).await;
+    assert_eq!(
+        fake.reads.load(Relaxed),
+        0,
+        "offline sync read the clipboard"
+    );
+    rust.set_clipboard_sync(false).await.unwrap();
+    go.call("configure Rust hub", rust.set_hub(hub.addr(), None))
+        .await;
+    go.call(
+        "sign in as the same user",
+        rust.sign_in("owner", &hub.password),
+    )
+    .await;
+
+    fs::write(&go_clip, "from Go → Rust\n").unwrap();
+    go.input("/clip push");
+    go.event(&mut events, "pending clipboard", |event| match event {
+        Event::Clipboard {
+            pending: true,
+            status,
+        } if status.contains("go-tui sent") => Some(()),
+        _ => None,
+    })
+    .await;
+    sleep(Duration::from_millis(1650)).await;
+    assert_eq!(
+        fake.reads.load(Relaxed),
+        0,
+        "disabled sync read the clipboard"
+    );
+    assert!(fake.text.lock().unwrap().is_none());
+    rust.pull_clipboard().await.unwrap();
+    assert_eq!(
+        fake.text.lock().unwrap().as_deref(),
+        Some("from Go → Rust\n")
+    );
+
+    fake.write_text("é".repeat(513)).unwrap();
+    assert!(
+        rust.push_clipboard()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("1024 bytes")
+    );
+    fake.write_text("manual → Go".into()).unwrap();
+    rust.push_clipboard().await.unwrap();
+    go.expect("pushed its clipboard").await;
+    go.input("/clip pull");
+    go.until("Go applied Rust's manual clipboard", || {
+        fs::read_to_string(&go_clip).is_ok_and(|text| text == "manual → Go")
+    })
+    .await;
+
+    rust.set_clipboard_sync(true).await.unwrap();
+    go.input("/clip on");
+    go.expect("clipboard sync ON").await;
+    fake.write_text("automatic → Go".into()).unwrap();
+    go.until("Go applied Rust's automatic clipboard", || {
+        fs::read_to_string(&go_clip).is_ok_and(|text| text == "automatic → Go")
+    })
+    .await;
+
+    fs::write(&go_clip, "automatic → Rust").unwrap();
+    go.until("Rust applied Go's automatic clipboard", || {
+        fake.text.lock().unwrap().as_deref() == Some("automatic → Rust")
+    })
+    .await;
+    let reads = fake.reads.load(Relaxed);
+    go.until("Rust polled the received clipboard", || {
+        fake.reads.load(Relaxed) > reads
+    })
+    .await;
+    rust.set_clipboard_sync(false).await.unwrap();
+    let reads = fake.reads.load(Relaxed);
+    sleep(Duration::from_millis(1650)).await;
+    assert_eq!(
+        fake.reads.load(Relaxed),
+        reads,
+        "polling continued after disabling sync"
+    );
+    let mut sent = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, Event::Clipboard { status, .. } if status.starts_with("Clipboard sent"))
+        {
+            sent += 1;
+        }
+    }
+    assert_eq!(
+        sent, 2,
+        "Rust echoed a received clipboard or resent its own"
+    );
+    assert!(rust.history("general").await.unwrap().is_empty());
+    rust.shutdown().await.unwrap();
 }
 
 fn is_recovery_code(word: &str) -> bool {

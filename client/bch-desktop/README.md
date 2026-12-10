@@ -68,8 +68,9 @@ key to devices online in that channel.
 Appearance and native notifications are stored on this desktop. Notifications
 start off and show the sender only, when no backchannel window is focused.
 On hubs that support profile sync, bch-core loads the account profile and
-honors its outgoing typing preference. Clipboard sync and account export
-are unavailable in the desktop client.
+honors its outgoing typing preference. **Settings → Clipboard** has a device-local
+sync toggle, Push once, and Pull last received. Sync starts off and works across
+desktop and terminal sessions on the same account. Account export is pending.
 
 Use **Settings → Packs** to review, install, update or remove
 [data packs](../../EXTENSIONS.md#desktop). Choose a pack theme in

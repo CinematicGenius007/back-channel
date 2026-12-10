@@ -65,7 +65,7 @@ fn checksum(entropy: &[u8]) -> [u8; 3] {
     hash.finalize()[..3].try_into().unwrap()
 }
 
-fn generate() -> (String, String) {
+pub(super) fn generate() -> (String, String) {
     let entropy: [u8; 32] = rand::rng().random();
     let raw = [entropy.as_slice(), &checksum(&entropy)].concat();
     let mut canonical = String::with_capacity(56);
@@ -87,7 +87,7 @@ fn generate() -> (String, String) {
     (display, canonical)
 }
 
-fn parse(code: &str) -> Result<String, Error> {
+pub(super) fn parse(code: &str) -> Result<String, Error> {
     let mut canonical = String::with_capacity(56);
     let mut values = Vec::with_capacity(56);
     for byte in code.bytes() {
