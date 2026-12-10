@@ -569,7 +569,7 @@ func (h *hub) handleConn(conn net.Conn) {
 		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession, Bot: s.user.Bot,
 			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
 			TypingOff: h.st.Settings.NoTyping, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)}
-		if s.has(capPeers) && len(h.signPub) > 0 {
+		if (s.has(capPeers) || s.has(capKeyBackup)) && len(h.signPub) > 0 {
 			ok.HubPub = encodeEdPub(h.signPub)
 		}
 		// Where else this hub can be reached, so a device that paired on the LAN still
@@ -1412,6 +1412,9 @@ func (h *hub) indexFiles() {
 	}
 	for id, u := range h.st.Users { // a stored profile counts toward the account's quota
 		h.used[id] += int64(len(u.Prefs))
+		if u.KeyBackup != nil {
+			h.used[id] += int64(len(u.KeyBackup.Blob))
+		}
 	}
 	for cid, ms := range h.msgs {
 		for _, m := range ms {

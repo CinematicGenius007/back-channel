@@ -11,7 +11,7 @@ import (
 func secretCfg() Config {
 	return Config{Hub: "h:7777", Name: "laptop", User: "ayush", Session: "sess-0123456789abcdef", Token: "guesttok",
 		E2EPriv: "PRIVATE-KEY-B64", E2EPub: "PUB", E2EKeys: map[string]map[string]string{"design": {"1": "CHANKEY-1", "2": "CHANKEY-2"}},
-		ArchiveKey: "ARCHIVEKEY-HEX"}
+		ArchiveKey: "ARCHIVEKEY-HEX", KeyBackupKey: "BACKUP-DERIVED-KEY", KeyBackupHub: "hub-id", KeyBackupAcct: "account-id", KeyBackupRev: 7}
 }
 
 // config.json must never contain a session token or key material.
@@ -22,13 +22,13 @@ func TestConfigJSONHoldsNoSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"sess-0123456789abcdef", "guesttok", "PRIVATE-KEY-B64", "CHANKEY-1", "CHANKEY-2", "ARCHIVEKEY-HEX", `"archive_key"`, `"session"`, `"e2e_priv"`, `"e2e_keys"`, `"token"`} {
+	for _, s := range []string{"sess-0123456789abcdef", "guesttok", "PRIVATE-KEY-B64", "CHANKEY-1", "CHANKEY-2", "ARCHIVEKEY-HEX", "BACKUP-DERIVED-KEY", `"key_backup_key"`, `"archive_key"`, `"session"`, `"e2e_priv"`, `"e2e_keys"`, `"token"`} {
 		if strings.Contains(string(raw), s) {
 			t.Fatalf("config.json contains %q:\n%s", s, raw)
 		}
 	}
 	sealed, _ := os.ReadFile(secretsPath(dir))
-	for _, s := range []string{"sess-0123456789abcdef", "PRIVATE-KEY-B64", "CHANKEY-1", "ARCHIVEKEY-HEX"} {
+	for _, s := range []string{"sess-0123456789abcdef", "PRIVATE-KEY-B64", "CHANKEY-1", "ARCHIVEKEY-HEX", "BACKUP-DERIVED-KEY"} {
 		if strings.Contains(string(sealed), s) {
 			t.Fatalf("secrets.bin contains %q in the clear", s)
 		}
@@ -38,7 +38,7 @@ func TestConfigJSONHoldsNoSecrets(t *testing.T) {
 	}
 	got := loadConfig(dir)
 	want := secretCfg()
-	if got.Session != want.Session || got.Token != want.Token || got.E2EPriv != want.E2EPriv || got.E2EKeys["design"]["2"] != "CHANKEY-2" || got.ArchiveKey != "ARCHIVEKEY-HEX" || got.User != "ayush" {
+	if got.Session != want.Session || got.Token != want.Token || got.E2EPriv != want.E2EPriv || got.E2EKeys["design"]["2"] != "CHANKEY-2" || got.ArchiveKey != "ARCHIVEKEY-HEX" || got.KeyBackupKey != want.KeyBackupKey || got.KeyBackupHub != want.KeyBackupHub || got.KeyBackupAcct != want.KeyBackupAcct || got.KeyBackupRev != want.KeyBackupRev || got.User != "ayush" {
 		t.Fatalf("round trip lost data: %+v", got)
 	}
 	if got.SecretStore != "file" || got.SecretsID == "" {

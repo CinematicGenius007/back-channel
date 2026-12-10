@@ -191,6 +191,8 @@ func canUseChannelStore(store string, s *Settings) bool {
 
 func canUseDM(u *User) bool { return u != nil && !u.Bot && srvRank(u) != srvGuest }
 
+func canKeyBackup(u *User) bool { return u != nil && srvRank(u) != srvGuest }
+
 func canCreateInvite(u *User, rank int) bool { return !u.Bot && can(rank, actInvite) }
 
 func canGrantServerRole(u *User, role string) bool {

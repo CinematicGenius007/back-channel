@@ -301,8 +301,8 @@ housekeeping that doesn't depend on anyone remembering to do it.
 /e2e reshare                           re-send the current key without a new epoch
 /verify NAME                           compare a member's device fingerprint out of band
 ```
-The hub stores and forwards only ciphertext for these channels — not the message text,
-not file contents or names, not the key itself at any point. Each device has its own
+The hub stores and forwards ciphertext for encrypted messages, file contents, and
+file names. Each device has its own
 key pair; a joining device asks for the channel's key automatically and receives it from
 whichever other device is online and already holds it. If nobody who holds it is online
 yet, the channel just stays locked for that device until someone is — nothing is lost or
@@ -319,6 +319,12 @@ This is real protection against the hub operator, and against anyone who gets in
 hub's disk or database — but it is not magic. Who is in the channel, when, and roughly
 how much they sent is still visible to the hub. Full design, the exact cryptography, and
 an honest list of what it doesn't cover: **ENCRYPTION.md**.
+
+Accounts can opt in to encrypted key backup with `/e2e backup on` in either Go TUI.
+The hub stores up to 256 KiB of encoded ciphertext per account in `state.json`, counts
+it toward the account's storage quota, and rate-limits requests. Preserve the hub's
+`sign.key` when moving its data directory. Recovery is bound to that signing identity
+and the original account.
 
 ## 8a. Peer-stored channels
 
@@ -464,13 +470,15 @@ It never holds a session, invite code, DM link or device key. The password hash 
 so treat the file like a password: the client writes it readable by the owner only.
 
 **E2E.** Messages from encrypted channels and DMs are exported as the ciphertext the hub
-stores. Nobody can read them from the zip alone. Reading them needs a device that still
-has that channel's key.
+stores. When enabled, the account's key backup appears in `account.json` as ciphertext
+with its format and binding metadata. Reading encrypted content from the zip requires
+the corresponding channel keys. An administrator restoring an account creates a new
+account ID, so the old key backup stays in the export and is not installed.
 
 `/me delete` asks the person to type their account name, then offers an export first
 (`Y` by default). If that export fails, the account is not deleted. Deleting:
 - signs out every device of the account;
-- removes its sessions, device keys, invites, DM links, DMs and memberships;
+- removes its sessions, device keys, encrypted key backup, invites, DM links, DMs and memberships;
 - removes every message they sent, in every channel, and the files nobody else posted.
 
 Each channel they owned goes to the highest-ranked remaining member; on a tie, the member

@@ -38,7 +38,8 @@ type ui interface {
 	insertDraft(string)
 	bell()
 	secret(on bool) // hide what is typed (passwords)
-	flush()         // draw pending changes (called once per main-loop turn)
+	showRecoveryCode(string)
+	flush() // draw pending changes (called once per main-loop turn)
 }
 
 func (t *tui) secret(on bool) {
@@ -49,6 +50,10 @@ func (t *tui) secret(on bool) {
 	}
 }
 func (t *tui) flush() {}
+
+func (t *tui) showRecoveryCode(code string) {
+	t.print("Save this recovery code. It is shown once.\n" + code)
+}
 
 type screenMode int
 
@@ -76,10 +81,12 @@ type hit struct {
 }
 
 type app struct {
-	c       *client
-	out     io.Writer
-	events  chan event
-	restore func()
+	recoveryCode  string
+	recoveryInput editor
+	c             *client
+	out           io.Writer
+	events        chan event
+	restore       func()
 
 	w, h   int
 	prev   []string
@@ -263,6 +270,10 @@ func (a *app) setPrompt(p string) {
 func (a *app) resetInput()    {}
 func (a *app) bell()          { io.WriteString(a.out, "\a") }
 func (a *app) secret(on bool) { a.hidden = on; a.dirty = true }
+
+func (a *app) showRecoveryCode(code string) {
+	a.recoveryCode, a.dirty = code, true
+}
 
 func (a *app) flush() {
 	if a.dirty && !a.closed {
@@ -539,6 +550,10 @@ func (a *app) submit(line string) {
 	c := a.c
 	if c.pending != nil {
 		c.feedPrompt(line)
+		return
+	}
+	if hasBackupArguments(line) {
+		c.handleInput(line)
 		return
 	}
 	if strings.TrimSpace(line) != "" {

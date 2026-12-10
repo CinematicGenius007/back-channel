@@ -88,6 +88,14 @@ func TestServerRanks(t *testing.T) {
 	admin := &User{ID: 2, Role: "admin"}
 	user := &User{ID: 3, Role: "user"}
 	guest := &User{ID: -4, Role: "guest"}
+	for _, row := range []struct {
+		user *User
+		want bool
+	}{{owner, true}, {admin, true}, {user, true}, {guest, false}, {nil, false}} {
+		if got := canKeyBackup(row.user); got != row.want {
+			t.Errorf("canKeyBackup(%v) = %v, want %v", row.user, got, row.want)
+		}
+	}
 	s := &Settings{}
 	if !canCreateChannel(admin, s) || canCreateChannel(user, s) || canCreateChannel(guest, s) {
 		t.Error("channel creation defaults wrong")

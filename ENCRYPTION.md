@@ -13,8 +13,8 @@ the hub — can read it all.
 
 In an end-to-end (e2e) channel, the hub sees only ciphertext. Messages, file contents,
 and file names are sealed on the sending device and opened only on receiving devices
-that hold the channel's key. The hub relays bytes it cannot read, stores bytes it cannot
-read, and has no way to get the key: it is never sent to the hub, not even encrypted.
+that hold the channel's key. The hub relays wrapped keys between devices and can store
+an optional encrypted account backup. Neither path gives the hub the plaintext key.
 
 What the hub still learns, because a relay with server-side history inherently learns
 it: who is in the channel, who is online, roughly how large each message or file is
@@ -67,9 +67,9 @@ whichever device performed it — see §5.
 **Direct messages** are end-to-end encrypted by default; `/dm NAME e2e=off`, given when
 the DM is first created, makes a plain one. The device that creates the DM generates the
 key, and the other person's device asks for it as above, so both have to be online at the
-same time once. Either of the two can rotate the key (§5); nobody else can. If every
-device holding the key is lost, the old messages cannot be read, but `/e2e rotate` from any
-device of either person starts a new key and the DM works again from there. The hub still knows who has a DM with whom.
+same time once for live exchange. Either person can rotate the key (§5). If every copy
+of the old key is lost, `/e2e rotate` starts a new key for future messages. The hub knows
+who has a DM with whom.
 
 One-shot `bch send` works too, but only from a device that has already opened the
 channel at least once in the interactive app (so it has a saved key). Otherwise it
@@ -143,12 +143,44 @@ This means:
   enforce that both the requester and the person answering are *currently members* of
   the channel — someone kicked or never invited gets nothing, even if they still know
   the channel's name.
-- Key delivery only ever happens between two **currently connected** devices. There is
-  no offline mailbox for it on the hub — that's a deliberate choice: it means a
-  compromised hub disk can never contain even a wrapped copy of a channel key. The
-  practical effect is that a brand-new device has to wait for someone who already holds
-  the key to be online at the same time, which for a small, mostly-overlapping group of
-  people is rarely more than a few minutes.
+- Live key delivery requires two **currently connected** devices. The hub never stores
+  or replays `keyreq` or `keyshare`. A new device can wait for a peer or use an account
+  backup if it was enabled.
+
+### Optional account key backup
+
+Both Go TUIs support these commands from any channel. Backup is off by default.
+
+```
+/e2e backup on       create a backup and show the recovery code once
+/e2e backup restore  enter the recovery code at a hidden prompt on the new device
+/e2e backup status   check the hub's backup and whether this device can sync
+/e2e backup off      delete the hub's backup and turn off sync
+```
+
+Save the recovery code when it appears. On a new device, sign in to the same account
+and hub, then restore. No other device needs to be online. Without the recovery code
+nothing is recoverable from the backup.
+
+The client generates 256 random bits plus a 24-bit checksum and displays them as 14
+groups of four Crockford base32 characters. It derives a 32-byte key with
+PBKDF2-HMAC-SHA256 and 600,000 iterations, then stores that derived key in the device's
+sealed `secrets.bin`. Enter the code only at the hidden prompt. The client never saves
+the code or sends it to the hub.
+
+The hub stores a versioned AES-256-GCM ciphertext blob. Its authentication binds it to
+the hub's pinned signing key, account ID and name, and backup revision. Each entry
+identifies a channel by name, UID and key epoch. Restoring fills missing entries and
+preserves existing local keys. Devices with a newer verified revision reject older
+revisions. A fresh device has no prior revision to compare, so a hub with an older
+valid copy can withhold newer keys. The hub still supplies the channel directory.
+
+An enabled device syncs when it learns a key or reconnects. It adds keys it holds for
+its current encrypted channels and carries forward the keys in the backup. If a sync
+fails, the next key change, reconnect, or status check retries it. Turning backup off
+keeps local channel keys. Other devices stop syncing when they discover the deletion.
+Backup covers channel keys. Message and file availability still depends on hub history,
+local archives, or online peers.
 
 ## 5. Rotation
 
@@ -277,12 +309,12 @@ the later key, as above.
   runs `/verify` and compares fingerprints out of band. The feature makes this attack
   detectable; it does not make it impossible without that step, exactly like TLS
   certificate pinning in `PUBLIC-SERVER.md`.
-- **Deniability, forward secrecy of the wrap itself, multi-device key sync without
-  someone online.** All real limitations of this design, called out honestly rather
-  than glossed over. A system like Signal solves harder versions of some of these with
-  substantially more protocol machinery; this is deliberately the simpler thing that
-  covers the actual threat this project's owner cares about — the hub operator (or
-  whoever compromises the hub) not being able to read a specific room's contents.
+- **Stolen backup and recovery code.** Together they reveal every channel key in that
+  backup. Anyone with those keys and the corresponding ciphertext can decrypt messages
+  and files from those epochs, even after the backup is deleted.
+- **Deniability and forward secrecy of device key wrapping.** The live exchange uses
+  long-term device keys. A stolen device key can open saved wraps addressed to that
+  device.
 
 ## 8. Reference: frames and fields
 
@@ -291,3 +323,4 @@ public key (`pub`); a channel's `e2e` and `epoch` fields ride along on every `Ch
 `keyreq`/`keyshare` are the two new frame types, both un-persisted and relayed live only;
 `msg`/`file` frames in an e2e channel carry an `epoch` alongside their (now opaque)
 `text`/`name`, so a recipient knows which of its saved keys to try.
+Account key backup uses `cmd keybackup` (PROTOCOL.md §6.6).

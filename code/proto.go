@@ -101,22 +101,23 @@ type Msg struct {
 // hub lists it; a client lists the ones it understands in `hello.caps`, and the hub sends
 // frames that belong to a capability only to sessions that listed it.
 const (
-	capDM     = "dm"     // cmd dm, cmd dmlink, ChanInfo.kind "dm"
-	capTyping = "typing" // typing frames (typing.go)
-	capPrefs  = "prefs"  // cmd prefs, prefs push frames (prefs.go)
-	capMe     = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
-	capRelay  = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
-	capPeers  = "peers"  // store=peers channels, signed headers, histreq/histdata, fileoffer/filehave/filepull/filenack, ok.hub_pub (peers.go, peers_files.go)
+	capDM        = "dm"     // cmd dm, cmd dmlink, ChanInfo.kind "dm"
+	capTyping    = "typing" // typing frames (typing.go)
+	capPrefs     = "prefs"  // cmd prefs, prefs push frames (prefs.go)
+	capMe        = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
+	capRelay     = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
+	capPeers     = "peers"  // store=peers channels, signed headers, histreq/histdata, fileoffer/filehave/filepull/filenack, ok.hub_pub (peers.go, peers_files.go)
+	capKeyBackup = "keybackup"
 )
 
 func isFileMsg(t string) bool { return t == "file" || t == "fileoffer" }
 
 // hubCaps is what every hub announces. Later features append to it. capRelay is added
 // per hub, when it has a relay.
-var hubCaps = []string{capDM, capTyping, capPrefs, capMe, capPeers}
+var hubCaps = []string{capDM, capTyping, capPrefs, capMe, capPeers, capKeyBackup}
 
 // clientCaps is what this client announces in hello.
-var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay, capPeers}
+var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay, capPeers, capKeyBackup}
 
 func hasCap(caps []string, c string) bool {
 	for _, x := range caps {
@@ -212,7 +213,8 @@ const (
 	codeLimit     = "limit"  // quota / max users / max channels
 	codeExists    = "exists" // name taken
 	codeNotFound  = "notfound"
-	codeGuest     = "guest" // guests can't do that
+	codeGuest     = "guest"    // guests can't do that
+	codeConflict  = "conflict" // stale key backup revision
 )
 
 const textNoChan = "no such channel"

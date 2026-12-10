@@ -150,6 +150,12 @@ serve only files this user sent or downloaded for that channel (rediscovered on 
 solely inside `inbox/<ch>/`). See PROTOCOL.md §3c, ADMIN-GUIDE.md §8a, ENCRYPTION.md §6,
 and PLAN.md §15 ("5.5b built").
 
+**Phase 5.5 key backup, built (Go hub and both Go TUIs).** `/e2e backup on` shows a
+random recovery code once. Restore uses hidden input and works with other devices
+offline. The client keeps the derived key in `secrets.bin` and merges UID-bound
+channel keys through revision-checked writes. See ENCRYPTION.md, PROTOCOL.md §6.6
+and PLAN.md §15.
+
 ## Working rules for this repo
 
 - **Client secrets never go in `config.json`.** Secret `Config` fields are `json:"-"` and
@@ -206,6 +212,9 @@ and PLAN.md §15 ("5.5b built").
   one requester with an outstanding request; `filehave`/`filenack` update in-memory holder
   and pull state only, and `filepull` goes to one online holder at a time (unsolicited
   and non-member frames are silent no-ops).
+- **An opted-in account can store one opaque `keybackup` blob.** It contains encrypted
+  channel keys and counts toward quota. `keyshare` still has no persisted or replayed
+  form. The recovery code never leaves the client.
 - **Peer-stored (`store=peers`) channel message bodies, file names, and file bytes are
   never written to hub disk** — not `messages.jsonl`, `files/`, `state.json`,
   `audit.jsonl`, or any other file. Only `sign.key` (0600), `seq`, `next_msg`, and bounded

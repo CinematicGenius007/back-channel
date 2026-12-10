@@ -41,6 +41,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		}
 	}
 	switch name {
+	case "keybackup":
+		return h.handleKeyBackup(s, m)
 	case "useradd":
 		pw := arg("pass")
 		if pw == "" {

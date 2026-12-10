@@ -78,6 +78,10 @@ func (c *client) storeChanKey(chName string, epoch int, key []byte) {
 // storeSlotKey and adoptChanKeys replace the maps rather than change them in place:
 // snapshots share them, and file transfers read keys from their own goroutines.
 func (c *client) storeSlotKey(slot string, epoch int, key []byte) {
+	ep, encoded := strconv.Itoa(epoch), encodeKey(key)
+	if c.snapshot().E2EKeys[slot][ep] == encoded {
+		return
+	}
 	c.update(func(cf *Config) {
 		keys := maps.Clone(cf.E2EKeys)
 		if keys == nil {
@@ -87,10 +91,11 @@ func (c *client) storeSlotKey(slot string, epoch int, key []byte) {
 		if eps == nil {
 			eps = map[string]string{}
 		}
-		eps[strconv.Itoa(epoch)] = encodeKey(key)
+		eps[ep] = encoded
 		keys[slot] = eps
 		cf.E2EKeys = keys
 	})
+	c.maybeSyncKeyBackup()
 }
 
 // adoptChanKeys binds keys filed under a bare name to a channel identity, once: only
@@ -115,6 +120,7 @@ func (c *client) adoptChanKeys(chName, uid, prior string) {
 		delete(keys, chName)
 		cf.E2EKeys = keys
 	})
+	c.maybeSyncKeyBackup()
 }
 
 func (c *client) initCreatedE2EKeys(channels []ChanInfo) {
@@ -294,6 +300,10 @@ func (c *client) reshareToOnlinePeers(chName string, epoch int, key []byte) {
 
 // e2eCmd implements /e2e [status|rotate|reshare], all scoped to the active channel.
 func (c *client) e2eCmd(f []string) {
+	if len(f) > 0 && strings.EqualFold(f[0], "backup") {
+		c.keyBackupCmd(f[1:])
+		return
+	}
 	if c.active == nil {
 		return
 	}
@@ -333,7 +343,7 @@ func (c *client) e2eCmd(f []string) {
 		}
 		c.reshareToOnlinePeers(ch.name, ch.epoch, key)
 	default:
-		c.sys("usage: /e2e status | rotate | reshare")
+		c.sys("usage: /e2e status | rotate | reshare | backup")
 	}
 }
 

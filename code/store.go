@@ -18,21 +18,23 @@ import (
 )
 
 type User struct {
-	Bot        bool    `json:"bot,omitempty"`
-	ID         int64   `json:"id"`
-	Name       string  `json:"name"`   // 2-24 chars, [a-z0-9_.-], unique (case-insensitive)
-	Pass       string  `json:"pass"`   // pbkdf2 hash string, see auth.go
-	Role       string  `json:"role"`   // owner | admin | user   (guests are never stored)
-	Status     string  `json:"status"` // active | banned | disabled
-	BanReason  string  `json:"ban_reason,omitempty"`
-	BanUntil   int64   `json:"ban_until,omitempty"` // 0 = permanent (while status=banned)
-	CreatedAt  int64   `json:"created_at"`
-	CreatedBy  int64   `json:"created_by,omitempty"`
-	LastSeen   int64   `json:"last_seen,omitempty"`
-	QuotaMB    int64   `json:"quota_mb,omitempty"`    // 0 = server default
-	MsgRate    float64 `json:"msg_rate,omitempty"`    // 0 = channel/server default
-	UploadRate float64 `json:"upload_rate,omitempty"` // 0 = server default
-	Prefs      string  `json:"prefs,omitempty"`       // profile: a JSON object as text, synced to the account's devices (prefs.go)
+	Bot          bool       `json:"bot,omitempty"`
+	ID           int64      `json:"id"`
+	Name         string     `json:"name"`   // 2-24 chars, [a-z0-9_.-], unique (case-insensitive)
+	Pass         string     `json:"pass"`   // pbkdf2 hash string, see auth.go
+	Role         string     `json:"role"`   // owner | admin | user   (guests are never stored)
+	Status       string     `json:"status"` // active | banned | disabled
+	BanReason    string     `json:"ban_reason,omitempty"`
+	BanUntil     int64      `json:"ban_until,omitempty"` // 0 = permanent (while status=banned)
+	CreatedAt    int64      `json:"created_at"`
+	CreatedBy    int64      `json:"created_by,omitempty"`
+	LastSeen     int64      `json:"last_seen,omitempty"`
+	QuotaMB      int64      `json:"quota_mb,omitempty"`    // 0 = server default
+	MsgRate      float64    `json:"msg_rate,omitempty"`    // 0 = channel/server default
+	UploadRate   float64    `json:"upload_rate,omitempty"` // 0 = server default
+	Prefs        string     `json:"prefs,omitempty"`       // profile: a JSON object as text, synced to the account's devices (prefs.go)
+	KeyBackup    *KeyBackup `json:"key_backup,omitempty"`
+	KeyBackupRev int64      `json:"key_backup_rev,omitempty"`
 }
 
 type Session struct {

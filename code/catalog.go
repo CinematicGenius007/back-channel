@@ -32,7 +32,7 @@ var catalog = []cmdInfo{
 	{"copy", "[#id]", "copy a message to your clipboard", "clipboard"},
 	{"clip", "on|off|push|pull", "clipboard sync between your own devices", "clipboard"},
 
-	{"e2e", "status|rotate|reshare", "end-to-end encryption for this channel", "security"},
+	{"e2e", "status|rotate|reshare|backup", "end-to-end encryption and account key backup", "security"},
 	{"verify", "NAME [FINGERPRINT]", "compare device fingerprints; with one, mark it checked", "security"},
 	{"unverify", "NAME FINGERPRINT", "remove a verified mark", "security"},
 	{"sessions", "[revoke ID]", "your signed-in sessions", "security"},

@@ -17,6 +17,20 @@ func (a *app) render() {
 	cv := newCanvas(a.w, a.h, a.stBase())
 	if a.w < 24 || a.h < 8 {
 		cv.text(0, 0, a.w, "window too small", a.stMuted())
+	} else if a.recoveryCode != "" {
+		cv.text(1, 1, a.w-2, "Save your recovery code", a.stBase())
+		code := a.recoveryCode
+		width := (a.w - 1) / 5 * 5
+		for y := 3; len(code) > 0; y++ {
+			n := min(width, len(code))
+			cv.text(1, y, n, strings.TrimSuffix(code[:n], "-"), a.stBase())
+			code = code[n:]
+		}
+		cv.text(1, a.h-1, a.w-2, "Enter or Esc to close", a.stMuted())
+	} else if a.c != nil && a.c.pending != nil && a.c.pending.recovery {
+		cv.text(1, 1, a.w-2, "Enter your recovery code", a.stBase())
+		cv.text(1, 3, a.w-2, "Input is hidden", a.stMuted())
+		cv.text(1, a.h-1, a.w-2, "Enter to restore · Esc to cancel", a.stMuted())
 	} else {
 		switch a.mode {
 		case scrSetup:
@@ -626,6 +640,31 @@ func (a *app) handle(ev event) {
 		return
 	}
 	a.dirty = true
+	if a.recoveryCode != "" {
+		if ev.kind == evKey && (ev.key == keyEnter || ev.key == keyEsc) {
+			a.recoveryCode = ""
+			a.prev = nil
+		}
+		return
+	}
+	if a.c != nil && a.c.pending != nil && a.c.pending.recovery {
+		switch {
+		case ev.kind == evPaste:
+			a.recoveryInput.insert(ev.text)
+		case ev.kind == evKey && ev.key == keyEnter:
+			answer := a.recoveryInput.String()
+			clear(a.recoveryInput.buf)
+			a.recoveryInput.set("")
+			a.c.feedPrompt(answer)
+		case ev.kind == evKey && (ev.key == keyEsc || ev.ctrl && ev.r == 'c'):
+			clear(a.recoveryInput.buf)
+			a.recoveryInput.set("")
+			a.c.feedPrompt("")
+		case ev.kind == evKey:
+			a.recoveryInput.key(ev)
+		}
+		return
+	}
 	if ev.kind == evMouse {
 		if a.mouse {
 			a.handleMouse(ev)

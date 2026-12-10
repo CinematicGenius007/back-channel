@@ -333,7 +333,8 @@ current guidance for that function. Add:
 - The Windows DPAPI and Linux `secret-tool` paths cross-compile but have not run on their
   platforms yet.
 
-**Optional e2e key backup.** Off by default. `/e2e backup on` generates a 24-word recovery
+**Optional e2e key backup.** See §15 for the implemented format. The original plan:
+off by default, `/e2e backup on` generates a 24-word recovery
 phrase shown once, derives a key from it (PBKDF2-SHA256, 600,000 rounds, salt = account
 id), encrypts the channel-key blob with it, and stores the ciphertext on the hub as an
 opaque per-account blob (`keybackup` command). A new device with no other device online
@@ -717,7 +718,7 @@ All additive. `hello` gains `proto: 3` and a `caps` list (`dm`, `typing`, `re`, 
 | `histreq`, `histdata` | both | never | 8 |
 | `fileoffer`, `cmd filestream` | both | offer metadata only | 8 |
 | `cmd prefs get/set`, `prefs` push | both | yes (per account) | 5 |
-| `cmd keybackup get/set` | both | yes (opaque blob) | 4 |
+| `cmd keybackup get/set/delete` | both | yes (opaque blob) | 4 |
 | `cmd me`, `cmd export`, `cmd deleteaccount` | client to hub | — | 7 |
 | `invite.link` in the `/invite` reply (built in 5.0 as `res.link`) | hub to client | no | 3 |
 | `passwd.keep` (built in 5.0) | client to hub | no | 4 |
@@ -1048,6 +1049,19 @@ is reported when no online device has the missing range.
   and verify ciphertext `size` and `sha256` before streaming.
 - Still not in 5.5b: `keybackup`, the Rust client, and switching the DM default to
   `store=peers`.
+
+**5.5 key backup built (Go hub and both Go TUIs).** Differences from §4.2:
+
+- The recovery code uses 256 random bits plus a 24-bit checksum in 14 groups of four
+  Crockford base32 characters in place of 24 words. Restore uses a hidden prompt.
+- PBKDF2-SHA256 uses 600,000 iterations with a salt bound to the hub signing key,
+  account ID and name. AES-256-GCM also binds the format version and revision.
+- Updates merge channel UID and epoch entries and compare the revision before writing.
+  The hub stores up to 256 KiB of base64 ciphertext per account, counts it against
+  storage quota, and includes it in account exports. Account deletion removes it.
+  Account restore assigns a new ID and skips the original account's backup.
+- Key changes and reconnects trigger sync. The Go clients support
+  `/e2e backup on|restore|off|status`. The Rust client has no backup controls.
 
 **Phase 5.6: replies and Android (optional).**
 `re` field and its display; Tauri Android build in CI, attached to releases from 5.7 on.

@@ -13,9 +13,15 @@ import (
 
 // prompt collects one or more hidden-input answers (passwords) from the input line.
 type prompt struct {
-	labels  []string
-	answers []string
-	done    func([]string)
+	labels   []string
+	answers  []string
+	done     func([]string)
+	recovery bool
+}
+
+func hasBackupArguments(line string) bool {
+	f := fields(line)
+	return len(f) > 3 && strings.EqualFold(f[0], "/e2e") && strings.EqualFold(f[1], "backup")
 }
 
 func (c *client) ask(labels []string, done func([]string)) {
@@ -66,6 +72,10 @@ func (c *client) handleInput(line string) bool {
 		return true
 	}
 	line = c.expandPackAlias(line)
+	if hasBackupArguments(line) {
+		c.sys("Use /e2e backup restore and enter the recovery code at the hidden prompt.")
+		return true
+	}
 	if screen, ok := c.ui.(interface{ appCommand(string) bool }); ok && screen.appCommand(line) {
 		return true
 	}

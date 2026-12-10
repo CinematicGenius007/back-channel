@@ -28,7 +28,7 @@ authentication; the hub just remembers it against (account, device) so other dev
 find it later.
 
 `v` is 3 for a client that knows this document's §6.2 and sends `caps`; 2 still works
-and is what older clients send. `"caps":["dm","typing","prefs","me","relay","peers"]` lists the optional features the client
+and is what older clients send. `"caps":["dm","typing","prefs","me","relay","peers","keybackup"]` lists the optional features the client
 handles. The hub keeps each session's list and answers with its own in `ok`. A client
 uses a feature only when the hub listed it, and a hub without `caps` in `ok` has none.
 
@@ -40,10 +40,11 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 | `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
 | `relay` | `ok.addrs` and `ok.relay`, the other ways to reach this hub (§1.1). The hub lists the cap only while it uses a relay |
 | `peers` | peer-stored channels: `ok.hub_pub`, `ChanInfo.store`/`seq`, signed `msg`/`fileoffer` headers, `histreq`/`histdata`/`peerjoin`, `filehave`/`filepull`/`filenack` (§3c) |
+| `keybackup` | encrypted account key backup via `cmd keybackup`, with `ok.hub_pub` as the hub identity (§6.6) |
 
 Replies:
 ```jsonc
-← {"t":"ok","v":3,"caps":["dm","typing","prefs","me","peers"],"hub_pub":"<base64 Ed25519 pub>","user":"alice","role":"user","session":"<only after password/invite login>",
+← {"t":"ok","v":3,"caps":["dm","typing","prefs","me","peers","keybackup"],"hub_pub":"<base64 Ed25519 pub>","user":"alice","role":"user","session":"<only after password/invite login>",
    "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9,"store":"hub"},
                {"name":"design","role":"mod","expire":3600,"readonly":false,"store":"hub"},
                {"name":"incident-room","role":"mod","e2e":true,"epoch":3,"store":"peers","seq":14},
@@ -692,7 +693,7 @@ The zip holds:
 
 | entry | contents |
 |---|---|
-| `account.json` | `name`, `pass` (the PBKDF2 hash the hub stores), `role`, `created_at`, `quota_mb`, `msg_rate`, `upload_rate`, `prefs`, `memberships` (`channel`, `kind`, `role`, `joined`, `peer` and `e2e` for DMs), `dm_peers`, `exported` |
+| `account.json` | `name`, `pass` (the PBKDF2 hash the hub stores), `role`, `created_at`, `quota_mb`, `msg_rate`, `upload_rate`, `prefs`, `memberships` (`channel`, `kind`, `role`, `joined`, `peer` and `e2e` for DMs), `dm_peers`, `exported`, optional encrypted `key_backup` (§6.6) |
 | `messages.jsonl` | the account's own `msg` and `file` messages that the hub still holds (the last `-history` per channel), one per line with their `ch` and original `ts`. In an e2e channel or DM, `text` and file names are the ciphertext the hub stored |
 | `files.json` | `sha256`, `name`, `size`, `at` for each file in the zip |
 | `files/<sha256>` | the bytes of every file the account uploaded or posted |
@@ -794,6 +795,55 @@ False values and empty lists are omitted. The hub sets the sender flag when
 delivering frames and uses the sender's current account flag when replaying
 history. The sender's username stays in `from`.
 
+### 6.6 Encrypted account key backup
+
+`keybackup` acts on the authenticated account. Guests get a `res` with the request's
+`rid` and `code:"guest"`. A new account starts at revision 0 with no blob.
+
+```jsonc
+→ {"t":"cmd","rid":"kb1","name":"keybackup","args":{"op":"get"}}
+← {"t":"res","rid":"kb1","ok":true,"args":{"account_id":"7","exists":"false","rev":"0"}}
+→ {"t":"cmd","rid":"kb2","name":"keybackup","args":{"op":"set","v":"1","expected_rev":"0"},"text":"<base64 blob>"}
+← {"t":"res","rid":"kb2","ok":true,"args":{"account_id":"7","v":"1","rev":"1","updated":"1760000000000","size":"120"}}
+→ {"t":"cmd","rid":"kb3","name":"keybackup","args":{"op":"get"}}
+← {"t":"res","rid":"kb3","ok":true,"args":{"account_id":"7","exists":"true","v":"1","rev":"1","updated":"1760000000000","size":"120"},"text":"<base64 blob>"}
+→ {"t":"cmd","rid":"kb4","name":"keybackup","args":{"op":"delete"}}
+← {"t":"res","rid":"kb4","ok":true,"args":{"account_id":"7","rev":"2","deleted":"true"},"text":"e2e key backup deleted from the hub"}
+```
+
+`set` checks `expected_rev` and writes the blob at the next revision atomically. A
+stale revision returns `code:"conflict"` with the current `rev` and `exists`. Read again,
+authenticate the new blob, merge missing keys, and retry with its revision. `delete`
+increments the revision when it removes a blob, and leaves it unchanged if absent.
+Automatic sync stops if the blob has been deleted. Per account, each operation has
+its own token bucket with a burst of 20 and a refill of one token every two seconds.
+`ratelimit` replies carry the request's `rid` like other failures. The blob limit is
+256 KiB of padded standard base64, counted toward the account's storage quota.
+
+Version 1 uses the following format.
+
+- The canonical recovery code is 56 characters from
+  `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. Base32 encodes 32 random bytes followed by the
+  first three bytes of SHA-256 over `"bch-keybackup-phrase-v1\0"` and those random
+  bytes. The Go client displays groups of four, separated by hyphens.
+- The binding consists of three strings in order, each prefixed with its byte length
+  as a big-endian uint32. The strings are `ok.hub_pub` (unpadded standard base64
+  Ed25519 public key), `account_id` (decimal), and the lowercase account name.
+  The salt is SHA-256 over `"bch-keybackup-salt-v1\0"` followed by the binding.
+  PBKDF2-HMAC-SHA256 derives 32 bytes from the canonical code and salt in 600,000
+  iterations.
+- AES-256-GCM associated data is `"bch-keybackup-aad-v1\0"`, big-endian uint32
+  version, the binding, and big-endian uint64 revision. Here `\0` denotes one NUL
+  byte. The blob is padded standard base64 of the 12-byte nonce followed by the
+  ciphertext and its 16-byte tag. The plaintext is a JSON object of the shape
+  `{"v":1,"rev":1,"keys":{"channel|uid":{"1":"<32-byte key, unpadded base64>"}}}`.
+  The client matches keys by full slot and epoch and preserves keys already on
+  the device.
+
+An account export includes the opaque blob as `account.json.key_backup`, with `v`,
+`rev`, `blob`, `updated`, `account_id`, and `hub_pub`. Account restore creates a new
+account ID and skips that field. Deleting the live account removes its stored blob.
+
 ## 7. Events pushed to clients
 
 | `t` | fields | meaning |
@@ -824,7 +874,7 @@ history. The sender's username stays in `from`.
 ## 8. Error codes
 
 `auth` `banned` `nochan` `perm` `ratelimit` `toolong` `muted` `readonly` `badarg` `limit`
-`exists` `notfound` `guest`. Rule for implementers: anywhere the answer would differ based
+`exists` `notfound` `guest` `busy` `conflict`. Rule for implementers: anywhere the answer would differ based
 on secret state (does the channel exist? is that a username?), return the same code **and
 text**. `nochan` and file `404` follow this rule.
 
@@ -846,7 +896,8 @@ text**. `nochan` and file `404` follow this rule.
 - A client that does not list `relay` gets no `addrs` or `relay` in `ok` and keeps using
   the address it was given. A link's `r` is a parameter older clients ignore, so they
   join by the `a` addresses.
-- A client that does not list `peers` gets no `hub_pub` in `ok` and no `histreq`,
+- A client gets `hub_pub` in `ok` only if it lists `peers` or `keybackup`. A client
+  that does not list `peers` gets no `histreq`,
   `histdata`, or `peerjoin` frames. In a `store=peers` channel it still receives live
   `msg` frames (ignoring `seq` and `sig`) and gets no hub replay on `sub`.
 - Unknown frame types and fields must be ignored, not treated as errors.

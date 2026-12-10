@@ -41,24 +41,29 @@ import (
 
 // secretBlob is what secrets.bin holds once opened.
 type secretBlob struct {
-	Session string                       `json:"session,omitempty"`
-	Token   string                       `json:"token,omitempty"`
-	E2EPriv string                       `json:"e2e_priv,omitempty"`
-	E2EKeys map[string]map[string]string `json:"e2e_keys,omitempty"`
-	Archive string                       `json:"archive_key,omitempty"` // hex; seals the local message archive (archive.go)
+	Session       string                       `json:"session,omitempty"`
+	Token         string                       `json:"token,omitempty"`
+	E2EPriv       string                       `json:"e2e_priv,omitempty"`
+	E2EKeys       map[string]map[string]string `json:"e2e_keys,omitempty"`
+	Archive       string                       `json:"archive_key,omitempty"` // hex; seals the local message archive (archive.go)
+	KeyBackupKey  string                       `json:"key_backup_key,omitempty"`
+	KeyBackupHub  string                       `json:"key_backup_hub,omitempty"`
+	KeyBackupAcct string                       `json:"key_backup_acct,omitempty"`
+	KeyBackupRev  int64                        `json:"key_backup_rev,omitempty"`
 }
 
 func (b secretBlob) empty() bool {
-	return b.Session == "" && b.Token == "" && b.E2EPriv == "" && len(b.E2EKeys) == 0 && b.Archive == ""
+	return b.Session == "" && b.Token == "" && b.E2EPriv == "" && len(b.E2EKeys) == 0 && b.Archive == "" && b.KeyBackupKey == ""
 }
 
 func blobOf(c Config) secretBlob {
-	return secretBlob{Session: c.Session, Token: c.Token, E2EPriv: c.E2EPriv, E2EKeys: c.E2EKeys, Archive: c.ArchiveKey}
+	return secretBlob{Session: c.Session, Token: c.Token, E2EPriv: c.E2EPriv, E2EKeys: c.E2EKeys, Archive: c.ArchiveKey, KeyBackupKey: c.KeyBackupKey, KeyBackupHub: c.KeyBackupHub, KeyBackupAcct: c.KeyBackupAcct, KeyBackupRev: c.KeyBackupRev}
 }
 
 func (b secretBlob) into(c *Config) {
 	c.Session, c.Token, c.E2EPriv, c.E2EKeys = b.Session, b.Token, b.E2EPriv, b.E2EKeys
 	c.ArchiveKey = b.Archive
+	c.KeyBackupKey, c.KeyBackupHub, c.KeyBackupAcct, c.KeyBackupRev = b.KeyBackupKey, b.KeyBackupHub, b.KeyBackupAcct, b.KeyBackupRev
 }
 
 // keyStore keeps one 32-byte wrap key per data directory.

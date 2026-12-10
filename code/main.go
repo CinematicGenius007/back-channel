@@ -47,7 +47,11 @@ type Config struct {
 	E2EPub  string                       `json:"e2e_pub,omitempty"` // derived public half, cached
 	E2EKeys map[string]map[string]string `json:"-"`                 // keySlot(name, uid) -> epoch (string) -> key (base64) — secrets.bin
 
-	ArchiveKey string `json:"-"` // 32 random bytes (hex) sealing the local message archive — secrets.bin
+	ArchiveKey    string `json:"-"` // 32 random bytes (hex) sealing the local message archive — secrets.bin
+	KeyBackupKey  string `json:"-"` // derived backup key, sealed in secrets.bin
+	KeyBackupHub  string `json:"-"`
+	KeyBackupAcct string `json:"-"`
+	KeyBackupRev  int64  `json:"-"`
 
 	// Where the secret fields above are kept (secrets.go). Never the secrets themselves.
 	SecretStore string `json:"secrets,omitempty"`    // keychain | dpapi | secret-tool | file

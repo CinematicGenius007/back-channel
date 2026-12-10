@@ -124,9 +124,16 @@ type exportAccount struct {
 	MsgRate     float64            `json:"msg_rate,omitempty"`
 	UploadRate  float64            `json:"upload_rate,omitempty"`
 	Prefs       string             `json:"prefs,omitempty"`
+	KeyBackup   *exportKeyBackup   `json:"key_backup,omitempty"`
 	Memberships []exportMembership `json:"memberships"`
 	DMPeers     []string           `json:"dm_peers,omitempty"` // people a DM link connected them with
 	Exported    int64              `json:"exported"`
+}
+
+type exportKeyBackup struct {
+	KeyBackup
+	AccountID string `json:"account_id"`
+	HubPub    string `json:"hub_pub"`
 }
 
 type exportMembership struct {
@@ -250,6 +257,9 @@ type exportSnap struct {
 func (h *hub) snapshotForExport(u *User) exportSnap {
 	a := exportAccount{Version: 1, Name: u.Name, Pass: u.Pass, Role: u.Role, Bot: u.Bot, CreatedAt: u.CreatedAt,
 		QuotaMB: u.QuotaMB, MsgRate: u.MsgRate, UploadRate: u.UploadRate, Prefs: u.Prefs, Exported: nowMs()}
+	if u.KeyBackup != nil {
+		a.KeyBackup = &exportKeyBackup{*u.KeyBackup, strconv.FormatInt(u.ID, 10), encodeEdPub(h.signPub)}
+	}
 	// Messages come from every channel, left or not (delete removes them everywhere),
 	// and from DMs this account is one of the two people of.
 	cids := map[int64]bool{}
@@ -710,6 +720,7 @@ func (h *hub) cmdDeleteAccount(s *session, m Msg, args map[string]string) Msg {
 	delete(h.st.Users, uid)
 	delete(h.byName, strings.ToLower(name))
 	delete(h.used, uid)
+	u.KeyBackup = nil
 	u.Role, u.Status = "user", "disabled"
 	h.save()
 	h.compactLog() // the tombstoned text leaves the disk now, not at the next compaction

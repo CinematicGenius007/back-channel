@@ -276,6 +276,10 @@ type client struct {
 	resParts   map[string]*partBuf // replies arriving in parts, by request id
 	pushIn     partBuf             // a prefs push arriving in parts
 
+	keyBackupBusy  bool
+	keyBackupDirty bool
+	keyBackupLink  uint64 // changes on disconnect, invalidating background work
+
 	// local archive (archive_client.go); touched only from the UI goroutine except archShown
 	archs      map[string]*archStore // by hub id
 	archWarned bool
@@ -653,6 +657,7 @@ func (c *client) connectLoop() {
 		c.mu.Unlock()
 		c.cancelPeerOfferWaits()
 		if wasOnline {
+			c.events <- Msg{T: "_backup_disconnect"}
 			c.events <- Msg{T: "_status", Text: "disconnected — reconnecting"}
 		} else if !c.authWait.Load() && c.tlsCfg == nil {
 			c.events <- Msg{T: "_status", Text: "hub closed the connection before hello — if it runs with -tls/-public, use -hub tls://HOST"}
@@ -1406,9 +1411,17 @@ func (c *client) watched(name string) bool {
 
 func (c *client) handleEvent(m Msg) {
 	switch m.T {
-	case "_extension":
+	case "_extension", "_ui":
 		if m.extAction != nil {
 			m.extAction()
+		}
+	case "_backup_disconnect":
+		c.keyBackupLink++
+		c.keyBackupBusy = false
+		for rid := range c.waiting {
+			if strings.HasPrefix(rid, "kb") {
+				delete(c.waiting, rid)
+			}
 		}
 	case "_status":
 		if m.Text == "" {
@@ -1664,6 +1677,13 @@ func (c *client) handleEvent(m Msg) {
 		}
 		c.sysIn(ch, "online: "+strings.Join(names, ", "))
 	case "res", "err":
+		if strings.HasPrefix(m.RID, "kb") {
+			if cb := c.waiting[m.RID]; cb != nil {
+				delete(c.waiting, m.RID)
+				cb(m)
+			}
+			return
+		}
 		if m.T == "res" && m.Args["parts"] != "" { // a long reply in parts: deliver it whole
 			if c.resParts == nil {
 				c.resParts = map[string]*partBuf{}
@@ -1798,6 +1818,7 @@ func (c *client) onOK(m Msg) {
 		}
 	}
 	c.chans = keep
+	defer c.maybeSyncKeyBackup()
 	if len(c.chans) == 0 {
 		c.active = c.ensureChan("…")
 		c.sys("you're not in any channel yet — /join CODE with an invite, or ask an admin to /add you")

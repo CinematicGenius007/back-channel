@@ -532,6 +532,12 @@ device online in the channel with its key fingerprint; once you have compared on
 owner, mark it, and it shows as verified on this device from then on. Full design, the key
 exchange, and what this does and doesn't protect against: **ENCRYPTION.md**.
 
+In either Go TUI, `/e2e backup on` enables encrypted key backup for your account and
+shows a recovery code once. Save it, then sign in on a new device and run
+`/e2e backup restore` to enter it at a hidden prompt. Restore works with your other
+devices offline. Use `/e2e backup status` to check it or `/e2e backup off` to delete it.
+Without the recovery code nothing is recoverable from the backup.
+
 ### Peer-stored channels
 
 ```

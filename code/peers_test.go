@@ -1105,11 +1105,12 @@ func (f *fakeClassicUI) setStatus(s string) {
 		f.onStatus(s)
 	}
 }
-func (f *fakeClassicUI) setTyping(string)       {}
-func (f *fakeClassicUI) applyLook(string, bool) {}
-func (f *fakeClassicUI) setPrompt(string)       {}
-func (f *fakeClassicUI) resetInput()            {}
-func (f *fakeClassicUI) insertDraft(string)     {}
-func (f *fakeClassicUI) bell()                  {}
-func (f *fakeClassicUI) secret(bool)            {}
-func (f *fakeClassicUI) flush()                 {}
+func (f *fakeClassicUI) setTyping(string)             {}
+func (f *fakeClassicUI) applyLook(string, bool)       {}
+func (f *fakeClassicUI) setPrompt(string)             {}
+func (f *fakeClassicUI) resetInput()                  {}
+func (f *fakeClassicUI) insertDraft(string)           {}
+func (f *fakeClassicUI) bell()                        {}
+func (f *fakeClassicUI) secret(bool)                  {}
+func (f *fakeClassicUI) showRecoveryCode(code string) { f.print(code) }
+func (f *fakeClassicUI) flush()                       {}
