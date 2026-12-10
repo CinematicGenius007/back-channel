@@ -14,7 +14,7 @@ var catalog = []cmdInfo{
 	{"channels", "", "list your channels", "channels"},
 	{"c", "NAME", "switch to a channel", "channels"},
 	{"join", "INVITE-CODE", "join a channel with an invite code", "channels"},
-	{"create", "NAME [topic] [e2e=on] [expire=2h]", "create a channel", "channels"},
+	{"create", "NAME [topic] [e2e=on] [store=peers] [expire=2h]", "create a channel", "channels"},
 	{"dm", "NAME | link | LINK", "direct messages: someone you share a channel with, or by one-time link", "channels"},
 	{"leave", "", "leave the current channel", "channels"},
 	{"who", "", "who is online here", "channels"},
@@ -54,7 +54,7 @@ var catalog = []cmdInfo{
 	{"role", "NAME readonly|member|mod|admin", "change someone's role here", "moderation"},
 	{"del", "#id", "delete a message", "moderation"},
 	{"purge", "NAME | last N | before #id", "delete many messages (owner)", "moderation"},
-	{"settings", "expire=… readonly=on|off max_file_mb=N", "channel settings", "moderation"},
+	{"settings", "expire=… readonly=on|off store=hub|peers [purge=on] max_file_mb=N", "channel settings", "moderation"},
 	{"transfer", "NAME", "hand the channel to someone else (owner)", "moderation"},
 
 	{"admin", "users|useradd|ban|unban|mod|audit|stats|set|prune|restore", "server administration", "server"},

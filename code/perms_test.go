@@ -26,6 +26,7 @@ func TestPermissionMatrix(t *testing.T) {
 		actPurge:     {false, false, false, false, true, true, true},
 		actDelete:    {false, false, false, false, true, true, true},
 		actTransfer:  {false, false, false, false, true, true, true},
+		actStore:     {false, false, false, false, true, true, true},
 	}
 	for a, row := range table {
 		for i, r := range ranks {
@@ -134,7 +135,7 @@ func TestDMRanks(t *testing.T) {
 	// a DM member can read, send and delete their own messages, and nothing else
 	allowed := map[act]bool{actRead: true, actMembers: true, actSend: true, actDelOwn: true}
 	for _, a := range []act{actRead, actMembers, actSend, actDelOwn, actTopic, actInvite, actAdd, actKick, actBan,
-		actMute, actDelAny, actRevokeAny, actRole, actSettings, actE2ERotate, actPurge, actDelete, actTransfer} {
+		actMute, actDelAny, actRevokeAny, actRole, actSettings, actE2ERotate, actPurge, actDelete, actTransfer, actStore} {
 		if got := can(h.rankIn(ann, dm), a); got != allowed[a] {
 			t.Errorf("dm member can(act %d) = %v, want %v", a, got, allowed[a])
 		}
@@ -329,5 +330,28 @@ func TestExtensionPolicyPermissions(t *testing.T) {
 			canEditHubSettings(u, map[string]string{"ext_policy": "none", "typing": "off"}) != row.other {
 			t.Errorf("wrong setting permissions for %s", row.role)
 		}
+	}
+}
+
+func TestPeerStorePermissions(t *testing.T) {
+	// Hub-wide store=peers is server-owner only (through canEditHubSettings).
+	for _, row := range []struct {
+		role string
+		want bool
+	}{
+		{"guest", false}, {"user", false}, {"admin", false}, {"owner", true},
+	} {
+		if got := canEditHubSettings(&User{Role: row.role}, map[string]string{"store": storePeers}); got != row.want {
+			t.Errorf("canEditHubSettings(%s, store=peers) = %v, want %v", row.role, got, row.want)
+		}
+	}
+	// Channel store policy: hub allows both when Settings.Store is empty/"hub", only peers when Settings.Store == "peers".
+	defaultSet := &Settings{}
+	peersSet := &Settings{Store: storePeers}
+	if !canUseChannelStore(storeHub, defaultSet) || !canUseChannelStore(storePeers, defaultSet) || canUseChannelStore("bogus", defaultSet) {
+		t.Error("default hub store policy wrong")
+	}
+	if canUseChannelStore(storeHub, peersSet) || !canUseChannelStore(storePeers, peersSet) || canUseChannelStore("bogus", peersSet) {
+		t.Error("peers-only hub store policy wrong")
 	}
 }

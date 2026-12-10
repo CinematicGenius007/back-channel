@@ -113,9 +113,13 @@ func (c *client) archiveMsg(ch *chanState, m Msg, text, name string) {
 	if cut, _ := keepCutoff(c.archKeep(ch.name), time.Now()); m.TS < cut {
 		return // replayed history older than this channel's retention
 	}
-	rec := Msg{T: m.T, Ch: ch.name, ID: m.ID, TS: m.TS, From: m.From, Device: m.Device}
+	rec := Msg{T: m.T, Ch: ch.name, ID: m.ID, Seq: m.Seq, TS: m.TS, From: m.From, Device: m.Device, Bot: m.Bot, Sig: m.Sig}
 	if m.T == "msg" {
 		rec.Text = text
+		if ch.isPeers() && ch.e2e && m.Sig != "" {
+			rec.Epoch = m.Epoch
+			rec.WireText = m.Text
+		}
 	} else {
 		rec.Name, rec.Size, rec.FID, rec.Sha, rec.Epoch = name, m.Size, m.FID, m.Sha, m.Epoch
 	}
@@ -128,7 +132,8 @@ func (c *client) archiveMsg(ch *chanState, m Msg, text, name string) {
 	ch.archLast = max(ch.archLast, m.ID)
 }
 
-// archTomb records deletions the hub announced.
+// archTomb records deletions the hub announced. In peer-stored channels, sweep right
+// away so deleted copies leave disk immediately and are never served to another peer.
 func (c *client) archTomb(ch *chanState, ids []int64) {
 	if ch == nil || c.legacy || len(ids) == 0 {
 		return
@@ -136,6 +141,12 @@ func (c *client) archTomb(ch *chanState, ids []int64) {
 	if s := c.archive(); s != nil {
 		if err := s.tombstone(ch.name, ids); err != nil {
 			c.archFail(err)
+			return
+		}
+		if ch.isPeers() {
+			if err := s.sweep(ch.name, c.archKeep(ch.name), time.Now()); err != nil {
+				c.archFail(err)
+			}
 		}
 	}
 }
@@ -311,6 +322,17 @@ func (c *client) loadArchived(ch *chanState) {
 	ch.archLoaded = true
 	ch.archLast = max(ch.archLast, s.lastID(ch.name))
 	cut, _ := keepCutoff(c.archKeep(ch.name), time.Now())
+	if ch.isPeers() {
+		if seqs := s.peerSeqs(ch.name, cut); len(seqs) > 0 {
+			if ch.peerHaveSeq == nil {
+				ch.peerHaveSeq = map[int64]bool{}
+			}
+			for seq := range seqs {
+				ch.peerHaveSeq[seq] = true
+			}
+			ch.peerAdvanceContig()
+		}
+	}
 	msgs, more, err := s.recent(ch.name, archLoad, 0, cut)
 	if err != nil {
 		c.sysIn(ch, "archive: "+err.Error())
@@ -372,7 +394,7 @@ func (c *client) showArchived(ch *chanState, msgs []Msg) int {
 			mention := me != "" && !strings.EqualFold(m.From, me) && strings.Contains(strings.ToLower(m.Text), "@"+strings.ToLower(me))
 			text = fmtMsg(m, mention)
 		}
-		ls = append(ls, line{id: m.ID, ts: m.TS, text: text})
+		ls = append(ls, line{id: m.ID, seq: m.Seq, ts: m.TS, text: text})
 	}
 	if len(ls) == 0 {
 		return 0

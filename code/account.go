@@ -672,7 +672,7 @@ func (h *hub) cmdDeleteAccount(s *session, m Msg, args map[string]string) Msg {
 	// 6. tombstone their messages in every channel left, and tell each channel
 	tomb := 0
 	for _, ch := range h.st.Channels {
-		var ids []int64
+		var ids, seqs []int64
 		for _, x := range h.msgs[ch.ID] {
 			if x.From == name && (x.T == "msg" || x.T == "file") {
 				ids = append(ids, x.ID)
@@ -681,8 +681,19 @@ func (h *hub) cmdDeleteAccount(s *session, m Msg, args map[string]string) Msg {
 		for _, id := range ids {
 			h.tombstone(ch, id, name) // drops a file reference; the last one frees the bytes
 		}
+		var peerDels []PeerDel
+		for _, pm := range ch.PeerMeta {
+			if pm.From == name {
+				peerDels = append(peerDels, PeerDel{ID: pm.ID, Seq: pm.Seq})
+			}
+		}
+		for _, d := range peerDels {
+			h.peerMarkDeleted(ch, d.ID, d.Seq)
+			ids = append(ids, d.ID)
+			seqs = append(seqs, d.Seq)
+		}
 		if len(ids) > 0 {
-			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, By: name})
+			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, Seqs: seqs, By: name})
 			tomb += len(ids)
 		}
 	}
@@ -1040,7 +1051,7 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 				role = "member"
 			}
 		}
-		ch.Members[nu.ID] = &Membership{Role: role, JoinedAt: joined, InvitedBy: actor.ID}
+		ch.Members[nu.ID] = &Membership{Role: role, JoinedAt: joined, JoinedSeq: ch.Seq, InvitedBy: actor.ID}
 		target[em.Channel] = ch
 		done = append(done, "#"+ch.Name+" "+role)
 		if role != em.Role {
@@ -1063,7 +1074,7 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 	maxEpoch := map[int64]int{}
 	for _, x := range msgs {
 		ch := target[x.Ch]
-		if ch == nil {
+		if ch == nil || ch.isPeers() {
 			nskip++
 			continue
 		}
@@ -1133,7 +1144,11 @@ func (h *hub) restoreZip(path string, actor *User, budget int64) (int, []string)
 // appendRestored adds a message to a channel's log with a new id and the time it was
 // first sent. Not fanned out: subscribers get it with their next replay. Caller holds h.mu.
 func (h *hub) appendRestored(ch *Channel, m Msg) {
+	if ch.isPeers() {
+		return // never write message bodies of a peer-stored channel to hub disk
+	}
 	h.nextID++
+	h.st.NextMsg = h.nextID
 	m.ID, m.Ch, m.CID = h.nextID, ch.Name, ch.ID
 	ms := append(h.msgs[ch.ID], m)
 	if len(ms) > h.keep+h.keep/4 {

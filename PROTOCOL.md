@@ -28,7 +28,7 @@ authentication; the hub just remembers it against (account, device) so other dev
 find it later.
 
 `v` is 3 for a client that knows this document's §6.2 and sends `caps`; 2 still works
-and is what older clients send. `"caps":["dm","typing","prefs","me","relay"]` lists the optional features the client
+and is what older clients send. `"caps":["dm","typing","prefs","me","relay","peers"]` lists the optional features the client
 handles. The hub keeps each session's list and answers with its own in `ok`. A client
 uses a feature only when the hub listed it, and a hub without `caps` in `ok` has none.
 
@@ -39,14 +39,15 @@ uses a feature only when the hub listed it, and a hub without `caps` in `ok` has
 | `prefs` | profile sync: `cmd prefs` and the `prefs` push (§6.3). The hub pushes only to sessions that listed this cap |
 | `me` | your data: `cmd me`, `cmd export`, `cmd deleteaccount`, `GET /export/TOKEN` and `POST /restore` (§6.4) |
 | `relay` | `ok.addrs` and `ok.relay`, the other ways to reach this hub (§1.1). The hub lists the cap only while it uses a relay |
+| `peers` | peer-stored message channels: `ok.hub_pub`, `ChanInfo.store`/`seq`, signed `msg` headers, `histreq`/`histdata`/`peerjoin` (§3c) |
 
 Replies:
 ```jsonc
-← {"t":"ok","v":3,"caps":["dm","typing","prefs","me"],"user":"alice","role":"user","session":"<only after password/invite login>",
-   "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9},
-               {"name":"design","role":"mod","expire":3600,"readonly":false},
-               {"name":"incident-room","role":"mod","e2e":true,"epoch":3},
-               {"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1}],
+← {"t":"ok","v":3,"caps":["dm","typing","prefs","me","peers"],"hub_pub":"<base64 Ed25519 pub>","user":"alice","role":"user","session":"<only after password/invite login>",
+   "channels":[{"name":"general","role":"member","unread":12,"last":1301,"topic":"…","members":9,"store":"hub"},
+               {"name":"design","role":"mod","expire":3600,"readonly":false,"store":"hub"},
+               {"name":"incident-room","role":"mod","e2e":true,"epoch":3,"store":"peers","seq":14},
+               {"name":"@alice+bob","role":"member","kind":"dm","e2e":true,"epoch":1,"store":"hub"}],
    "limits":{"max_msg":65536,"max_file":2147483648,"quota_left":5368709120},"text":"backchannel hub 2.1.0"}
 ← {"t":"err","code":"auth","text":"bad username or password"}
 ← {"t":"err","code":"banned","text":"you are banned from this hub: spam"}
@@ -161,6 +162,12 @@ After `ok` you are subscribed to nothing. Subscribe to what you want to see:
   Do not try to distinguish them; the hub is built so you can't.
 - Presence: the first session of a user subscribing to a channel triggers
   `{"t":"join","ch":…,"from":"bob"}` to the channel; the last one leaving triggers `part`.
+- In a peer-stored channel (`store:"peers"`, §3c), `sub` replays no peer-stored message
+  bodies. To sessions that listed `peers`, the hub sends `purged` (with `ids`, `seqs`,
+  `hist:true`) for known deletions, then `synced` carrying `seq` (the channel's current
+  sequence number) and `after` (the lowest `after` floor the caller may request, omitted
+  when 0), and pushes `{"t":"peerjoin","ch":…}` to other subscribed `peers`-capable
+  sessions so devices with missing ranges can retry catch-up.
 - `→ {"t":"who","ch":"design"}` `← {"t":"who","ch":"design","users":["alice","bob"]}`
 
 ## 3. Messages
@@ -250,6 +257,103 @@ Hub policy: with `typing=off` the hub still lists the `typing` cap, and adds
 get `{"t":"policy","typing_off":true}`; `typing_off` is absent when it is on again. bch
 then sends nothing and `/typing` says the hub has indicators off.
 
+## 3c. Peer storage: signed headers, histreq / histdata
+
+A channel with `store:"peers"` (`ChanInfo.store`) relays messages live without ever
+writing message bodies to hub disk (`messages.jsonl`, `state.json`, `audit.jsonl`, or any
+other file). Devices keep history in their local archive (§10) — or in memory when
+archiving is off — and replay missed ranges to each other on demand.
+
+**Mode and switching.**
+- `/create NAME store=peers` creates a peer-stored channel. Hub-wide `/admin set store
+  peers` (or `bch serve -store peers`) makes `peers` the only choice for new channels and
+  refuses `store=hub` on `/create` and `/settings`.
+- `/settings store=peers` (channel owner or server admin) switches an existing channel
+  going forward; any older hub-stored messages remain until explicitly removed with
+  `/settings store=peers purge=on` (never automatic). `/settings store=hub` switches back
+  going forward when hub policy permits.
+- The default channel cannot be `store=peers` while `guest_access` is on (and
+  `guest_access` cannot be turned on while the default channel is `store=peers`), so v1
+  guests keep working unchanged.
+- File uploads (`PUT /up`, §5) to a `store=peers` channel are refused with HTTP 400 until
+  peer file streaming lands; nothing is written to `files/`.
+
+**Hub signing key (`ok.hub_pub`).** The hub generates an Ed25519 key pair once and stores
+the private key in `<hub dir>/sign.key` (PKCS#8 PEM, mode `0600`). Sessions that listed
+the `peers` cap receive `"hub_pub":"<base64 raw std, 32 bytes>"` in `ok`. Clients pin
+`hub_pub` per hub (`hub_sign_pubs` in `config.json`, keyed by the hub id from §10): over
+TLS it is learned inside the pinned TLS connection; over plaintext it is trust-on-first-use.
+A changed `hub_pub` is refused loudly until the user explicitly resets it (`bch -hub-key
+reset` or `bch -hub-key <base64>`).
+
+**Signed message headers.** Every live `msg` relayed in a `store=peers` channel carries a
+consecutive per-channel sequence number `seq` (starting at 1) and an Ed25519 signature
+`sig` (base64 standard encoding without padding, 64 raw bytes):
+```jsonc
+← {"t":"msg","ch":"priv","id":42,"seq":7,"ts":1700000001234,"from":"ann","text":"…","sig":"<base64>"}
+```
+The signed input is a fixed-order, length-prefixed, big-endian byte sequence with domain
+separation:
+
+| offset / order | encoding | field |
+|---|---|---|
+| 1 | 15 raw bytes: `bch-msg-sig-v1\x00` (`6263682d6d73672d7369672d763100`) | domain separation |
+| 2 | `u32be(len)` \|\| UTF-8 bytes | channel `uid` (`ChanInfo.uid`) |
+| 3 | `u64be` | `seq` (must be > 0) |
+| 4 | `u64be` | `id` (must be > 0) |
+| 5 | `u64be` | `ts` (unix ms UTC, must be > 0) |
+| 6 | `u32be(len)` \|\| UTF-8 bytes | `t` (message kind, e.g. `"msg"`) |
+| 7 | `u32be(len)` \|\| UTF-8 bytes | `from` (sender username) |
+| 8 | 1 byte (`0x01` if `bot:true`, else `0x00`) | `bot` flag |
+| 9 | `u32be` | `epoch` (e2e key epoch; `0` if not e2e) |
+| 10 | 32 raw bytes | `SHA-256(UTF-8 bytes of text as relayed)` (ciphertext for e2e) |
+
+Reference test vectors (seed, public key, exact hex payload, signature):
+`code/testdata/peers-sig-vectors.json`.
+
+**Catch-up: `histreq`, `histdata`, `peerjoin`.** All three are relayed live and never
+persisted or replayed by the hub.
+```jsonc
+→ {"t":"histreq","ch":"priv","rid":"h1","after":5,"before":13}   // before is optional (0 = latest)
+← {"t":"histreq","ch":"priv","rid":"h1","after":5,"before":13,"from_user":"ann","from_dev":"linux"}
+→ {"t":"histdata","ch":"priv","rid":"h1","to_user":"ann","to_device":"linux","msgs":[{…}]}
+← {"t":"histdata","ch":"priv","rid":"h1","after":5,"before":13,"msgs":[{…}]}
+← {"t":"histdata","ch":"priv","rid":"h1","after":5,"before":13,"done":true}  // no online peer had the range
+← {"t":"peerjoin","ch":"priv"}                                                // another peers-capable device subscribed
+```
+- **Hub coordination.** For each `(session, channel)` request, the hub asks one other
+  currently subscribed `peers`-capable member at a time (rotated across requests so one
+  peer does not carry all load). A peer answers with up to 50 messages and 48 KiB JSON
+  (or one single message up to `max_msg + 4 KiB`), or an empty `msgs` array when it holds
+  nothing in `(after, before)`. If a peer returns empty, disconnects, or does not reply
+  within 4 s, the hub advances to the next online peer; when none remain, it sends
+  `histdata` with `done:true` and empty `msgs`.
+- **No unsolicited pushes, no oracle.** Non-members, non-peers channels, and clients
+  without the `peers` cap get a silent no-op on both `histreq` and `histdata`. A
+  `histdata` frame is forwarded only to the single `(user, device)` whose outstanding
+  request is currently assigned to the sender; any other `histdata` is dropped silently.
+  `histreq` is rate-limited per user with the hub's `msg_rate` / `msg_burst`. A request
+  over the limit is not dropped: the hub keeps the newest one per session and channel and
+  forwards it when the limit allows. A batch in which no entry carries a valid hub
+  signature counts as empty, and the hub asks the next peer.
+- **Replay window.** When a member joins a channel at `seq = J`, the hub clamps their
+  `histreq.after` to at least `max(peer_del_base, J - 400)` (matching hub-storage
+  `replayCap = 400`). The hub sends that floor in `synced.after`.
+- **Verification, ordering, gaps.** The receiver verifies `sig` (and `uid`, `seq`,
+  `SHA-256(text)`, expiry, and deletion lists) on every replayed message before showing or
+  archiving it. Tampered entries are dropped and reported once; duplicates are dropped by
+  `id`; messages are ordered by `seq`. When no online device holds a missing range, the
+  client reports `"N messages are not on any online device"` and retries automatically on
+  `peerjoin` / `join` (no client timer).
+- **Deletions and expiry.** The hub retains no bodies, only bounded per-channel metadata
+  in `state.json`: up to 2,000 recent headers `(id, seq, from, ts)` for `/del`, `/purge`
+  and `expire`, plus up to 2,000 deleted `(id, seq)` pairs and a `peer_del_base` watermark
+  (when deletions exceed 2,000 or messages expire, `peer_del_base` advances so evicted
+  entries can never be resurrected or treated as gaps). `deleted`, `purged`, and `expired`
+  carry `seq` / `seqs` alongside `id` / `ids`. The hub strips deleted and expired entries
+  from relayed `histdata`, and peers drop them from memory, rewrite them out of their
+  local `.bcha` files on deletion, and reject expired messages on receipt.
+
 ## 4. Clipboard sync
 
 ```jsonc
@@ -270,6 +374,8 @@ curl -T spec.pdf -H "Authorization: Bearer $S" -H "Expect: 100-continue" \
 #
 # into an end-to-end channel: name and body are ciphertext the client sealed itself, and
 # &epoch=N says which key. The sealed name is base64 with every '/' written as '_'. The hub does not know or care; it is one more query parameter.
+#
+# into a store=peers channel: refused with HTTP 400 until peer file streaming lands (§3c).
 
 # download (you must be a member of a channel containing a message that references the file)
 curl -H "Authorization: Bearer $S" http://hub:7778/f/a3b1acb38b0c3398 -o spec.pdf
@@ -329,7 +435,7 @@ Every moderation/administration action is one frame type:
 | name | scope | args | minimum role |
 |---|---|---|---|
 | `channels` | server | – | any |
-| `create` | server | `name`, `topic`?, `readonly`=on?, `expire`?, `e2e`=on? | server admin, or user if `allow_user_channels` |
+| `create` | server | `name`, `topic`?, `readonly`=on?, `expire`?, `e2e`=on?, `store`=hub\|peers? (§3c) | server admin, or user if `allow_user_channels` |
 | `delete` | channel | `confirm`=channel name | ch owner |
 | `topic` | channel | `text` | mod |
 | `invite` | channel | `uses` (n / inf), `hours` (0 = never), `role`, `signup`=off? (reply carries `link`, §6.1) | mod |
@@ -345,7 +451,7 @@ Every moderation/administration action is one frame type:
 | `transfer` | channel | `user` | ch owner |
 | `del` | channel | `id` | own message; mod for others |
 | `purge` | channel | `user` \| `last` \| `before` | ch owner |
-| `settings` | channel | `expire`, `readonly`, `max_file_mb`, `msg_rate` (none → show) | ch admin |
+| `settings` | channel | `expire`, `readonly`, `max_file_mb`, `msg_rate`, `store`=hub\|peers, `purge`=on? (none → show) | ch admin (`store` and `purge`: ch owner) |
 | `e2erotate` | channel | – (e2e channels only; bumps the epoch) | ch mod; either member in a DM |
 | `e2epeers` | channel | – (e2e channels only; returns `peers`: online members' devices + public keys) | readonly |
 | `dm` | server | `name` or `link`, `e2e`=off? (§6.2) | any account |
@@ -621,15 +727,15 @@ history. The sender's username stays in `from`.
 | `t` | fields | meaning |
 |---|---|---|
 | `msg`, `file` | see §3, §5 | new content (`hist:true` when replayed) |
-| `deleted` | `ch`, `id`, `by` | one message tombstoned |
-| `purged` | `ch`, `ids`, `by` | bulk delete |
-| `expired` | `ch`, `ids` | self-destruct sweep removed these |
+| `deleted` | `ch`, `id`, `seq`?, `by` | one message tombstoned (`seq` present on peer-stored channels) |
+| `purged` | `ch`, `ids`, `seqs`?, `by`? | bulk delete (`seqs` present on peer-stored channels) |
+| `expired` | `ch`, `ids`, `seqs`? | self-destruct sweep removed these |
 | `join`, `part` | `ch`, `from` | presence |
 | `kicked`, `banned` | `ch`, `from` (target), `by`, `text` (reason), `until` | sent to the room and to the target |
 | `muted` | `ch`, `from`, `by`, `until` (0 = unmuted), `text` | |
 | `role` | `ch`, `from`, `role`, `by` | role change |
 | `topic` | `ch`, `from`, `text` | |
-| `settings` | `ch`, `by`, `channels[0]` (`topic`, `readonly`, `expire`) | channel settings changed |
+| `settings` | `ch`, `by`, `channels[0]` (`topic`, `readonly`, `expire`, `store`) | channel settings changed |
 | `invited` | `ch`, `by`?, `channels[0]` | you were added to a channel, or created or joined one on another of your devices, or someone opened a DM with you (§6.2) — `sub` to it. `by` is absent when it was your own device |
 | `removed` | `ch`, `text`, `by`? | channel deleted, or you left from another device |
 | `read` | `ch`, `id` | your other device read up to here |
@@ -639,6 +745,7 @@ history. The sender's username stays in `from`.
 | `err` with `code:"auth"`/`"banned"` (no `rid`) | | session revoked / banned mid-connection; the hub closes the socket |
 | `pong` | | reply to `{"t":"ping"}` |
 | `keyreq`, `keyshare` | see §3a | end-to-end key exchange; relayed live, never persisted |
+| `histreq`, `histdata`, `peerjoin` | see §3c | peer-storage catch-up; relayed live only to `peers`-capable members, never persisted |
 | `typing` | `ch`, `from` | `from` is composing a message in `ch` (§3b); only to sessions with the `typing` cap, never persisted |
 | `prefs` | `text`, `args`? (`part`, `parts`) | another device of yours changed the account profile (§6.3); only to sessions with the `prefs` cap |
 
@@ -667,6 +774,9 @@ text**. `nochan` and file `404` follow this rule.
 - A client that does not list `relay` gets no `addrs` or `relay` in `ok` and keeps using
   the address it was given. A link's `r` is a parameter older clients ignore, so they
   join by the `a` addresses.
+- A client that does not list `peers` gets no `hub_pub` in `ok` and no `histreq`,
+  `histdata`, or `peerjoin` frames. In a `store=peers` channel it still receives live
+  `msg` frames (ignoring `seq` and `sig`) and gets no hub replay on `sub`.
 - Unknown frame types and fields must be ignored, not treated as errors.
 
 ## 10. Appendix: local archive format
@@ -689,9 +799,12 @@ it.
   where `n` is the length of nonce plus ciphertext. AES-256-GCM, with associated data =
   the lowercased channel name followed by the record's byte offset in the file as a `u64`
   big-endian.
-- **Plaintext.** One frame as JSON: `t`, `ch`, `id`, `ts`, `from`, `device`, then `text`
-  for a `msg`, or `name`, `size`, `fid`, `sha256`, `epoch` for a `file`. E2E content is
-  stored decrypted; a `msg` has no `epoch`. A record in `deleted.bcha` is
+- **Plaintext.** One frame as JSON: `t`, `ch`, `id`, `ts`, `from`, `device`, `bot`?,
+  `seq`?, `sig`?, then `text` for a `msg`, or `name`, `size`, `fid`, `sha256`, `epoch` for
+  a `file`. E2E content is stored decrypted; a hub-stored `msg` has no `epoch`, while a
+  peer-stored e2e `msg` also keeps `epoch` and `wire_text` (the hub-signed ciphertext) so
+  the device can serve `histreq` without losing local plaintext search/export (`wire_text`
+  is stripped from exports and never sent on the wire). A record in `deleted.bcha` is
   `{"t":"deleted","ids":[…]}`.
 - **Key.** 32 random bytes, `archive_key` (hex) in the sealed `secrets.bin`.
 - **`index.json`.** `name`, `kind`, `e2e`, `uid` (the channel the records belong to),

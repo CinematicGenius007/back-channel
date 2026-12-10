@@ -81,6 +81,9 @@ func (a *app) sections() []section {
 		if ch.e2e {
 			flags = append(flags, "e2e")
 		}
+		if ch.isPeers() {
+			flags = append(flags, "peers")
+		}
 		if ch.expire > 0 {
 			flags = append(flags, "expires "+fmtExpire(ch.expire))
 		}
@@ -93,7 +96,7 @@ func (a *app) sections() []section {
 		chs.info = append(chs.info, [2]string{"none yet", "join one with an invite code, or create one"})
 	}
 	chs.actions = []action{
-		{label: "New channel…", desc: "/create — name, topic, e2e, self-destruct", form: newChannelForm},
+		{label: "New channel…", desc: "/create — name, topic, e2e, storage, self-destruct", form: newChannelForm},
 		{label: "Join with an invite code…", desc: "/join CODE", form: joinForm},
 		{label: "Direct messages with…", desc: "/dm NAME — someone you share a channel with", form: nameForm("Direct messages with", "/dm")},
 		{label: "Make a one-time DM link", desc: "/dm link — for someone you share no channel with", cmd: "/dm link"},
@@ -483,11 +486,12 @@ func cmdJoin(parts ...string) string {
 }
 
 func newChannelForm() *form {
-	return &form{title: "NEW CHANNEL", note: "Encryption can only be chosen now; it can't be turned on later.",
+	return &form{title: "NEW CHANNEL", note: "Encryption can only be chosen now; peer storage keeps messages on member devices, not the hub.",
 		fields: []*field{
 			text("name", "lowercase letters, digits, - and _", true),
 			text("topic", "optional", false),
 			choice("encryption", "off", "on"),
+			choice("storage", "hub", "peers"),
 			choice("self-destruct", "off", "10m", "2h", "24h", "7d"),
 			choice("read-only", "off", "on"),
 		},
@@ -496,10 +500,13 @@ func newChannelForm() *form {
 			if v[2] == "on" {
 				cmd += " e2e=on"
 			}
-			if v[3] != "off" {
-				cmd += " expire=" + v[3]
+			if v[3] == "peers" {
+				cmd += " store=peers"
 			}
-			if v[4] == "on" {
+			if v[4] != "off" {
+				cmd += " expire=" + v[4]
+			}
+			if v[5] == "on" {
 				cmd += " readonly=on"
 			}
 			return cmd
@@ -517,10 +524,12 @@ func topicForm() *form {
 }
 
 func settingsForm() *form {
-	return &form{title: "CHANNEL SETTINGS", note: "Needs admin or owner in this channel.",
+	return &form{title: "CHANNEL SETTINGS", note: "Needs admin or owner in this channel (changing storage or purging needs owner).",
 		fields: []*field{
 			choice("self-destruct", "keep", "off", "10m", "2h", "24h", "7d"),
 			choice("read-only", "keep", "off", "on"),
+			choice("storage", "keep", "hub", "peers"),
+			choice("purge hub copy", "no", "yes"),
 			text("max file MB", "empty keeps the current limit", false),
 		},
 		build: func(v []string) string {
@@ -531,8 +540,14 @@ func settingsForm() *form {
 			if v[1] != "keep" {
 				cmd += " readonly=" + v[1]
 			}
-			if v[2] != "" {
-				cmd += " max_file_mb=" + v[2]
+			if v[2] != "keep" {
+				cmd += " store=" + v[2]
+			}
+			if v[2] == "peers" && v[3] == "yes" {
+				cmd += " purge=on"
+			}
+			if v[4] != "" {
+				cmd += " max_file_mb=" + v[4]
 			}
 			return cmd
 		}}

@@ -53,6 +53,7 @@ const (
 	actDelete               // delete the channel
 	actTransfer             // hand ownership to someone else
 	actE2ERotate            // force a new channel key (e2e channels only)
+	actStore                // switch channel storage mode (hub <-> peers)
 )
 
 // need is the minimum channel rank per action.
@@ -63,7 +64,7 @@ var need = map[act]int{
 	actRevokeAny: rankAdmin, actRole: rankAdmin, actSettings: rankAdmin,
 	// mod, like kick and ban: whoever can remove someone can also change the key
 	actE2ERotate: rankMod,
-	actPurge:     rankOwner, actDelete: rankOwner, actTransfer: rankOwner,
+	actPurge:     rankOwner, actDelete: rankOwner, actTransfer: rankOwner, actStore: rankOwner,
 }
 
 // can says whether a channel rank may perform an action.
@@ -173,6 +174,15 @@ func (h *hub) canDM(a, b *User) bool {
 func canCreateChannel(u *User, s *Settings) bool {
 	r := srvRank(u)
 	return canGrantChannelRole(u, "owner") && (r >= srvAdmin || (r == srvUser && s.AllowUserChannels))
+}
+
+// canUseChannelStore says whether a channel may use store ("hub" or "peers") under the
+// hub's policy: when hub-wide store=peers is set, peers is the only allowed choice.
+func canUseChannelStore(store string, s *Settings) bool {
+	if store != storeHub && store != storePeers {
+		return false
+	}
+	return s == nil || s.Store != storePeers || store == storePeers
 }
 
 func canUseDM(u *User) bool { return u != nil && !u.Bot && srvRank(u) != srvGuest }

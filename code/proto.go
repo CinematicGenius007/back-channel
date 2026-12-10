@@ -29,17 +29,27 @@ type Msg struct {
 	CID int64  `json:"cid,omitempty"` // channel id (hub log only; clients ignore)
 
 	// messages / files
-	ID   int64   `json:"id,omitempty"`   // hub-assigned, monotonic across all channels
-	TS   int64   `json:"ts,omitempty"`   // unix millis, UTC
-	From string  `json:"from,omitempty"` // sender (username, guest nick, or device for clip)
-	By   string  `json:"by,omitempty"`   // moderator who did it (deleted/kicked/banned/...)
-	Text string  `json:"text,omitempty"` // body, reason, or status text
-	Name string  `json:"name,omitempty"` // file name; cmd name; v1 hello nick
-	Size int64   `json:"size,omitempty"`
-	FID  string  `json:"fid,omitempty"`
-	Sha  string  `json:"sha256,omitempty"`
-	Hist bool    `json:"hist,omitempty"` // replayed from history
-	IDs  []int64 `json:"ids,omitempty"`  // purged: message ids removed
+	ID       int64   `json:"id,omitempty"`        // hub-assigned, monotonic across all channels
+	Seq      int64   `json:"seq,omitempty"`       // peers: per-channel consecutive sequence number (msg, deleted, synced)
+	TS       int64   `json:"ts,omitempty"`        // unix millis, UTC
+	From     string  `json:"from,omitempty"`      // sender (username, guest nick, or device for clip)
+	By       string  `json:"by,omitempty"`        // moderator who did it (deleted/kicked/banned/...)
+	Text     string  `json:"text,omitempty"`      // body, reason, or status text
+	WireText string  `json:"wire_text,omitempty"` // local archive only: original ciphertext for e2e peers replay; never sent on wire
+	Name     string  `json:"name,omitempty"`      // file name; cmd name; v1 hello nick
+	Size     int64   `json:"size,omitempty"`
+	FID      string  `json:"fid,omitempty"`
+	Sha      string  `json:"sha256,omitempty"`
+	Hist     bool    `json:"hist,omitempty"` // replayed from history
+	IDs      []int64 `json:"ids,omitempty"`  // purged/expired: message ids removed
+	Seqs     []int64 `json:"seqs,omitempty"` // purged/expired (peers): sequence numbers removed
+	Sig      string  `json:"sig,omitempty"`  // peers: hub Ed25519 signature over the message header + sha256(text)
+
+	// peer storage catch-up (histreq / histdata; never persisted or replayed by the hub)
+	After  int64 `json:"after,omitempty"`  // histreq/histdata: seq > after · synced (peers): catch-up floor
+	Before int64 `json:"before,omitempty"` // histreq/histdata: optional exclusive upper seq bound (0 = latest)
+	Msgs   []Msg `json:"msgs,omitempty"`   // histdata: signed messages replayed by a peer
+	Done   bool  `json:"done,omitempty"`   // histdata: true when no online peer had messages in the requested range
 
 	// hello / ok
 	Token    string     `json:"token,omitempty"`    // legacy shared token (guest access, v1 hubs)
@@ -48,6 +58,7 @@ type Msg struct {
 	Device   string     `json:"device,omitempty"`   // hello: client label ("mac", "win-work")
 	Auth     *Auth      `json:"auth,omitempty"`     // hello v2
 	Pub      string     `json:"pub,omitempty"`      // hello: this device's X25519 identity public key (base64)
+	HubPub   string     `json:"hub_pub,omitempty"`  // ok (cap peers): hub's Ed25519 signing public key (base64, raw)
 	User     string     `json:"user,omitempty"`     // ok: your username
 	Role     string     `json:"role,omitempty"`     // ok: your server role; role event: new channel role
 	Session  string     `json:"session,omitempty"`  // ok: session token (only after password/invite login)
@@ -92,14 +103,15 @@ const (
 	capPrefs  = "prefs"  // cmd prefs, prefs push frames (prefs.go)
 	capMe     = "me"     // cmd me, export, deleteaccount; GET /export/TOKEN, POST /restore (account.go)
 	capRelay  = "relay"  // ok.addrs and ok.relay; announced only while the hub uses a relay (relay.go)
+	capPeers  = "peers"  // store=peers channels, signed headers, histreq/histdata, ok.hub_pub (peers.go)
 )
 
 // hubCaps is what every hub announces. Later features append to it. capRelay is added
 // per hub, when it has a relay.
-var hubCaps = []string{capDM, capTyping, capPrefs, capMe}
+var hubCaps = []string{capDM, capTyping, capPrefs, capMe, capPeers}
 
 // clientCaps is what this client announces in hello.
-var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay}
+var clientCaps = []string{capDM, capTyping, capPrefs, capMe, capRelay, capPeers}
 
 func hasCap(caps []string, c string) bool {
 	for _, x := range caps {
@@ -154,10 +166,23 @@ type ChanInfo struct {
 	E2E      bool   `json:"e2e,omitempty"`    // end-to-end encrypted: hub only ever sees ciphertext
 	Epoch    int    `json:"epoch,omitempty"`  // e2e: current key epoch (0 if not e2e)
 	Kind     string `json:"kind,omitempty"`   // "" = channel, "dm" = direct messages between two accounts
+	Store    string `json:"store,omitempty"`  // "hub" (default) or "peers" (hub keeps no message bodies)
+	Seq      int64  `json:"seq,omitempty"`    // peers: highest per-channel sequence number so far
 	UID      string `json:"uid,omitempty"`    // identity of this channel: differs when a name is deleted and used again
 }
 
-const kindDM = "dm"
+const (
+	kindDM     = "dm"
+	storeHub   = "hub"
+	storePeers = "peers"
+)
+
+func storeMode(s string) string {
+	if s == storePeers {
+		return storePeers
+	}
+	return storeHub
+}
 
 // LimitInfo tells a client what the hub will accept from it.
 type LimitInfo struct {

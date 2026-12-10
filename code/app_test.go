@@ -345,9 +345,11 @@ func TestAppFormBuildsCommand(t *testing.T) {
 	r.key(keyTab)
 	r.key(keyRight) // encryption: on
 	r.key(keyTab)
+	r.key(keyRight) // storage: peers
+	r.key(keyTab)
 	r.key(keyRight) // self-destruct: 10m
 	r.key(keyRight) // 2h
-	if got := r.a.form.build(r.a.form.values()); got != "/create launch q4 launch e2e=on expire=2h" {
+	if got := r.a.form.build(r.a.form.values()); got != "/create launch q4 launch e2e=on store=peers expire=2h" {
 		t.Fatalf("form command: %q", got)
 	}
 	r.key(keyTab)
@@ -362,7 +364,7 @@ func TestAppFormBuildsCommand(t *testing.T) {
 			got = &m
 		}
 	}
-	if got == nil || got.Args["name"] != "launch" || got.Args["e2e"] != "on" || got.Args["expire"] != "2h" || got.Args["topic"] != "q4 launch" {
+	if got == nil || got.Args["name"] != "launch" || got.Args["e2e"] != "on" || got.Args["store"] != "peers" || got.Args["expire"] != "2h" || got.Args["topic"] != "q4 launch" {
 		t.Fatalf("create frame: %+v", got)
 	}
 }

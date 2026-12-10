@@ -46,6 +46,7 @@ type Session struct {
 type Membership struct {
 	Role       string `json:"role"` // owner | admin | mod | member | readonly
 	JoinedAt   int64  `json:"joined_at"`
+	JoinedSeq  int64  `json:"joined_seq,omitempty"` // peers: channel seq when this member joined (bounds how far back they may catch up)
 	InvitedBy  int64  `json:"invited_by,omitempty"`
 	MutedUntil int64  `json:"muted_until,omitempty"`
 	LastRead   int64  `json:"last_read,omitempty"` // message id, synced across the user's devices
@@ -76,9 +77,31 @@ type Channel struct {
 	Bans          map[int64]*Ban        `json:"bans,omitempty"`
 	Kind          string                `json:"kind,omitempty"`     // "" = channel, "dm" = direct messages
 	DMUsers       []int64               `json:"dm_users,omitempty"` // dm: the two account ids, low first (members may have left)
+	Store         string                `json:"store,omitempty"`    // ""/"hub" = hub-stored, "peers" = peer-stored (no bodies on hub)
+	Seq           int64                 `json:"seq,omitempty"`      // peers: consecutive per-channel message counter
+	PeerMeta      []PeerMsg             `json:"peer_meta,omitempty"`
+	PeerDeleted   []PeerDel             `json:"peer_deleted,omitempty"`
+	PeerDelBase   int64                 `json:"peer_del_base,omitempty"` // peers: seqs <= this are expired or pruned from PeerDeleted
 }
 
-func (c *Channel) isDM() bool { return c.Kind == kindDM }
+// PeerMsg is the minimum per-message metadata kept for a peer-stored channel so /del,
+// /purge and self-destruct expiry work without storing any message body on the hub.
+type PeerMsg struct {
+	ID   int64  `json:"id"`
+	Seq  int64  `json:"seq"`
+	From string `json:"from"`
+	TS   int64  `json:"ts"`
+}
+
+// PeerDel records one deleted peer-stored message so peers cannot resurrect it and
+// returning clients do not report its seq as a missing gap.
+type PeerDel struct {
+	ID  int64 `json:"id"`
+	Seq int64 `json:"seq"`
+}
+
+func (c *Channel) isDM() bool    { return c.Kind == kindDM }
+func (c *Channel) isPeers() bool { return c.Store == storePeers }
 
 // DMLink is a one-time `bch://dm` link: whoever redeems it is connected with UserID, so
 // the two may open a DM without sharing a channel. Stored under sha256(code).
@@ -148,6 +171,7 @@ type Settings struct {
 	RelayURL          string `json:"relay_url,omitempty"`         // wss://HOST of the owner's relay (relay.go)
 	RelaySecretFile   string `json:"relay_secret_file,omitempty"` // path to its secret, never the secret
 	PortMap           string `json:"portmap,omitempty"`           // on|off; "" is on with -public, else off
+	Store             string `json:"store,omitempty"`             // ""/"hub" = either allowed, "peers" = new channels must be store=peers
 	Limits            Limits `json:"limits"`
 }
 
@@ -155,6 +179,7 @@ type State struct {
 	Version    int                   `json:"version"`
 	NextUser   int64                 `json:"next_user"`
 	NextChan   int64                 `json:"next_chan"`
+	NextMsg    int64                 `json:"next_msg,omitempty"` // highest assigned message id (survives restart even when no messages.jsonl exists)
 	Users      map[int64]*User       `json:"users"`
 	Channels   map[int64]*Channel    `json:"channels"`
 	Sessions   map[string]*Session   `json:"sessions"` // key: sha256(token) hex
@@ -312,6 +337,10 @@ func (h *hub) nameOf(id int64) string {
 // data directory (history.jsonl + token + files/) if one is found in the same dir.
 // Returns whether this was the first start and the owner's initial password.
 func (h *hub) loadOrInit() (first bool, ownerPass string) {
+	if err := h.loadSignKey(); err != nil {
+		fmt.Fprintln(os.Stderr, "signing key:", err)
+		os.Exit(1)
+	}
 	st, err := loadState(h.dir)
 	if err == nil {
 		h.st = st
@@ -403,6 +432,9 @@ func (h *hub) logPath() string { return filepath.Join(h.dir, "messages.jsonl") }
 // applies tombstones, and compacts the file if it has grown well past what is kept.
 func (h *hub) loadMessages() {
 	h.msgs = map[int64][]Msg{}
+	if h.st != nil && h.st.NextMsg > h.nextID {
+		h.nextID = h.st.NextMsg
+	}
 	f, err := os.Open(h.logPath())
 	lines := 0
 	if err == nil {
@@ -436,6 +468,9 @@ func (h *hub) loadMessages() {
 			h.msgs[cid] = ms
 		}
 		kept += len(ms)
+	}
+	if h.st != nil && h.nextID > h.st.NextMsg {
+		h.st.NextMsg = h.nextID
 	}
 	if lines > kept+kept/2+200 {
 		h.compactLog()
@@ -504,11 +539,16 @@ func (h *hub) tombstoneInMem(cid, id int64, by string) (Msg, bool) {
 
 // lastID returns the newest message id in a channel (0 if none).
 func (h *hub) lastID(cid int64) int64 {
-	ms := h.msgs[cid]
-	if len(ms) == 0 {
-		return 0
+	var last int64
+	if ms := h.msgs[cid]; len(ms) > 0 {
+		last = ms[len(ms)-1].ID
 	}
-	return ms[len(ms)-1].ID
+	if ch := h.st.Channels[cid]; ch != nil && len(ch.PeerMeta) > 0 {
+		if id := ch.PeerMeta[len(ch.PeerMeta)-1].ID; id > last {
+			last = id
+		}
+	}
+	return last
 }
 
 // unreadCount counts live messages in memory newer than `since`.
@@ -519,6 +559,19 @@ func (h *hub) unreadCount(cid, since int64) int {
 	for ; i < len(ms); i++ {
 		if ms[i].T != "deleted" {
 			n++
+		}
+	}
+	if ch := h.st.Channels[cid]; ch != nil && len(ch.PeerMeta) > 0 {
+		cut := int64(0)
+		if ch.ExpireSec > 0 {
+			cut = nowMs() - ch.ExpireSec*1000
+		}
+		pm := ch.PeerMeta
+		j := sort.Search(len(pm), func(k int) bool { return pm[k].ID > since })
+		for ; j < len(pm); j++ {
+			if cut == 0 || pm[j].TS >= cut {
+				n++
+			}
 		}
 	}
 	return n

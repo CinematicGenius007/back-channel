@@ -1,0 +1,48 @@
+{
+  "name": "peer storage: store=peers, signed live messages, histreq/histdata relay, unsolicited and non-member drops, upload refused",
+  "ref": "PROTOCOL.md §3c",
+  "steps": [
+    {"open": "o"},
+    {"send": "o", "frame": {"t": "hello", "v": 3, "device": "conf-o", "caps": ["peers"], "auth": {"user": "owner", "pass": "${owner_pass}"}}},
+    {"expect": "o", "frame": {"t": "ok", "user": "owner", "caps": ["peers"], "hub_pub": "*"}, "save": {"osess": "session", "hub_pub": "hub_pub"}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u1", "name": "useradd", "args": {"name": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u1", "ok": true}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "u2", "name": "useradd", "args": {"name": "bob", "pass": "conformance-pass-2"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "u2", "ok": true}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "c1", "name": "create", "args": {"name": "ephem", "store": "peers"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "c1", "ok": true, "channels": [{"name": "ephem", "store": "peers"}]}},
+    {"send": "o", "frame": {"t": "cmd", "rid": "a1", "name": "add", "ch": "ephem", "args": {"user": "ann"}}},
+    {"expect": "o", "frame": {"t": "res", "rid": "a1", "ok": true}},
+    {"send": "o", "frame": {"t": "sub", "ch": "ephem", "since": 0}},
+    {"expect": "o", "frame": {"t": "synced", "ch": "ephem"}},
+
+    {"send": "o", "frame": {"t": "msg", "ch": "ephem", "text": "stored on peers only"}},
+    {"expect": "o", "frame": {"t": "msg", "ch": "ephem", "from": "owner", "text": "stored on peers only", "seq": 1, "sig": "*"}, "save": {"m1_id": "id", "m1_ts": "ts", "m1_sig": "sig"}},
+
+    {"open": "a"},
+    {"send": "a", "frame": {"t": "hello", "v": 3, "device": "conf-a", "caps": ["peers"], "auth": {"user": "ann", "pass": "conformance-pass-1"}}},
+    {"expect": "a", "frame": {"t": "ok", "user": "ann", "hub_pub": "${hub_pub}", "channels": [{"name": "ephem", "store": "peers", "seq": 1}]}},
+    {"send": "a", "frame": {"t": "sub", "ch": "ephem", "since": 0}},
+    {"expect": "a", "frame": {"t": "synced", "ch": "ephem", "seq": 1}, "note": "hub replays no message bodies for peers channels"},
+    {"none": "a", "frame": {"t": "msg", "ch": "ephem"}, "ms": 200},
+
+    {"open": "b", "note": "bob is not a member of ephem"},
+    {"send": "b", "frame": {"t": "hello", "v": 3, "device": "conf-b", "caps": ["peers"], "auth": {"user": "bob", "pass": "conformance-pass-2"}}},
+    {"expect": "b", "frame": {"t": "ok", "user": "bob"}},
+    {"send": "b", "frame": {"t": "histreq", "ch": "ephem", "after": 0}},
+    {"none": "b", "frame": {"t": "histdata"}, "ms": 200, "note": "non-member histreq is silent"},
+    {"none": "o", "frame": {"t": "histreq", "ch": "ephem", "from_user": "bob"}, "ms": 200},
+    {"send": "b", "frame": {"t": "histdata", "ch": "ephem", "to_user": "ann", "to_device": "conf-a", "msgs": []}},
+    {"none": "a", "frame": {"t": "histdata"}, "ms": 200, "note": "non-member histdata is silent"},
+
+    {"send": "o", "frame": {"t": "histdata", "ch": "ephem", "to_user": "ann", "to_device": "conf-a", "msgs": [{"t": "msg", "id": "#{m1_id}", "seq": 1, "ts": "#{m1_ts}", "from": "owner", "text": "stored on peers only", "sig": "${m1_sig}"}]}, "note": "unsolicited histdata with no pending request"},
+    {"none": "a", "frame": {"t": "histdata"}, "ms": 200, "note": "unsolicited histdata is dropped"},
+
+    {"send": "a", "frame": {"t": "histreq", "ch": "ephem", "rid": "hr1", "after": 0}},
+    {"expect": "o", "frame": {"t": "histreq", "ch": "ephem", "rid": "hr1", "from_user": "ann", "from_dev": "conf-a"}},
+    {"send": "o", "frame": {"t": "histdata", "ch": "ephem", "rid": "hr1", "to_user": "ann", "to_device": "conf-a", "msgs": [{"t": "msg", "id": "#{m1_id}", "seq": 1, "ts": "#{m1_ts}", "from": "owner", "text": "stored on peers only", "sig": "${m1_sig}"}]}},
+    {"expect": "a", "frame": {"t": "histdata", "ch": "ephem", "rid": "hr1", "msgs": [{"t": "msg", "seq": 1, "from": "owner", "text": "stored on peers only", "sig": "${m1_sig}"}]}},
+
+    {"http": {"method": "PUT", "path": "/up?ch=ephem&name=nope.txt&from=owner", "auth": "${osess}", "body": "should never land on hub", "status": 400}, "note": "file uploads to peers channels are refused"}
+  ]
+}

@@ -194,6 +194,11 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 		writeText(conn, 404, textNoChan+"\n")
 		return
 	}
+	if ch.isPeers() {
+		h.mu.Unlock()
+		writeText(conn, 400, "file uploads are not supported in peer-stored channels yet\n")
+		return
+	}
 	rank := h.rankIn(u, ch)
 	if !canSend(rank, ch) {
 		h.mu.Unlock()

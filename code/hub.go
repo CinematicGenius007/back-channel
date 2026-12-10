@@ -8,6 +8,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -74,6 +75,13 @@ type hub struct {
 	public    bool            // started with -public
 	ipv6Addrs func() []net.IP // global IPv6 addresses; nil unless the hub listens on IPv6
 
+	// peer storage (peers.go): hub signing key + in-flight histreq coordination
+	signPriv ed25519.PrivateKey
+	signPub  ed25519.PublicKey
+	peerReqs map[peerReqKey]*peerHistReq
+	peerReqN int64
+	peerWait map[peerReqKey]Msg // newest rate-limited histreq per (session, channel)
+
 	// transport / limits
 	tlsCfg    *tls.Config
 	fp        string
@@ -109,7 +117,9 @@ func newHub(dir string, keep, port int) *hub {
 		hashes: map[string]string{}, uploading: map[int64]int{}, sessions: map[*session]struct{}{},
 		exports: map[string]*exportTicket{}, exporting: map[int64]bool{},
 		presence: map[int64]map[int64]int{}, rateHits: map[string][]int64{},
-		msgLim: newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
+		peerReqs: map[peerReqKey]*peerHistReq{},
+		peerWait: map[peerReqKey]Msg{},
+		msgLim:   newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
 		loginLim: newLimiter(0.083, 5), inviteLim: newLimiter(0.003, 10)}
 }
 
@@ -127,6 +137,7 @@ func runHub(args []string) {
 	relayFlag := fs.String("relay", "", "wss://HOST of your relay Worker, for people who cannot reach this hub directly (off: stop using it); needs TLS")
 	relaySecret := fs.String("relay-secret-file", "", "file holding this hub's relay secret (default: <dir>/relay.secret, written by bch relay init)")
 	portmap := fs.String("portmap", "", "ask the router to forward the chat and file ports: on|off (default: on with -public, else off); needs TLS")
+	storeFlag := fs.String("store", "", "storage policy for new channels: hub|peers (peers requires store=peers for all new channels)")
 	maxMsg := fs.Int("max-msg", 64, "max text message size, KB")
 	maxFile := fs.Int64("max-file", 2048, "max upload size, MB")
 	quota := fs.Int64("quota", 5120, "storage quota per user, MB (0 = unlimited)")
@@ -193,6 +204,11 @@ func runHub(args []string) {
 				log.Fatal("-portmap: on or off")
 			}
 			S.PortMap = *portmap
+		case "store":
+			if *storeFlag != storeHub && *storeFlag != storePeers {
+				log.Fatal("-store: hub or peers")
+			}
+			S.Store = *storeFlag
 		case "relay-secret-file":
 			S.RelaySecretFile = ""
 			if v := strings.TrimSpace(*relaySecret); v != "" {
@@ -542,6 +558,9 @@ func (h *hub) handleConn(conn net.Conn) {
 		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession, Bot: s.user.Bot,
 			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
 			TypingOff: h.st.Settings.NoTyping, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)}
+		if s.has(capPeers) && len(h.signPub) > 0 {
+			ok.HubPub = encodeEdPub(h.signPub)
+		}
 		// Where else this hub can be reached, so a device that paired on the LAN still
 		// finds it from elsewhere. Only inside TLS, where the client can check the pin of
 		// whatever it later reaches there.
@@ -597,6 +616,10 @@ func (h *hub) handleConn(conn net.Conn) {
 			h.handleKeyReq(s, m)
 		case "keyshare":
 			h.handleKeyShare(s, m)
+		case "histreq":
+			h.handleHistReq(s, m)
+		case "histdata":
+			h.handleHistData(s, m, len(sc.Bytes()))
 		case "typing":
 			h.handleTyping(s, m)
 		case "who":
@@ -724,11 +747,11 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		u := h.newUserHashed(name, ph, "user", 0)
 		if inv != nil {
 			u.CreatedBy = inv.CreatedBy
-			ch.Members[u.ID] = &Membership{Role: inv.Role, JoinedAt: now, InvitedBy: inv.CreatedBy}
+			ch.Members[u.ID] = &Membership{Role: inv.Role, JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: inv.CreatedBy}
 			h.consumeInvite(inv)
 			h.audit(u, "signup", u.Name, ch, "invite from "+h.nameOf(inv.CreatedBy))
 		} else if ch != nil {
-			ch.Members[u.ID] = &Membership{Role: "member", JoinedAt: now}
+			ch.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: ch.Seq}
 			h.audit(u, "signup", u.Name, ch, "open registration")
 		}
 		s.user = u
@@ -944,7 +967,8 @@ func (h *hub) consumeInvite(inv *Invite) {
 
 func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
 	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members), Bot: u.Bot,
-		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch, Kind: ch.Kind, UID: chanUID(ch)}
+		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch,
+		Kind: ch.Kind, Store: storeMode(ch.Store), Seq: ch.Seq, UID: chanUID(ch)}
 	if m := ch.Members[u.ID]; m != nil {
 		ci.Role = m.Role
 		ci.Unread = h.unreadCount(ch.ID, m.LastRead)
@@ -1013,7 +1037,20 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 			s.push(Msg{T: "purged", Ch: ch.Name, IDs: gone, Hist: true})
 		}
 	}
-	s.push(Msg{T: "synced", Ch: ch.Name, Last: h.lastID(ch.ID)})
+	syncMsg := Msg{T: "synced", Ch: ch.Name, Last: h.lastID(ch.ID)}
+	if ch.isPeers() {
+		if ids, _ := h.peerExpireChan(ch, nowMs()); len(ids) > 0 {
+			h.markDirty()
+		}
+		if s.has(capPeers) {
+			if delIDs, delSeqs := h.peerDeletedLists(ch); len(delIDs) > 0 {
+				s.push(Msg{T: "purged", Ch: ch.Name, IDs: delIDs, Seqs: delSeqs, Hist: true})
+			}
+			syncMsg.Seq = ch.Seq
+			syncMsg.After = h.peerMinAfter(s.user, ch)
+		}
+	}
+	s.push(syncMsg)
 	p := h.presence[ch.ID]
 	if p == nil {
 		p = map[int64]int{}
@@ -1022,6 +1059,13 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 	p[s.user.ID]++
 	if p[s.user.ID] == 1 {
 		h.toChan(ch.ID, Msg{T: "join", Ch: ch.Name, From: s.user.Name, Bot: s.user.Bot})
+	}
+	if ch.isPeers() && s.has(capPeers) {
+		for other := range h.sessions {
+			if other != s && !other.closed && other.subs[ch.ID] && other.has(capPeers) {
+				other.push(Msg{T: "peerjoin", Ch: ch.Name})
+			}
+		}
 	}
 }
 
@@ -1034,6 +1078,7 @@ func (h *hub) unsub(s *session, cid int64, quiet bool) {
 		return
 	}
 	delete(s.subs, cid)
+	h.onPeerSessionUnsub(s, cid)
 	p := h.presence[cid]
 	if p == nil {
 		return
@@ -1057,11 +1102,27 @@ func (h *hub) unsubUser(uid, cid int64, why Msg, quiet bool) {
 	}
 }
 
-// post assigns id/ts, persists, and fans out a message or file announcement. Caller holds h.mu.
+// post assigns id/ts, persists (for hub-stored channels) or signs (for peer-stored
+// channels), and fans out a message or file announcement. Caller holds h.mu.
 func (h *hub) post(ch *Channel, m Msg) Msg {
 	h.nextID++
+	h.st.NextMsg = h.nextID
 	m.ID, m.TS, m.Ch, m.CID = h.nextID, nowMs(), ch.Name, ch.ID
 	bot := m.Bot
+	if ch.isPeers() {
+		ch.Seq++
+		out := m
+		out.CID = 0
+		out.Seq = ch.Seq
+		out.Bot = bot
+		if len(h.signPriv) > 0 {
+			out.Sig = signMsg(h.signPriv, chanUID(ch), out)
+		}
+		h.peerRecordMsg(ch, out)
+		h.save() // persist ch.Seq, NextMsg, and header metadata (never the body)
+		h.toChan(ch.ID, out)
+		return out
+	}
 	m.Bot = false
 	ms := append(h.msgs[ch.ID], m)
 	if len(ms) > h.keep+h.keep/4 {

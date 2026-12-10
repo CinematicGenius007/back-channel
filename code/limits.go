@@ -208,6 +208,12 @@ func (h *hub) expireMessages() {
 			continue
 		}
 		cut := now - ch.ExpireSec*1000
+		if ch.isPeers() {
+			if pids, pseqs := h.peerExpireChan(ch, now); len(pids) > 0 {
+				h.markDirty()
+				h.toChan(ch.ID, Msg{T: "expired", Ch: ch.Name, IDs: pids, Seqs: pseqs})
+			}
+		}
 		ms := h.msgs[ch.ID]
 		i := 0
 		var ids []int64

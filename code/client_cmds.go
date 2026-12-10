@@ -126,6 +126,9 @@ func (c *client) handleInput(line string) bool {
 				known := c.chanByName(ci.Name) != nil
 				ch := c.applyInfo(ci)
 				line := fmt.Sprintf("#%-16s %-8s %3d members", ci.Name, ci.Role, ci.Members)
+				if ci.Store == storePeers {
+					line += "  peers"
+				}
 				if ci.Readonly {
 					line += "  read-only"
 				}
@@ -144,7 +147,7 @@ func (c *client) handleInput(line string) bool {
 		})
 	case "create":
 		if len(f) == 0 {
-			c.sys("usage: /create NAME [topic words…] [readonly=on] [e2e=on] [expire=10m|2h|7d]")
+			c.sys("usage: /create NAME [topic words…] [readonly=on] [e2e=on] [store=peers] [expire=10m|2h|7d]")
 			return true
 		}
 		args, plain := kv(f[1:])
@@ -806,7 +809,7 @@ func (c *client) help(topic string) {
 		"           your other devices; add  device  at the end for this device only, and  reset device  to follow the account again",
 		bold("encryption") + " /create NAME e2e=on   /e2e status|rotate|reshare   /verify NAME [FINGERPRINT] (compare, then mark checked)   /unverify NAME FINGERPRINT — see ENCRYPTION.md",
 		bold("mod+") + "       /topic TEXT   /invite [uses] [hours] [role]   /invites   /revoke CODE   /add NAME   /kick NAME [why]   /ban NAME [days] [why]   /unban NAME   /bans   /mute NAME [min]   /unmute NAME",
-		bold("admin+") + "     /role NAME readonly|member|mod|admin   /settings expire=10m|2h|7d|off readonly=on|off max_file_mb=N   /purge NAME|last N|before #id (owner)   /transfer NAME (owner)   /delete NAME (owner)",
+		bold("admin+") + "     /role NAME readonly|member|mod|admin   /settings expire=10m|2h|7d|off readonly=on|off store=hub|peers [purge=on] max_file_mb=N   /purge NAME|last N|before #id (owner)   /transfer NAME (owner)   /delete NAME (owner)",
 		bold("account") + "    /login NAME   /register CODE NAME   /passwd [keep]   /sessions [revoke ID]   /logout [all]",
 		bold("your data") + "  /me (account, devices, storage, channels)   /me export (zip of what the hub holds)   /me delete",
 		bold("archive") + "    /archive [status]   /archive keep=forever|90d|30d|off [channel] [device]   /export [channel] [format=md|jsonl]   /find all TEXT",

@@ -716,6 +716,56 @@ func (s *archStore) all(name string, cutoff int64) ([]Msg, error) {
 	return out, err
 }
 
+// peerSeqs returns every live archived seq (> 0) for a channel not older than cutoff.
+func (s *archStore) peerSeqs(name string, cutoff int64) map[int64]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil {
+		return nil
+	}
+	dead := s.deadIDs(ac)
+	out := map[int64]bool{}
+	for _, mo := range ac.monthsDesc() {
+		msgs, _, _ := s.readRecords(ac.Name, filepath.Join(ac.dir, mo+".bcha"))
+		for _, m := range msgs {
+			if m.Seq <= 0 || dead[m.ID] || (cutoff > 0 && m.TS < cutoff) {
+				continue
+			}
+			out[m.Seq] = true
+		}
+	}
+	return out
+}
+
+// peerRange returns live signed messages of channel name with seq > after and
+// (before == 0 || seq < before), skipping dead/expired records, ordered ascending by seq.
+func (s *archStore) peerRange(name string, after, before, cutoff int64, deadID, deadSeq map[int64]bool) []Msg {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.channel(name, false)
+	if ac == nil || err != nil {
+		return nil
+	}
+	dead := s.deadIDs(ac)
+	var out []Msg
+	mos := ac.monthsDesc()
+	for i := len(mos) - 1; i >= 0; i-- {
+		msgs, _, _ := s.readRecords(ac.Name, filepath.Join(ac.dir, mos[i]+".bcha"))
+		for _, m := range msgs {
+			if m.T != "msg" || m.Seq <= after || (before > 0 && m.Seq >= before) || m.Sig == "" {
+				continue
+			}
+			if dead[m.ID] || deadID[m.ID] || deadSeq[m.Seq] || (cutoff > 0 && m.TS < cutoff) {
+				continue
+			}
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	return out
+}
+
 type archHit struct {
 	Ch string
 	M  Msg
@@ -760,6 +810,7 @@ func writeExport(w io.Writer, label, format string, msgs []Msg) error {
 	if format == "jsonl" {
 		enc := json.NewEncoder(w)
 		for _, m := range msgs {
+			m.WireText = ""
 			if err := enc.Encode(m); err != nil {
 				return err
 			}

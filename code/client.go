@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -35,16 +36,18 @@ import (
 
 const maxLines = 500 // scrollback kept per channel
 
-// line is one rendered scrollback entry. id/ts let self-destruct channels remove it later.
+// line is one rendered scrollback entry. id/ts let self-destruct channels remove it later;
+// seq orders replayed messages in peer-stored channels.
 type line struct {
-	id, ts int64
-	text   string
+	id, seq, ts int64
+	text        string
 }
 
 type chanState struct {
 	botUsers          []string
 	name, topic, role string
 	kind              string // "" = channel, "dm" = direct messages (ChanInfo.kind)
+	store             string // "hub" or "peers" (ChanInfo.store)
 	peer              string // dm: the other person's username
 	lastID, lastRead  int64  // newest id the hub says the channel has; our read marker
 	got               int64  // newest id this client has received from the hub this run
@@ -75,6 +78,23 @@ type chanState struct {
 	uid    string         // ChanInfo.uid: which channel of this name this is
 	held   map[int64]bool // e2e: ids received but not readable yet (see hold)
 	synced bool           // the hub's replay for the last sub has finished
+
+	// peer storage (peers_client.go); touched only from the UI goroutine
+	peerSeq        int64          // highest seq known to exist in this channel
+	peerFloor      int64          // lowest seq floor (seq > peerFloor); from synced.after
+	peerContig     int64          // highest seq such that (peerFloor, peerContig] is all held or dead
+	peerArchLoaded bool           // peerHaveSeq populated from local archive
+	peerHaveSeq    map[int64]bool // seqs held locally (archived, in memory, or pending e2e key)
+	peerDeadSeq    map[int64]bool // seqs deleted or expired (never gaps, never accepted)
+	peerDeadID     map[int64]bool // ids deleted or expired (never accepted)
+	peerMem        map[int64]Msg  // wire-signed msgs kept in memory for serving histreq
+	peerUnavail    map[int64]bool // seqs no online peer had on the last pass
+	peerReqActive  bool           // one histreq is in flight
+	peerReqRID     string         // rid of the in-flight histreq
+	peerReqAfter   int64          // in-flight histreq.after
+	peerReqBefore  int64          // in-flight histreq.before
+	peerGapShown   string         // last gap line printed, to avoid duplicates
+	peerTamperWarn bool           // tampered history warning already printed once
 }
 
 // label is how a channel is shown: "#name", or "@peer" for a DM.
@@ -176,6 +196,18 @@ func (ch *chanState) expireLocal() int {
 		kept = append(kept, l)
 	}
 	ch.lines = kept
+	if len(ch.peerMem) > 0 {
+		var deadIDs, deadSeqs []int64
+		for seq, pm := range ch.peerMem {
+			if pm.TS > 0 && pm.TS < cut {
+				deadIDs = append(deadIDs, pm.ID)
+				deadSeqs = append(deadSeqs, seq)
+			}
+		}
+		if len(deadSeqs) > 0 {
+			ch.peerMarkDead(deadIDs, deadSeqs)
+		}
+	}
 	return n
 }
 
@@ -188,6 +220,7 @@ type client struct {
 	httpAddr   string
 	tlsCfg     *tls.Config
 	e2ePriv    *ecdh.PrivateKey
+	hubSignPub ed25519.PublicKey // pinned hub Ed25519 signing key; guarded by cfgMu
 
 	// the way to the hub in use (transport.go)
 	route      atomic.Pointer[route]
@@ -263,6 +296,7 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	token := fs.String("token", envOr("BCH_TOKEN", ""), "legacy shared token: join as a guest")
 	auto := fs.Int("auto", 0, "auto-download files up to N MB (default 50)")
 	fp := fs.String("fingerprint", "", "pin the hub's certificate fingerprint (printed by `serve -tls`)")
+	hubKey := fs.String("hub-key", "", "pin or reset the hub's Ed25519 signing key (base64 key, or 'reset')")
 	useTLS := fs.Bool("tls", false, "connect with TLS (same as a tls:// hub address)")
 	ch := fs.String("ch", "", "channel to send to (send only; default: last active channel)")
 	classic := fs.Bool("classic", false, "use the classic line-mode interface instead of the full-screen one")
@@ -319,6 +353,22 @@ func parseClientFlags(name string, args []string) (Config, string, clientFlags) 
 	}
 	if *useTLS || strings.HasPrefix(cfg.Hub, "tls://") {
 		cfg.TLS = true
+	}
+	if *hubKey != "" {
+		tcpAddr, _, _ := splitHub(cfg.Hub, 7777)
+		hid := archiveHubID(cfg.FP, tcpAddr)
+		if strings.EqualFold(strings.TrimSpace(*hubKey), "reset") {
+			delete(cfg.HubSignPubs, hid)
+		} else {
+			if _, err := parseEdPub(strings.TrimSpace(*hubKey)); err != nil {
+				fmt.Fprintf(os.Stderr, "-hub-key: %v\n", err)
+				os.Exit(2)
+			}
+			if cfg.HubSignPubs == nil {
+				cfg.HubSignPubs = map[string]string{}
+			}
+			cfg.HubSignPubs[hid] = strings.TrimSpace(*hubKey)
+		}
 	}
 	if cfg.AutoMB == 0 {
 		cfg.AutoMB = 50
@@ -446,6 +496,9 @@ func (c *client) loginOnce(a Auth) (Msg, error) {
 		}
 		switch m.T {
 		case "ok":
+			if _, err := c.checkHubSignPub(m.HubPub); err != nil {
+				return Msg{}, err
+			}
 			return m, nil
 		case "err":
 			return m, errors.New(m.Text)
@@ -546,6 +599,15 @@ func (c *client) connectLoop() {
 				continue
 			}
 			if m.T == "ok" {
+				if tofu, err := c.checkHubSignPub(m.HubPub); err != nil {
+					c.events <- Msg{T: "_sys", Text: err.Error()}
+					c.events <- Msg{T: "_status", Text: "REFUSING TO CONNECT: hub signing key changed"}
+					c.authWait.Store(true)
+					conn.Close()
+					break
+				} else if tofu {
+					c.events <- Msg{T: "_sys", Text: "pinned hub signing key (TOFU, plaintext): " + keyFingerprint(m.HubPub)}
+				}
 				backoff = time.Second
 				c.learnRoutes(m, via)
 				c.online.Store(true)
@@ -721,6 +783,9 @@ func (c *client) upload(chName, path string) error {
 	var reqBody io.Reader = f
 	size := st.Size()
 	epoch := 0
+	if ch := c.chanByName(chName); ch != nil && ch.isPeers() {
+		return fmt.Errorf("file uploads are not supported in peer-stored channels yet")
+	}
 	if ch := c.chanByName(chName); ch != nil && ch.e2e {
 		key, ok := c.chanKey(ch.name, ch.epoch)
 		if !ok {
@@ -1101,18 +1166,41 @@ func (c *client) chanFor(name string) *chanState {
 func (c *client) addLine(ch *chanState, text string) { c.addLineID(ch, 0, nowMs(), text) }
 
 func (c *client) addLineID(ch *chanState, id, ts int64, text string) {
+	c.addLineMsg(ch, id, 0, ts, text)
+}
+
+func (c *client) addLineMsg(ch *chanState, id, seq, ts int64, text string) {
 	if ch == nil {
 		ch = c.active
 	}
 	if ch == nil {
 		return
 	}
-	ch.lines = append(ch.lines, line{id: id, ts: ts, text: text})
+	entry := line{id: id, seq: seq, ts: ts, text: text}
+	inserted := false
+	if ch.isPeers() && seq > 0 {
+		for i, l := range ch.lines {
+			if l.seq > seq {
+				ch.lines = append(ch.lines, line{})
+				copy(ch.lines[i+1:], ch.lines[i:])
+				ch.lines[i] = entry
+				inserted = true
+				break
+			}
+		}
+	}
+	if !inserted {
+		ch.lines = append(ch.lines, entry)
+	}
 	if limit := max(maxLines, ch.keep); len(ch.lines) > limit {
 		ch.lines = ch.lines[len(ch.lines)-limit:]
 	}
-	if ch == c.active {
-		c.ui.print(text)
+	if ch == c.active && c.ui != nil {
+		if inserted {
+			c.ui.redraw(ch.rendered())
+		} else {
+			c.ui.print(text)
+		}
 	}
 }
 
@@ -1199,6 +1287,9 @@ func (c *client) drawStatus() {
 		if c.active.role != "" && c.active.kind != kindDM {
 			s += " (" + c.active.role + ")"
 		}
+		if c.active.isPeers() {
+			s += " · peers"
+		}
 		if c.active.expire > 0 {
 			s += " · 🔥 " + fmtExpire(c.active.expire)
 		}
@@ -1273,9 +1364,15 @@ func (c *client) handleEvent(m Msg) {
 		}
 		ch.synced = true
 		c.saveHeld(ch)
+		c.onPeerSynced(ch, m)
 		c.drawBar()
 	case "deleted":
 		ch := c.chanFor(m.Ch)
+		var delSeqs []int64
+		if m.Seq > 0 {
+			delSeqs = []int64{m.Seq}
+		}
+		ch.peerMarkDead([]int64{m.ID}, delSeqs)
 		c.archTomb(ch, []int64{m.ID})
 		if ch.forget([]int64{m.ID}) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
@@ -1286,6 +1383,7 @@ func (c *client) handleEvent(m Msg) {
 		}
 	case "purged":
 		ch := c.chanFor(m.Ch)
+		ch.peerMarkDead(m.IDs, m.Seqs)
 		c.archTomb(ch, m.IDs)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
@@ -1296,6 +1394,7 @@ func (c *client) handleEvent(m Msg) {
 		}
 	case "expired": // self-destruct: vanish silently
 		ch := c.chanFor(m.Ch)
+		ch.peerMarkDead(m.IDs, m.Seqs)
 		if ch.forget(m.IDs) > 0 && ch == c.active {
 			c.ui.redraw(ch.rendered())
 		}
@@ -1303,8 +1402,14 @@ func (c *client) handleEvent(m Msg) {
 		for _, ci := range m.Channels {
 			ch := c.chanFor(ci.Name)
 			ch.topic, ch.readonly, ch.expire = ci.Topic, ci.Readonly, ci.Expire
+			if ci.Store != "" {
+				ch.store = storeMode(ci.Store)
+			}
 			c.archDropIfExpiring(ch) // self-destruct channels are never archived
 			what := "expire=" + fmtExpire(ci.Expire)
+			if ci.Store != "" {
+				what += " store=" + storeMode(ci.Store)
+			}
 			if ci.Readonly {
 				what += " read-only"
 			}
@@ -1331,7 +1436,14 @@ func (c *client) handleEvent(m Msg) {
 				ch.keyReqSent = false
 				c.maybeRequestKey(ch)
 			}
+			c.onPeerJoin(ch)
 		}
+	case "peerjoin":
+		c.onPeerJoin(c.chanFor(m.Ch))
+	case "histreq":
+		c.onHistReq(m)
+	case "histdata":
+		c.onHistData(m)
 	case "part":
 		ch := c.chanFor(m.Ch)
 		if ch.online != nil {
@@ -1503,6 +1615,12 @@ func (c *client) applyInfo(ci ChanInfo) *chanState {
 		ch.peer = dmPeer(ci.Name, c.me)
 	}
 	ch.e2e = ci.E2E
+	if ci.Store != "" {
+		ch.store = storeMode(ci.Store)
+	}
+	if ci.Seq > ch.peerSeq {
+		ch.peerSeq = ci.Seq
+	}
 	if ci.Members > 0 {
 		ch.members = ci.Members
 	}
@@ -1520,6 +1638,12 @@ func (c *client) applyInfo(ci ChanInfo) *chanState {
 }
 
 func (c *client) onOK(m Msg) {
+	if m.HubPub != "" {
+		if _, err := c.checkHubSignPub(m.HubPub); err != nil {
+			c.sys(err.Error())
+			return
+		}
+	}
 	c.legacy = m.V == 0
 	c.me, c.role = m.User, m.Role
 	c.hubCaps = m.Caps
@@ -1623,6 +1747,14 @@ func (c *client) dropChan(ch *chanState, why string) {
 
 func (c *client) onMsg(m Msg) {
 	ch := c.chanFor(m.Ch)
+	if ch.isPeers() && m.T == "msg" {
+		if !c.verifyLivePeerMsg(ch, m) {
+			return
+		}
+		if m.Seq > 0 {
+			ch.peerRecord(m)
+		}
+	}
 	if !m.Hist {
 		c.typingDone(ch, m.From)
 	}
@@ -1639,10 +1771,16 @@ func (c *client) onMsg(m Msg) {
 			if len(ch.pendingEnc) == 1 {
 				c.sysIn(ch, "🔒 waiting for the channel key — /e2e status")
 			}
+			if ch.isPeers() && ch.synced {
+				c.pumpPeerHist(ch)
+			}
 			return
 		}
 	}
 	c.renderMsg(ch, m)
+	if ch.isPeers() && ch.synced {
+		c.pumpPeerHist(ch)
+	}
 }
 
 // renderMsg decrypts (for e2e channels), displays, updates unread/bell state, and
@@ -1695,7 +1833,7 @@ func (c *client) renderMsg(ch *chanState, m Msg) {
 		ch.files[m.ID] = m // keep the frame as the hub sent it (maybe a ciphertext name) for /get
 		line = fmtFile(Msg{ID: m.ID, TS: m.TS, From: m.From, Name: displayName, Size: m.Size, Bot: m.Bot})
 	}
-	c.addLineID(ch, m.ID, m.TS, line)
+	c.addLineMsg(ch, m.ID, m.Seq, m.TS, line)
 	if ch == c.active {
 		if !m.Hist {
 			c.markRead(ch)

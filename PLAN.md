@@ -978,6 +978,41 @@ Done when: after a day of use, a peer-storage channel has no bytes in `messages.
 `files/`; a returning device catches up from a peer and rejects a tampered replay; a gap
 is reported when no online device has the missing range.
 
+**5.5a built (Go hub and Go client, messages only).** Differences from §8:
+- Scope is messages only: `fileoffer`/piped file streams (5.5b), `keybackup`, the Rust
+  client, and changing the DM default to peer storage are not in 5.5a. Until 5.5b lands,
+  file uploads to a `store=peers` channel are refused (HTTP 400) and never written to
+  `files/`.
+- Hub-coordinated single-peer probing replaces broadcast `histreq` ("first answer wins"):
+  for each `(session, channel)` request, the hub asks one other subscribed `peers`-capable
+  member at a time (rotated across requests), advancing automatically on empty reply,
+  disconnect, or a 4 s hub-side timeout, and replying with `done:true` when no online
+  peer has the range. Clients need zero timers and retry gaps automatically on `peerjoin`
+  (sent to other `peers`-capable subscribers on every device subscribe, including a second
+  device of the same user) or `join`.
+- `histreq` adds optional `before` (exclusive upper `seq` bound) so middle gaps fetch only
+  the missing slice, and batches are capped at 50 messages / 48 KiB JSON (or 1 max-size
+  message), fetched in successive requests. Both `histreq` and `histdata` are rate-limited
+  and silent no-ops for non-members; unsolicited `histdata` is dropped silently.
+- Hub Ed25519 signing key lives in `<hub dir>/sign.key` (0600 PKCS#8 PEM), delivered in
+  `ok.hub_pub` (cap `peers`) and pinned per hub (`hub_sign_pubs` in `config.json`: over
+  pinned TLS, or TOFU on plaintext; changed key refused loudly; reset via `-hub-key`).
+  The canonical signing payload (`bch-msg-sig-v1\x00`, `code/testdata/peers-sig-vectors.json`)
+  binds channel `uid`, `seq`, `id`, `ts`, `t`, `from`, `bot`, `epoch`, and `sha256(text)`
+  (ciphertext for e2e).
+- To support `/del`, `/purge`, and `expire` without writing bodies or letting peers
+  resurrect removed messages, the hub keeps bounded metadata per `peers` channel in
+  `state.json` (up to 2,000 recent `(id, seq, from, ts)` headers, up to 2,000 deleted
+  `(id, seq)` pairs, and a `peer_del_base` watermark). New members' catch-up is clamped to
+  `max(peer_del_base, joined_seq - 400)` to match hub-storage `replayCap`.
+- Switching an existing channel to `store=peers` (channel owner+) applies going forward
+  and explicitly offers `/settings store=peers purge=on` (never auto-purged). The default
+  channel cannot be `store=peers` while `guest_access` is on so v1 guests keep working.
+- In `e2e=on store=peers` channels, the local encrypted archive keeps `wire_text` (the
+  hub-signed ciphertext) alongside decrypted `text` so devices can serve `histreq` while
+  preserving local search and `/export`. Devices with archiving off serve up to 500 recent
+  wire-signed messages from memory.
+
 **Phase 5.6: replies and Android (optional).**
 `re` field and its display; Tauri Android build in CI, attached to releases from 5.7 on.
 

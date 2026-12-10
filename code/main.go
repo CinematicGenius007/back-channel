@@ -33,6 +33,8 @@ type Config struct {
 	AutoMB  int    `json:"auto_mb"`        // auto-download files up to this many MB
 	TLS     bool   `json:"tls,omitempty"`
 	FP      string `json:"fingerprint,omitempty"` // pinned hub certificate (SHA-256)
+	// Pinned hub Ed25519 signing public keys, keyed by archiveHubID(FP, tcpAddr). Not secret.
+	HubSignPubs map[string]string `json:"hub_sign_pubs,omitempty"`
 
 	// Other ways to a pinned hub, from the invite link and then from the hub (transport.go).
 	HubAddrs []string `json:"hub_addrs,omitempty"` // HOST:PORT candidates

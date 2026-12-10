@@ -243,6 +243,9 @@ func (a *app) shortStatus() string {
 		if a.infoWidth() == 0 && ch.role != "" && ch.kind != kindDM {
 			s += " · " + ch.role
 		}
+		if ch.isPeers() {
+			s += " · peers"
+		}
 		if ch.expire > 0 {
 			s += " · 🔥 " + fmtExpire(ch.expire)
 		}
@@ -292,6 +295,9 @@ func (a *app) drawSidebar(cv *canvas, x, y, w, h int) {
 				n = "99+"
 			}
 			right -= cv.textR(right, row, 5, " "+n+" ", a.stBadge()) + 1
+		}
+		if ch.isPeers() {
+			right -= cv.textR(right, row, 6, "peers", style{fg: a.th.muted, bg: st.bg, rev: st.rev}) + 1
 		}
 		if ch.e2e {
 			right -= cv.textR(right, row, 4, "e2e", style{fg: a.th.muted, bg: st.bg, rev: st.rev}) + 1
@@ -360,6 +366,7 @@ func (a *app) drawInfo(cv *canvas, x, y, w, h int) {
 		} else {
 			kv("e2e", "off")
 		}
+		kv("storage", storeMode(ch.store))
 		if ch.expire > 0 {
 			kv("expires", fmtExpire(ch.expire))
 		}
@@ -416,6 +423,9 @@ func (a *app) drawMessages(cv *canvas, x, y, w, h int) {
 		var flags []string
 		if ch.e2e {
 			flags = append(flags, "e2e")
+		}
+		if ch.isPeers() {
+			flags = append(flags, "peers")
 		}
 		if ch.expire > 0 {
 			flags = append(flags, "expires "+fmtExpire(ch.expire))
@@ -832,6 +842,9 @@ func (a *app) pickerEntries() []paletteItem {
 		}
 		if ch.e2e {
 			hint = strings.TrimSpace(hint + " e2e")
+		}
+		if ch.isPeers() {
+			hint = strings.TrimSpace(hint + " peers")
 		}
 		if i < 9 {
 			label = fmt.Sprintf("%d  %s", i+1, ch.label())

@@ -232,6 +232,14 @@ the later key, as above.
   messages from there after a restart. The hub replays at most 400, so a held message
   further back than that is not recovered. Each archive is bound to the channel's `uid`,
   like the saved keys (§3).
+- **Combining with peer storage (`e2e=on store=peers`).** Peer storage keeps message
+  bodies off the hub's disk, but does not encrypt them in transit; `e2e=on` does. When
+  both are enabled, the hub signs the canonical header over `SHA-256(ciphertext)` and the
+  `epoch` (PROTOCOL.md §3c). A returning device verifies the hub's signature before the
+  channel key arrives, holds the verified ciphertexts in memory, decrypts and displays
+  them once `keyshare` arrives, and keeps both the decrypted plaintext (for local search
+  and `/export`) and the signed ciphertext (`wire_text`) in its encrypted local archive so
+  it can replay them to other members later.
 
 ## 7. What this does not protect against
 

@@ -66,7 +66,7 @@ Channel roles: **owner** › **admin** › **mod** › **member** › **readonly
 | revoke others' invites, change roles | ✓ | ✓ | ✓ | ≤ | – | – | – |
 | channel settings (expire, read-only, max file, rate) | ✓ | ✓ | ✓ | ✓ | – | – | – |
 | rotate an e2e channel's key | ✓ | ✓ | ✓ | ✓ | ✓ | – | – |
-| purge, delete channel, transfer ownership | ✓ | ✓ | ✓ | – | – | – | – |
+| purge, switch storage mode (`store`), delete channel, transfer ownership | ✓ | ✓ | ✓ | – | – | – | – |
 | create channel | ✓ | ✓ | any user if `allow_user_channels` is on | | | | |
 | create user, reset password, ban user hub-wide, read audit, stats, prune | ✓ | ≤ | – | – | – | – | – |
 | set extension policy | ✓ | ✓ | – | – | – | – | – |
@@ -82,7 +82,7 @@ nobody else has any rank (§4.2).
 ## 4. Channels
 
 ```
-/create NAME [topic words…] [readonly=on] [expire=10m] [e2e=on]
+/create NAME [topic words…] [readonly=on] [expire=10m] [e2e=on] [store=peers]
 /channels                   list yours (server admins see all)
 /topic New topic            mod+
 /members                    who is in here, roles, who's online, who's muted
@@ -103,6 +103,7 @@ post; everyone else reads.
 /settings                              show
 /settings expire=2h                    self-destruct (see §7)
 /settings readonly=on|off
+/settings store=hub|peers [purge=on]   peer storage (owner+; see §8a)
 /settings max_file_mb=200              override the server default for this channel
 /settings msg_rate=1                   messages/second per member here (mods get 3×)
 ```
@@ -319,6 +320,57 @@ hub's disk or database — but it is not magic. Who is in the channel, when, and
 how much they sent is still visible to the hub. Full design, the exact cryptography, and
 an honest list of what it doesn't cover: **ENCRYPTION.md**.
 
+## 8a. Peer-stored channels
+
+```
+/create notes store=peers                 messages stay on member devices, not hub disk
+/create vault e2e=on store=peers          combine both: no hub disk copy and hub cannot read in transit
+/settings store=peers                     switch an existing channel going forward (owner+)
+/settings store=peers purge=on            also remove the hub's older stored copy (explicit, never automatic)
+/settings store=hub                       switch back to hub storage going forward (owner+)
+/admin set store peers                    hub-wide policy: new channels must use store=peers (server owner)
+```
+
+You can also set the hub-wide policy at start-up with `bch serve -store peers`.
+
+In a `store=peers` channel, the hub relays messages live and signs each message header
+with its Ed25519 key (`hub/sign.key`, mode `0600`), but **never writes message bodies to
+disk** — not to `messages.jsonl`, `state.json`, `audit.jsonl`, or any other file. Only the
+per-channel `seq` counter and bounded header/deletion metadata (`id`, `seq`, `from`, `ts`
+for `/del`, `/purge`, and `expire`) are kept in `state.json`. Returning devices catch up
+from whichever other member device is online (`histreq`/`histdata`), verifying the hub's
+signature on every message before displaying or archiving it.
+
+**File uploads are refused** (HTTP 400) in `store=peers` channels until peer file
+streaming lands. Nothing is written to `files/`.
+
+**Default channel and guests.** The default channel cannot be `store=peers` while
+`guest_access` is on, and `guest_access` cannot be turned on while the default channel is
+`store=peers`. This keeps v1 guests working without losing replay.
+
+**What the admin gives up:**
+- No server-side message history in `messages.jsonl` (and no hub-side search or
+  `/me export` message history for those channels).
+- Message availability depends on members' devices: history survives only while at least
+  one member's device keeps a copy (in its local archive, or in memory if archiving is
+  off). When no online device holds a range, returning clients see a gap notice
+  (`N messages are not on any online device`) and retry when another device joins.
+
+**What the hub still sees:**
+- All metadata: memberships, who is online, who sent when, sequence counts, deletions,
+  and `histreq`/`histdata` traffic.
+- **Message content in transit** unless the channel is also `e2e=on`.
+
+**Peer storage is not encryption.** `store=peers` keeps message bodies off the hub's disk;
+it does not stop the hub process (or an operator watching memory/traffic) from reading
+messages as they pass through. Use `/create NAME e2e=on store=peers` when you want both.
+
+**Hub signing key.** Clients pin the hub's Ed25519 public key (`ok.hub_pub`) per hub (over
+the pinned TLS connection, or trust-on-first-use on plain TCP) and refuse to connect if it
+changes. Back up `hub/sign.key` with `cert.pem`/`key.pem`; if it is lost and regenerated,
+each client must explicitly reset its pin with `bch -hub-key reset` (or `bch -hub-key
+<new-base64-key>`).
+
 ## 9. Limits — what stops what
 
 Three levels, most specific non-zero value wins: **server default → channel override →
@@ -459,9 +511,10 @@ The hub owner can change all settings. Server admins can set `ext_policy`.
 |---|---|---|
 | `registration` | `invite` / `admin` / `open` | who can create accounts (§5) |
 | `allow_user_channels` | on/off | may ordinary users `/create`? |
-| `default_channel` | channel name | where guests and admin-created users land |
-| `guest_access` | on/off | accept `-token` / v1 clients |
+| `default_channel` | channel name | where guests and admin-created users land (cannot be `store=peers` while `guest_access` is on) |
+| `guest_access` | on/off | accept `-token` / v1 clients (cannot be turned on while `default_channel` is `store=peers`) |
 | `legacy_token` | text or `new` | the guest token |
+| `store` | `hub` / `peers` | default `hub` (either allowed); `peers` makes `store=peers` the only choice for new channels and blocks switching channels to `hub` (§8a). Same as `bch serve -store` |
 | `max_users`, `max_channels` | numbers | ceilings |
 | `ext_policy` | `any` (default), `none`, or comma-separated IDs | local process extensions allowed to run in the Go clients |
 | `public_addr` | `HOST` or `HOST:PORT`, `-` to clear | the address people outside your network use; goes first in invite links. Same as `bch serve -public-addr` |
@@ -505,16 +558,17 @@ removes the latter; `/admin users` shows who holds what; lower `quota_mb` or set
 `expire` on the noisy channels.
 
 **Move the hub to another machine.** Copy the whole `hub/` directory (`state.json`,
-`messages.jsonl`, `audit.jsonl`, `files/`, and `cert.pem`/`key.pem` if TLS). Clients
-reconnect to the new address; sessions stay valid because they live in `state.json`.
+`messages.jsonl`, `audit.jsonl`, `sign.key`, `files/`, and `cert.pem`/`key.pem` if TLS). Clients
+reconnect to the new address; sessions and signing-key pins stay valid because they live in `state.json` and `sign.key`.
 
 ## 14. Data layout and backups
 
 ```
 ~/backchannel/hub/
-  state.json        export signing key, users (hashed passwords), channels and DMs, memberships, bans, invites, DM links (hashed), sessions (hashed), settings
-  messages.jsonl    messages and file announcements; compacted automatically
+  state.json        export signing key, users (hashed passwords), channels and DMs, memberships, bans, invites, DM links (hashed), sessions (hashed), settings, peer-channel seq/deletion metadata
+  messages.jsonl    messages and file announcements for hub-stored channels; compacted automatically (never holds store=peers message bodies)
   audit.jsonl       append-only audit trail
+  sign.key          Ed25519 hub signing key (0600) for peer-stored message headers — losing it breaks every client's pinned signing key
   files/            <id>_<name> + <id>.sha256 sidecars
   exports/          account exports waiting for download (10 minutes at most); emptied at start
   cert.pem key.pem  TLS identity (-tls/-public) — losing these changes the fingerprint every client pinned
@@ -539,3 +593,5 @@ rename), so a copy is always a consistent snapshot. The hub also saves on Ctrl-C
   ordinary channel, and the member list in `state.json` says who talks to whom in every
   DM, encrypted or not.
 - Self-destruct is housekeeping, not a security boundary (§7).
+- Peer storage (`store=peers`, §8a) keeps messages off hub disk, not unreadable in
+  transit; combine with `e2e=on` when the hub itself should not see plaintext.

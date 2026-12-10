@@ -153,14 +153,27 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				return fail(codeBadArg, "expire: 10m, 2h, 7d, 1w or off")
 			}
 		}
+		store := strings.ToLower(arg("store"))
+		if store == "" {
+			store = storeMode(S.Store)
+		}
+		if store != storeHub && store != storePeers {
+			return fail(codeBadArg, "store: hub or peers")
+		}
+		if !canUseChannelStore(store, S) {
+			return fail(codeBadArg, "this hub requires store=peers for new channels")
+		}
 		ch := h.newChannel(cn, s.user.ID)
 		ch.Topic = arg("topic")
 		ch.Readonly = arg("readonly") == "on"
 		ch.ExpireSec, _ = parseExpire(arg("expire"))
+		if store == storePeers {
+			ch.Store = storePeers
+		}
 		if arg("e2e") == "on" {
 			ch.E2E, ch.KeyEpoch = true, 1
 		}
-		h.audit(s.user, "create", "", ch, fmt.Sprintf("expire=%s e2e=%v", fmtExpire(ch.ExpireSec), ch.E2E))
+		h.audit(s.user, "create", "", ch, fmt.Sprintf("expire=%s e2e=%v store=%s", fmtExpire(ch.ExpireSec), ch.E2E, storeMode(ch.Store)))
 		h.save()
 		info := h.chanInfoFor(s.user, ch)
 		// the creator's other connected devices learn about it now, not at next login
@@ -308,7 +321,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if !canGrantChannelRole(s.user, inv.Role) {
 			return fail(codePerm, "bot accounts cannot join as channel admins")
 		}
-		ch.Members[s.user.ID] = &Membership{Role: inv.Role, JoinedAt: now, InvitedBy: inv.CreatedBy}
+		ch.Members[s.user.ID] = &Membership{Role: inv.Role, JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: inv.CreatedBy}
 		h.consumeInvite(inv)
 		h.audit(s.user, "join", s.user.Name, ch, "invite from "+h.nameOf(inv.CreatedBy))
 		h.save()
@@ -404,7 +417,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if ch.Members[t.ID] != nil {
 			return ok(t.Name + " is already in #" + ch.Name)
 		}
-		ch.Members[t.ID] = &Membership{Role: "member", JoinedAt: now, InvitedBy: s.user.ID}
+		ch.Members[t.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: s.user.ID}
 		h.audit(s.user, "add", t.Name, ch, "")
 		h.save()
 		h.toUser(t.ID, Msg{T: "invited", Ch: ch.Name, By: s.user.Name, Channels: []ChanInfo{h.chanInfoFor(t, ch)}}, nil)
@@ -569,17 +582,38 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				break
 			}
 		}
-		if found == nil || found.T == "deleted" {
+		if found != nil && found.T != "deleted" {
+			own := found.From == s.user.Name
+			if !own && !can(rank, actDelAny) {
+				return fail(codePerm, "you can only delete your own messages")
+			}
+			h.tombstone(ch, id, s.user.Name)
+			h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: id, By: s.user.Name})
+			if !own {
+				h.audit(s.user, "del", found.From, ch, fmt.Sprintf("#%d", id))
+			}
+			return ok(fmt.Sprintf("deleted #%d", id))
+		}
+		var pfound *PeerMsg
+		for i := range ch.PeerMeta {
+			if ch.PeerMeta[i].ID == id {
+				pfound = &ch.PeerMeta[i]
+				break
+			}
+		}
+		if pfound == nil || h.peerIsDeleted(ch, pfound.ID, pfound.Seq) {
 			return fail(codeNotFound, "no such message in #"+ch.Name)
 		}
-		own := found.From == s.user.Name
+		own := pfound.From == s.user.Name
 		if !own && !can(rank, actDelAny) {
 			return fail(codePerm, "you can only delete your own messages")
 		}
-		h.tombstone(ch, id, s.user.Name)
-		h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: id, By: s.user.Name})
+		pm := *pfound
+		h.peerMarkDeleted(ch, pm.ID, pm.Seq)
+		h.save()
+		h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: pm.ID, Seq: pm.Seq, By: s.user.Name})
 		if !own {
-			h.audit(s.user, "del", found.From, ch, fmt.Sprintf("#%d", id))
+			h.audit(s.user, "del", pm.From, ch, fmt.Sprintf("#%d", id))
 		}
 		return ok(fmt.Sprintf("deleted #%d", id))
 
@@ -588,13 +622,20 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if e != nil {
 			return *e
 		}
-		var ids []int64
+		var ids, seqs []int64
+		var peerDels []PeerDel
 		ms := h.msgs[ch.ID]
+		pm := ch.PeerMeta
 		switch {
 		case arg("user") != "":
 			for _, x := range ms {
 				if x.T != "deleted" && strings.EqualFold(x.From, arg("user")) {
 					ids = append(ids, x.ID)
+				}
+			}
+			for _, x := range pm {
+				if strings.EqualFold(x.From, arg("user")) {
+					peerDels = append(peerDels, PeerDel{ID: x.ID, Seq: x.Seq})
 				}
 			}
 		case arg("before") != "":
@@ -604,8 +645,19 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 					ids = append(ids, x.ID)
 				}
 			}
+			for _, x := range pm {
+				if x.ID < b {
+					peerDels = append(peerDels, PeerDel{ID: x.ID, Seq: x.Seq})
+				}
+			}
 		case arg("last") != "":
 			n := atoi("last", 0)
+			if len(pm) > 0 {
+				for i := len(pm) - 1; i >= 0 && n > 0; i-- {
+					peerDels = append(peerDels, PeerDel{ID: pm[i].ID, Seq: pm[i].Seq})
+					n--
+				}
+			}
 			for i := len(ms) - 1; i >= 0 && n > 0; i-- {
 				if ms[i].T != "deleted" {
 					ids = append(ids, ms[i].ID)
@@ -618,23 +670,66 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		for _, id := range ids {
 			h.tombstone(ch, id, s.user.Name)
 		}
+		for _, d := range peerDels {
+			h.peerMarkDeleted(ch, d.ID, d.Seq)
+			ids = append(ids, d.ID)
+			seqs = append(seqs, d.Seq)
+		}
+		if len(peerDels) > 0 {
+			h.save()
+		}
 		if len(ids) > 0 {
-			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, By: s.user.Name})
+			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, Seqs: seqs, By: s.user.Name})
 		}
 		h.audit(s.user, "purge", arg("user"), ch, fmt.Sprintf("%d messages", len(ids)))
 		return ok(fmt.Sprintf("purged %d messages", len(ids)))
 
 	case "settings":
-		ch, _, e := chCtx(actSettings)
+		ch, rank, e := chCtx(actSettings)
 		if e != nil {
 			return *e
 		}
 		if len(args) == 0 {
 			return Msg{T: "res", RID: m.RID, OK: true, Lines: []string{
-				fmt.Sprintf("#%s settings — expire=%s  max_file_mb=%d  msg_rate=%g  readonly=%v   (0 = server default)",
-					ch.Name, fmtExpire(ch.ExpireSec), ch.MaxFileMB, ch.MsgRate, ch.Readonly),
+				fmt.Sprintf("#%s settings — expire=%s  max_file_mb=%d  msg_rate=%g  readonly=%v  store=%s   (0 = server default)",
+					ch.Name, fmtExpire(ch.ExpireSec), ch.MaxFileMB, ch.MsgRate, ch.Readonly, storeMode(ch.Store)),
 				"  expire: messages (and their files) self-destruct after this age — 10m, 2h, 7d, 1w, off",
+				"  store: hub (hub keeps history) or peers (devices keep history); switching to peers applies going forward (add purge=on to remove the hub's older copy)",
 				fmt.Sprintf("  e2e=%v (set at /create time only — see /e2e)", ch.E2E)}}
+		}
+		// Validate store and purge permissions/constraints before mutating anything.
+		wantStore := storeMode(ch.Store)
+		if v, hasStore := args["store"]; hasStore {
+			if !can(rank, actStore) {
+				return fail(codePerm, "channel owner or server admin only")
+			}
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != storeHub && v != storePeers {
+				return fail(codeBadArg, "store: hub or peers")
+			}
+			if v == storePeers && ch.Default && S.GuestAccess {
+				return fail(codeBadArg, "turn guest_access off before switching the default channel to store=peers")
+			}
+			if !canUseChannelStore(v, S) {
+				return fail(codeBadArg, "this hub requires store=peers")
+			}
+			wantStore = v
+		}
+		purgeHub := false
+		if v, hasPurge := args["purge"]; hasPurge {
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != "on" && v != "true" && v != "off" && v != "false" {
+				return fail(codeBadArg, "purge: on or off")
+			}
+			if v == "on" || v == "true" {
+				if !can(rank, actPurge) {
+					return fail(codePerm, "channel owner or server admin only")
+				}
+				if wantStore != storePeers {
+					return fail(codeBadArg, "purge=on is only used with store=peers")
+				}
+				purgeHub = true
+			}
 		}
 		for k, v := range args {
 			switch k {
@@ -654,16 +749,40 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				}
 			case "readonly":
 				ch.Readonly = v == "on" || v == "true"
+			case "store":
+				if wantStore == storePeers {
+					ch.Store = storePeers
+				} else {
+					ch.Store = ""
+				}
+			case "purge":
+				// handled below after applying store
 			default:
-				return fail(codeBadArg, "unknown setting "+k+" (expire, max_file_mb, msg_rate, readonly)")
+				return fail(codeBadArg, "unknown setting "+k+" (expire, max_file_mb, msg_rate, readonly, store)")
 			}
+		}
+		extra := ""
+		if purgeHub {
+			oldN := len(h.msgs[ch.ID])
+			for _, x := range h.msgs[ch.ID] {
+				if x.T == "file" && x.FID != "" {
+					h.unrefFile(x.FID, ch.ID)
+				}
+			}
+			delete(h.msgs, ch.ID)
+			if oldN > 0 {
+				h.compactLog()
+			}
+			extra = fmt.Sprintf(" · purged %d older hub-stored message(s)", oldN)
+		} else if _, hasStore := args["store"]; hasStore && ch.isPeers() && len(h.msgs[ch.ID]) > 0 {
+			extra = fmt.Sprintf(" · hub still holds %d older message(s) — run /settings store=peers purge=on to remove the hub's copy", len(h.msgs[ch.ID]))
 		}
 		h.audit(s.user, "settings", "", ch, fmt.Sprint(args))
 		h.save()
 		h.expireMessages() // a shorter expiry applies immediately
 		h.toChan(ch.ID, Msg{T: "settings", Ch: ch.Name, By: s.user.Name,
-			Channels: []ChanInfo{{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Expire: ch.ExpireSec}}})
-		return ok("#" + ch.Name + " settings updated (expire=" + fmtExpire(ch.ExpireSec) + ")")
+			Channels: []ChanInfo{{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Expire: ch.ExpireSec, Store: storeMode(ch.Store)}}})
+		return ok("#" + ch.Name + " settings updated (expire=" + fmtExpire(ch.ExpireSec) + " store=" + storeMode(ch.Store) + ")" + extra)
 
 	case "e2epeers":
 		ch, _, e := chCtx(actMembers)
@@ -865,7 +984,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		u := h.newUserHashed(un, passHash, "user", s.user.ID)
 		u.Bot = arg("bot") == "on"
 		if def := h.defaultChan(); def != nil {
-			def.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, InvitedBy: s.user.ID}
+			def.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: def.Seq, InvitedBy: s.user.ID}
 		}
 		h.audit(s.user, "useradd", u.Name, nil, "")
 		h.save()
@@ -1185,6 +1304,7 @@ func (h *hub) removeChannel(ch *Channel, by *User) {
 		}
 	}
 	delete(h.presence, ch.ID)
+	h.cancelPeerReqsForChan(ch.ID)
 	delete(h.st.Channels, ch.ID)
 	delete(h.chByName, ch.Name)
 	h.save()
@@ -1214,7 +1334,7 @@ func (h *hub) settingsLines() []string {
 	d := func(n any) string { return fmt.Sprint(n) }
 	rows := []row{
 		r("access", "registration", S.Registration, "guest_access", fmt.Sprint(S.GuestAccess), "allow_user_channels", fmt.Sprint(S.AllowUserChannels)),
-		r("", "default_channel", S.DefaultChannel, "legacy_token", S.LegacyToken),
+		r("", "default_channel", S.DefaultChannel, "legacy_token", S.LegacyToken, "store", storeMode(S.Store)),
 		r("", "ext_policy", extensionPolicy(S.ExtPolicy)),
 		r("size", "max_users", d(S.MaxUsers), "max_channels", d(S.MaxChannels)),
 		r("network", "public_addr", orDash(S.PublicAddr), "portmap", onOff(h.portmapWanted()), "typing", onOff(!S.NoTyping)),
@@ -1301,11 +1421,21 @@ func (h *hub) applySetting(k, v string) string {
 		if k == "allow_user_channels" {
 			S.AllowUserChannels = b
 		} else {
+			if b {
+				if def := h.defaultChan(); def != nil && def.isPeers() {
+					return "the default channel uses store=peers; switch it to hub or change default_channel before turning guest_access on"
+				}
+			}
 			S.GuestAccess = b
 			if b && S.LegacyToken == "" {
 				S.LegacyToken = randHex(6)
 			}
 		}
+	case "store":
+		if v != storeHub && v != storePeers {
+			return "store: hub or peers"
+		}
+		S.Store = v
 	case "typing":
 		b, ok := onoff()
 		if !ok {
@@ -1331,6 +1461,9 @@ func (h *hub) applySetting(k, v string) string {
 		ch := h.chanByName(v)
 		if ch == nil || ch.isDM() {
 			return "no such channel"
+		}
+		if ch.isPeers() && S.GuestAccess {
+			return "can't make a peer-stored channel the default while guest_access is on"
 		}
 		for _, c := range h.st.Channels {
 			c.Default = false

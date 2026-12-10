@@ -1,0 +1,41 @@
+{
+  "note": "made by code/peers_vectors_test.go; see PROTOCOL.md for the byte-for-byte format",
+  "seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "hub_pub": "F8t5+ytBIPKx7GXkGY1uCLKOgT/rAeSkAIObheGAgM4",
+  "hub_pub_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+  "domain_hex": "6263682d6d73672d7369672d763100",
+  "cases": [
+    {
+      "name": "plain-utf8",
+      "uid": "2.1700000000000",
+      "seq": 7,
+      "id": 42,
+      "ts": 1700000001234,
+      "kind": "msg",
+      "from": "ann",
+      "bot": false,
+      "epoch": 0,
+      "text": "peer-stored message · ünïcode ✓",
+      "body_sha256_hex": "50ba9b79785ad6d0d2bf1fd1306af580fbff694c2c35288e98890739ac64ee48",
+      "payload_hex": "6263682d6d73672d7369672d7631000000000f322e313730303030303030303030300000000000000007000000000000002a0000018bcfe56cd2000000036d736700000003616e6e000000000050ba9b79785ad6d0d2bf1fd1306af580fbff694c2c35288e98890739ac64ee48",
+      "sig": "zeRpPD9HVe3uFhkMKT+0zpg1GkSpZrURwag4xJSPnUvKPBprghZbUYT2uffeKNgJNGsb0NushabMWw2pxpvOAQ",
+      "sig_hex": "cde4693c3f4755edee16190c293fb4ce98351a44a966b511c1a838c4948f9d4bca3c1a6b82165b5184f6b9f7de28d809346b1bd0dbac85a6cc5b0da9c69bce01"
+    },
+    {
+      "name": "e2e-bot",
+      "uid": "9.1700000005000",
+      "seq": 1,
+      "id": 99,
+      "ts": 1700000099999,
+      "kind": "msg",
+      "from": "ci-bot",
+      "bot": true,
+      "epoch": 3,
+      "text": "V0mUv8E502U17LP2q8ra5gqwP+3DanOztrwA0gBr0jKZYCd8Q4DLdxOKJ68Ed5WOM8Llzq8rZ/p08IqQIHbAcrbb+ZJT",
+      "body_sha256_hex": "970f260ca8fb841795440c98b0a6beac6dc5fda597068e7592a11e023dbfd9ff",
+      "payload_hex": "6263682d6d73672d7369672d7631000000000f392e31373030303030303035303030000000000000000100000000000000630000018bcfe6ee9f000000036d73670000000663692d626f740100000003970f260ca8fb841795440c98b0a6beac6dc5fda597068e7592a11e023dbfd9ff",
+      "sig": "2p8ywJ4TnXUYuQVCboyP4pSYa2PpCjSITXkeoot28nx6J2nI66M1nQP2hObPAs+2AFD7ChiHHrnCSbdCzDJiBQ",
+      "sig_hex": "da9f32c09e139d7518b905426e8c8fe294986b63e90a34884d791ea28b76f27c7a2769c8eba3359d03f684e6cf02cfb60050fb0a18871eb9c249b742cc326205"
+    }
+  ]
+}

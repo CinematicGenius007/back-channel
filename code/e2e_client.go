@@ -191,6 +191,7 @@ func (c *client) onKeyShare(m Msg) {
 	ch.keyReqSent = false
 	pending := ch.pendingEnc
 	ch.pendingEnc = nil
+	peersSortPending(ch, pending)
 	for _, pm := range pending {
 		c.renderMsg(ch, pm)
 	}
