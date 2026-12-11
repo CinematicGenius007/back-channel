@@ -13,14 +13,26 @@ import (
 
 // prompt collects one or more hidden-input answers (passwords) from the input line.
 type prompt struct {
-	labels  []string
-	answers []string
-	done    func([]string)
+	labels   []string
+	answers  []string
+	done     func([]string)
+	recovery bool
+}
+
+func hasBackupArguments(line string) bool {
+	f := fields(line)
+	return len(f) > 3 && strings.EqualFold(f[0], "/e2e") && strings.EqualFold(f[1], "backup")
 }
 
 func (c *client) ask(labels []string, done func([]string)) {
 	c.pending = &prompt{labels: labels, done: done}
 	c.ui.secret(true)
+	c.ui.setPrompt(labels[0] + " ")
+}
+
+// askPlain is ask with the answers shown as they are typed (confirmations, not secrets).
+func (c *client) askPlain(labels []string, done func([]string)) {
+	c.pending = &prompt{labels: labels, done: done}
 	c.ui.setPrompt(labels[0] + " ")
 }
 
@@ -59,32 +71,21 @@ func (c *client) handleInput(line string) bool {
 	if line == "" {
 		return true
 	}
+	line = c.expandPackAlias(line)
+	if hasBackupArguments(line) {
+		c.sys("Use /e2e backup restore and enter the recovery code at the hidden prompt.")
+		return true
+	}
+	if screen, ok := c.ui.(interface{ appCommand(string) bool }); ok && screen.appCommand(line) {
+		return true
+	}
 	// drop-in: a bare path to an existing file gets sent as a file
 	if p := asFilePath(line); p != "" {
 		go c.sendFile(p)
 		return true
 	}
 	if !strings.HasPrefix(line, "/") {
-		if c.active == nil || c.active.name == "…" {
-			c.sys("not in a channel — /join CODE first")
-			return true
-		}
-		if len(line) > int(c.maxMsg.Load()) {
-			c.sys(fmt.Sprintf("too long for one message (hub limit %s) — send it as a file", humanSize(c.maxMsg.Load())))
-			return true
-		}
-		text, epoch, ok := c.encryptForSend(c.active, line)
-		if !ok {
-			c.sys("no channel key yet for #" + c.active.name + " — /e2e status")
-			return true
-		}
-		ch := ""
-		if !c.legacy {
-			ch = c.active.name
-		}
-		if err := c.write(Msg{T: "msg", Ch: ch, Text: text, Epoch: epoch}); err != nil {
-			c.sys("not sent (offline): " + line)
-		}
+		c.sendTypedText(line, 0)
 		return true
 	}
 	cmd, arg, _ := strings.Cut(line[1:], " ")
@@ -103,10 +104,33 @@ func (c *client) handleInput(line string) bool {
 	}
 
 	switch cmd {
+	case "ext":
+		c.extensionCommand(f)
+	case "pack":
+		c.packCommand(f)
+	case "snippet":
+		c.packSnippet(arg)
 	case "q", "quit", "exit":
 		return false
 	case "help", "h", "?":
 		c.help(arg)
+	case "reply":
+		i := strings.IndexAny(arg, " \t\r\n")
+		if i < 0 {
+			c.sys("usage: /reply #id TEXT")
+			return true
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(arg[:i], "#"), 10, 64)
+		body := strings.TrimSpace(arg[i:])
+		if err != nil || id <= 0 || body == "" {
+			c.sys("usage: /reply #id TEXT")
+			return true
+		}
+		if !c.hubHas(capReply) {
+			c.sys("this hub does not support replies")
+			return true
+		}
+		c.sendTypedText(body, id)
 
 	// ---- channels ----------------------------------------------------------------
 	case "c", "ch", "switch", "go":
@@ -126,8 +150,12 @@ func (c *client) handleInput(line string) bool {
 				return
 			}
 			for _, ci := range m.Channels {
+				known := c.chanByName(ci.Name) != nil
 				ch := c.applyInfo(ci)
 				line := fmt.Sprintf("#%-16s %-8s %3d members", ci.Name, ci.Role, ci.Members)
+				if ci.Store == storePeers {
+					line += "  peers"
+				}
 				if ci.Readonly {
 					line += "  read-only"
 				}
@@ -138,15 +166,15 @@ func (c *client) handleInput(line string) bool {
 					line += "  — " + ci.Topic
 				}
 				c.addLine(c.active, "  "+line)
-				if ch.lastRead == 0 && ch.lastID == 0 {
-					c.write(Msg{T: "sub", Ch: ch.name, Since: 0})
+				if !known { // a channel this client hasn't opened yet
+					c.subscribe(ch)
 				}
 			}
 			c.drawBar()
 		})
 	case "create":
 		if len(f) == 0 {
-			c.sys("usage: /create NAME [topic words…] [readonly=on] [e2e=on] [expire=10m|2h|7d]")
+			c.sys("usage: /create NAME [topic words…] [readonly=on] [e2e=on] [store=peers] [expire=10m|2h|7d]")
 			return true
 		}
 		args, plain := kv(f[1:])
@@ -155,10 +183,10 @@ func (c *client) handleInput(line string) bool {
 		c.cmd("create", args, c.onCreated)
 	case "join":
 		if arg == "" {
-			c.sys("usage: /join INVITE-CODE")
+			c.sys("usage: /join INVITE-CODE (or the bch://join link)")
 			return true
 		}
-		c.cmd("join", map[string]string{"code": arg}, c.onJoined)
+		c.cmd("join", map[string]string{"code": codeFrom(arg)}, c.onJoined)
 	case "leave":
 		if c.active == nil {
 			return true
@@ -167,9 +195,11 @@ func (c *client) handleInput(line string) bool {
 		c.cmd("leave", nil, func(m Msg) {
 			c.printRes(m)
 			if m.OK {
-				c.dropChan(leaving, "left #"+leaving.name)
+				c.dropChan(leaving, "left "+leaving.label())
 			}
 		})
+	case "dm":
+		c.dmCmd(f)
 	case "delete":
 		c.cmd("delete", map[string]string{"confirm": arg}, nil)
 	case "topic":
@@ -297,8 +327,8 @@ func (c *client) handleInput(line string) bool {
 			c.sys("usage: /register INVITE-CODE USERNAME")
 			return true
 		}
-		code, user := f[0], f[1]
-		c.ask([]string{"choose a password (8+ chars):", "repeat it:"}, func(a []string) {
+		code, user := codeFrom(f[0]), f[1]
+		c.ask([]string{"choose a password (10+ chars):", "repeat it:"}, func(a []string) {
 			if a[0] != a[1] {
 				c.sys("passwords don't match")
 				return
@@ -306,12 +336,18 @@ func (c *client) handleInput(line string) bool {
 			go c.loginAndReconnect(Auth{Invite: code, User: user, Pass: a[0]})
 		})
 	case "passwd":
-		c.ask([]string{"current password:", "new password (8+ chars):", "repeat new password:"}, func(a []string) {
+		// Other sessions are signed out unless "/passwd keep".
+		args := map[string]string{}
+		if strings.TrimSpace(arg) == "keep" {
+			args["keep"] = "on"
+		}
+		c.ask([]string{"current password:", "new password (10+ chars):", "repeat new password:"}, func(a []string) {
 			if a[1] != a[2] {
 				c.sys("new passwords don't match")
 				return
 			}
-			c.cmd("passwd", map[string]string{"old": a[0], "new": a[1]}, nil)
+			args["old"], args["new"] = a[0], a[1]
+			c.cmd("passwd", args, nil)
 		})
 	case "sessions":
 		args := map[string]string{}
@@ -335,6 +371,10 @@ func (c *client) handleInput(line string) bool {
 	// ---- server admin ------------------------------------------------------------
 	case "admin", "a":
 		c.adminCmd(f)
+	case "useradd":
+		c.adminCmd(append([]string{"useradd"}, f...))
+	case "me":
+		c.meCmd(f)
 
 	// ---- files -------------------------------------------------------------------
 	case "send", "s", "f":
@@ -363,28 +403,7 @@ func (c *client) handleInput(line string) bool {
 		}
 		openFolder(dir)
 	case "watch":
-		name := arg
-		if name == "" && c.active != nil {
-			name = c.active.name
-		}
-		on := !c.watched(name)
-		c.update(func(cf *Config) {
-			var w []string
-			for _, x := range cf.Watch {
-				if !strings.EqualFold(x, name) {
-					w = append(w, x)
-				}
-			}
-			if on {
-				w = append(w, name)
-			}
-			cf.Watch = w
-		})
-		if on {
-			c.sys("#" + name + ": files now auto-download even when it's not the active channel")
-		} else {
-			c.sys("#" + name + ": auto-download only while active")
-		}
+		c.watchCmd(arg)
 
 	// ---- clipboard ---------------------------------------------------------------
 	case "paste", "pa":
@@ -435,29 +454,20 @@ func (c *client) handleInput(line string) bool {
 	case "unverify":
 		c.unverifyCmd(arg)
 	case "notify":
-		switch arg {
-		case "test":
-			go func() {
-				if err := desktopNotify(appName, "test notification from "+c.snapshot().Name); err != nil {
-					c.events <- Msg{T: "_sys", Text: "desktop notification failed: " + err.Error()}
-				}
-			}()
-			c.sys("sent a test notification")
-			return true
-		case "off", "desktop", "on", "":
-		default:
-			c.sys("usage: /notify on|desktop|off|test")
+		c.notifyCmd(arg)
+	case "typing":
+		c.typingCmd(arg)
+	case "find":
+		if len(f) > 0 && strings.EqualFold(f[0], "all") {
+			c.findAll(strings.TrimSpace(arg[len(f[0]):]))
 			return true
 		}
-		c.update(func(cf *Config) {
-			cf.Notify = arg
-			if arg == "on" {
-				cf.Notify = ""
-			}
-		})
-		c.sys(map[string]string{"off": "notifications off", "desktop": "desktop notifications on (bell too)",
-			"on": "bell on, desktop notifications off", "": "bell on, desktop notifications off"}[arg])
-	case "manage", "theme", "mouse", "find":
+		c.sys("/find TEXT is part of the full-screen interface — start bch without -classic (/find all TEXT searches the archive here too)")
+	case "archive":
+		c.archiveCmd(arg)
+	case "export":
+		c.exportCmd(arg)
+	case "manage", "theme", "mouse":
 		c.sys("/" + cmd + " is part of the full-screen interface — start bch without -classic")
 	case "clear":
 		if c.active != nil {
@@ -466,7 +476,13 @@ func (c *client) handleInput(line string) bool {
 		c.ui.clear()
 		c.drawBar()
 	default:
-		c.sys("unknown command /" + cmd + " — /help")
+		channel := ""
+		if c.active != nil && c.active.kind != kindDM && extensionChannel("#"+c.active.name) {
+			channel = "#" + c.active.name
+		}
+		if c.extensions == nil || !c.extensions.command(cmd, arg, channel) {
+			c.sys("unknown command /" + cmd + " — /help")
+		}
 	}
 	return true
 }
@@ -478,7 +494,7 @@ func (c *client) onJoined(m Msg) {
 	}
 	for _, ci := range m.Channels {
 		ch := c.applyInfo(ci)
-		c.write(Msg{T: "sub", Ch: ch.name, Since: ch.lastID})
+		c.subscribe(ch)
 		c.switchTo(ch)
 	}
 }
@@ -495,6 +511,100 @@ func (c *client) onCreated(m Msg) {
 	c.onJoined(m)
 }
 
+// dmCmd is /dm NAME, /dm link, /dm CODE and /dm bch://dm?… .
+func (c *client) dmCmd(f []string) {
+	if len(f) == 0 {
+		c.sys("usage: /dm NAME  |  /dm link  (make a one-time link)  |  /dm LINK  (open someone's link)")
+		return
+	}
+	if c.legacy || !c.hubHas(capDM) {
+		c.sys("this hub doesn't support direct messages (it is older than 2.1)")
+		return
+	}
+	arg := f[0]
+	extra, _ := kv(f[1:]) // e2e=off, store=hub
+	withArgs := func(m map[string]string) map[string]string {
+		if extra["e2e"] == "off" {
+			m["e2e"] = "off"
+		}
+		if v := extra["store"]; v != "" {
+			m["store"] = v
+		}
+		return m
+	}
+	switch {
+	case strings.EqualFold(arg, "link"):
+		c.cmd("dmlink", nil, nil)
+	case isDMLink(arg) || isJoinLink(arg):
+		l, err := parseDMLink(arg)
+		if err != nil {
+			c.sys(err.Error())
+			return
+		}
+		if !linkForThisHub(l.FP, c.snapshot()) {
+			c.sys("that link is for another hub")
+			return
+		}
+		c.cmd("dm", withArgs(map[string]string{"link": l.Code}), c.onDM)
+	case looksLikeCode(arg):
+		// A code can also be a valid username ("abcd-efghi"); if the hub knows no such
+		// link, try the name before giving up.
+		name := strings.ToLower(arg)
+		c.cmd("dm", withArgs(map[string]string{"link": arg}), func(m Msg) {
+			if !m.OK && m.Code == codeNotFound && validName(name, 2, 24, true) {
+				c.cmd("dm", withArgs(map[string]string{"name": name}), c.onDM)
+				return
+			}
+			c.onDM(m)
+		})
+	default:
+		c.cmd("dm", withArgs(map[string]string{"name": strings.TrimPrefix(arg, "@")}), c.onDM)
+	}
+}
+
+// onDM handles the reply to `cmd dm`. The device that created the DM generates its
+// first e2e key, exactly as /create NAME e2e=on does; a reopened DM keeps its key.
+func (c *client) onDM(m Msg) {
+	if !m.OK {
+		c.printRes(m)
+		return
+	}
+	if m.Args["created"] == "on" {
+		c.initCreatedE2EKeys(m.Channels)
+	}
+	for _, ci := range m.Channels {
+		ch := c.applyInfo(ci)
+		c.subscribe(ch)
+		c.switchTo(ch)
+		c.sys("direct messages with " + ch.peer)
+	}
+}
+
+// looksLikeCode matches the invite/DM-link code shape XXXX-XXXXX.
+func looksLikeCode(s string) bool {
+	if len(s) != 10 || s[4] != '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if i != 4 && !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// linkForThisHub says whether a link's fingerprint fits the hub this client is
+// connected to: no fingerprint for a plain-TCP hub, and the pinned one (when this
+// device pinned one) for a TLS hub. Case and ":" separators are ignored.
+func linkForThisHub(linkFP string, cfg Config) bool {
+	if (linkFP != "") != cfg.TLS {
+		return false
+	}
+	norm := func(s string) string { return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), ":", "")) }
+	return cfg.FP == "" || norm(linkFP) == norm(cfg.FP)
+}
+
 func (c *client) cycle(d int) {
 	if len(c.chans) < 2 || c.active == nil {
 		return
@@ -509,7 +619,7 @@ func (c *client) cycle(d int) {
 
 func (c *client) adminCmd(f []string) {
 	if len(f) == 0 {
-		c.sys("/admin users | useradd NAME [PASS] | ban NAME [days] [reason] | unban NAME | mod NAME key=value… | audit [N] [user=X] [ch=Y] | stats | set [KEY VALUE] | prune")
+		c.sys("/admin users | useradd NAME [PASS] | ban NAME [days] [reason] | unban NAME | mod NAME key=value… | audit [N] [user=X] [ch=Y] | stats (or status) | set [KEY VALUE] | prune | restore FILE")
 		return
 	}
 	sub, rest := f[0], f[1:]
@@ -518,12 +628,16 @@ func (c *client) adminCmd(f []string) {
 		c.cmd("users", nil, nil)
 	case "useradd", "adduser":
 		if len(rest) == 0 {
-			c.sys("usage: /admin useradd NAME [PASSWORD]  (a password is generated if omitted)")
+			c.sys("usage: /admin useradd NAME [PASSWORD] [bot=on|off]  (a password is generated if omitted)")
 			return
 		}
 		args := map[string]string{"name": rest[0]}
-		if len(rest) > 1 {
-			args["pass"] = rest[1]
+		for _, word := range rest[1:] {
+			if v, found := strings.CutPrefix(word, "bot="); found {
+				args["bot"] = v
+			} else if _, set := args["pass"]; !set {
+				args["pass"] = word
+			}
 		}
 		c.cmd("useradd", args, nil)
 	case "ban":
@@ -557,7 +671,7 @@ func (c *client) adminCmd(f []string) {
 			args["n"] = plain[0]
 		}
 		c.cmd("audit", args, nil)
-	case "stats":
+	case "stats", "status":
 		c.cmd("stats", nil, nil)
 	case "set":
 		args := map[string]string{}
@@ -570,6 +684,21 @@ func (c *client) adminCmd(f []string) {
 		c.cmd("set", args, nil)
 	case "prune":
 		c.cmd("prune", nil, nil)
+	case "restore":
+		if len(rest) == 0 {
+			c.sys("usage: /admin restore FILE   (a zip made by /me export on this hub)")
+			return
+		}
+		p := asFilePath(strings.Join(rest, " "))
+		if p == "" {
+			c.sys("no such file: " + strings.Join(rest, " "))
+			return
+		}
+		if c.legacy || !c.hubHas(capMe) {
+			c.sys("this hub can't restore accounts (it is older than 2.1)")
+			return
+		}
+		go c.restoreAccount(p)
 	default:
 		c.sys("unknown admin command — /admin")
 	}
@@ -620,12 +749,12 @@ func (c *client) get(arg string) {
 		return
 	}
 	go func() {
-		p, err := c.download(m)
+		p, nonce, err := c.downloadFile(m)
 		c.status("")
 		if err != nil {
 			c.events <- Msg{T: "_sys", Text: "download failed: " + err.Error()}
 		} else {
-			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Text: p}
+			c.events <- Msg{T: "_saved", Ch: m.Ch, ID: m.ID, Seq: m.Seq, TS: m.TS, FID: m.FID, Size: m.Size, Sha: m.Sha, Epoch: m.Epoch, Text: p, localNonce: nonce}
 		}
 	}()
 }
@@ -684,25 +813,41 @@ var builtins = map[string]bool{}
 func isBuiltin(cmd string) bool { return builtins[cmd] }
 
 func init() {
-	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a send s f get g open o watch paste pa copy y clip e2e verify unverify notify clear find") {
+	for _, k := range strings.Fields("q quit exit help h c ch switch go n next p prev manage theme mouse channels list ls create join dm leave delete topic members m who w invite invites revoke add kick ban unban bans mute unmute role transfer del rm purge settings login register passwd sessions logout admin a useradd me send s f get g open o watch paste pa copy y clip e2e verify unverify notify typing clear find archive export pack snippet ext reply") {
 		builtins[k] = true
 	}
 }
 
 func (c *client) help(topic string) {
+	var extensionLines []string
+	if c.extensions != nil {
+		extensionLines = c.extensions.commandHelp(strings.ToLower(strings.TrimPrefix(topic, "/")))
+		if topic != "" && len(extensionLines) > 0 {
+			for _, line := range extensionLines {
+				c.addLine(c.active, line)
+			}
+			return
+		}
+	}
 	lines := []string{
 		bold("channels") + "   /1 … /9  /n  /p  /c NAME  (or just /NAME)   /channels   /join CODE   /leave   /who   /members",
-		bold("files") + "      drag a file in + Enter   /send PATH   /get [#id]   /open [#id]   /watch [NAME]   (outbox/<channel>/ also works)",
+		bold("files") + "      drag a file in + Enter   /send PATH   /get [#id]   /open [#id]   /watch [NAME] [device]   (outbox/<channel>/ also works)",
 		bold("clipboard") + "  /paste (clipboard → channel)   /copy [#id] (message → clipboard)   /clip on|off|push|pull (sync between my devices)",
-		bold("messages") + "   /del #id   @NAME to mention   /notify on|desktop|off|test   /clear",
+		bold("direct") + "     /dm NAME (someone you share a channel with)   /dm link (one-time link for anyone else)   /dm LINK   /c @NAME",
+		bold("messages") + "   /reply #id TEXT   /del #id   @NAME to mention   /notify on|desktop|off|test   /typing on|off   /clear",
+		bold("settings") + "   /theme NAME   /mouse on|off   /notify …   /typing …   /watch …   are saved to your account and follow you to",
+		"           your other devices; add  device  at the end for this device only, and  reset device  to follow the account again",
 		bold("encryption") + " /create NAME e2e=on   /e2e status|rotate|reshare   /verify NAME [FINGERPRINT] (compare, then mark checked)   /unverify NAME FINGERPRINT — see ENCRYPTION.md",
 		bold("mod+") + "       /topic TEXT   /invite [uses] [hours] [role]   /invites   /revoke CODE   /add NAME   /kick NAME [why]   /ban NAME [days] [why]   /unban NAME   /bans   /mute NAME [min]   /unmute NAME",
-		bold("admin+") + "     /role NAME readonly|member|mod|admin   /settings expire=10m|2h|7d|off readonly=on|off max_file_mb=N   /purge NAME|last N|before #id (owner)   /transfer NAME (owner)   /delete NAME (owner)",
-		bold("account") + "    /login NAME   /register CODE NAME   /passwd   /sessions [revoke ID]   /logout [all]",
-		bold("server") + "     /admin users|useradd|ban|unban|mod|audit|stats|set|prune   /create NAME [topic]",
+		bold("admin+") + "     /role NAME readonly|member|mod|admin   /settings expire=10m|2h|7d|off readonly=on|off store=hub|peers [purge=on] max_file_mb=N   /purge NAME|last N|before #id (owner)   /transfer NAME (owner)   /delete NAME (owner)",
+		bold("account") + "    /login NAME   /register CODE NAME   /passwd [keep]   /sessions [revoke ID]   /logout [all]",
+		bold("your data") + "  /me (account, devices, storage, channels)   /me export (zip of what the hub holds)   /me delete",
+		bold("archive") + "    /archive [status]   /archive keep=forever|90d|30d|off [channel] [device]   /export [channel] [format=md|jsonl]   /find all TEXT",
+		bold("extensions") + " /ext list|enable|disable|remove|log",
+		bold("server") + "     /admin users|useradd|ban|unban|mod|audit|stats|set|prune|restore   /create NAME [topic]",
 		dim("           /quit or Ctrl-C to leave · full docs: README.md, ADMIN-GUIDE.md"),
 	}
-	for _, l := range lines {
+	for _, l := range append(lines, extensionLines...) {
 		c.addLine(c.active, l)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -24,10 +25,15 @@ const (
 var setupNames = []string{"Hub", "Device", "Account", "Look", "Ready"}
 
 type setupResult struct {
-	kind string // "discover" | "login"
+	kind string // "discover" | "login" | "link"
 	hubs []string
 	ok   Msg
 	err  error
+
+	link  joinLink // "link": the pasted invite link and the address that answered
+	addr  string
+	last  string // the route that answered (transport.go)
+	reach bool
 }
 
 type setupFlow struct {
@@ -144,6 +150,18 @@ func (a *app) setupResult(r setupResult) {
 		s.pass.set("")
 		s.pass2.set("")
 		a.setupGo(stLook)
+	case "link":
+		// An invite link carries the hub's addresses, its fingerprint and the code, so
+		// the hub step is done and the account step opens on "invite" with the code in.
+		s.busy = false
+		pointAt(&s.cfg, r.link, r.addr, r.last)
+		s.c = a.makeClient()
+		s.mode = 1
+		s.code.set(r.link.Code)
+		a.setupGo(stDevice)
+		if !r.reach {
+			s.err = "no address in the link answered yet; will try " + r.addr
+		}
 	}
 }
 
@@ -166,7 +184,7 @@ func (a *app) hubOptions() []hubOption {
 			seen[h] = true
 		}
 	}
-	out = append(out, hubOption{label: "Type an address…", note: "host, host:port or tls://host", kind: 1})
+	out = append(out, hubOption{label: "Type an address or paste an invite link…", note: "host:port, tls://host or bch://join?…", kind: 1})
 	out = append(out, hubOption{label: "Run my own hub", note: "bch serve", kind: 2})
 	return out
 }
@@ -201,7 +219,20 @@ func (a *app) setupNext() {
 		case 1:
 			hub = strings.TrimSpace(s.addr.String())
 			if hub == "" {
-				s.err = "type the hub's address first"
+				s.err = "type the hub's address or paste an invite link first"
+				return
+			}
+			if isJoinLink(hub) {
+				l, err := parseJoinLink(hub)
+				if err != nil {
+					s.err = err.Error()
+					return
+				}
+				s.busy = true
+				go func() {
+					addr, last, ok := pickRoute(l)
+					s.results <- setupResult{kind: "link", link: l, addr: addr, last: last, reach: ok}
+				}()
 				return
 			}
 		case 2:
@@ -211,6 +242,7 @@ func (a *app) setupNext() {
 		if hub != s.cfg.Hub || s.c == nil {
 			if hub != s.cfg.Hub { // sessions and pins belong to one hub
 				s.cfg.Session, s.cfg.Token, s.cfg.FP = "", "", ""
+				s.cfg.clearRoutes()
 			}
 			s.cfg.Hub = hub
 			s.cfg.TLS = strings.HasPrefix(hub, "tls://")
@@ -230,13 +262,22 @@ func (a *app) setupNext() {
 		a.setupLogin()
 	case stLook:
 		id := themes[s.themeSel].id
+		// Chosen before this device has synced: an override for now, offered to the
+		// account on the first sync (prefs.go). The defaults are not written, so a new
+		// device that keeps them follows the account.
 		s.c.update(func(cf *Config) {
-			cf.Theme = id
-			if !a.mouse {
-				cf.Mouse = "off"
-			} else {
-				cf.Mouse = ""
+			var th, mouse json.RawMessage
+			if id != themes[0].id {
+				th = rawJSON(id)
 			}
+			if !a.mouse {
+				mouse = rawJSON("off")
+			}
+			cf.setDevicePref("theme", nil)
+			cf.setDevicePref("mouse", nil)
+			cf.setUnsyncedPref("theme", th)
+			cf.setUnsyncedPref("mouse", mouse)
+			cf.resolvePrefs()
 		})
 		a.setupGo(stReady)
 	case stReady:
@@ -267,14 +308,16 @@ func (a *app) setupLogin() {
 		auth := Auth{User: user, Pass: s.pass.String()}
 		go func() { ok, err := c.loginOnce(auth); s.results <- setupResult{kind: "login", ok: ok, err: err} }()
 	case 1:
-		code := strings.TrimSpace(s.code.String())
+		code := codeFrom(s.code.String())
 		switch {
+		case isDMLink(s.code.String()):
+			s.err = dmLinkHint
 		case code == "":
 			s.err = "paste the invite code"
 		case user == "":
 			s.err = "choose a username"
-		case len([]rune(s.pass.String())) < 8:
-			s.err = "the password needs 8 or more characters"
+		case passwordProblem(s.pass.String(), user) != "":
+			s.err = passwordProblem(s.pass.String(), user)
 		case s.pass.String() != s.pass2.String():
 			s.err = "the passwords don't match"
 		default:
@@ -542,7 +585,7 @@ func (a *app) drawSetup(cv *canvas) [2]int {
 		o := opts[min(s.hubSel, len(opts)-1)]
 		switch o.kind {
 		case 1:
-			input("address", &s.addr, false, true, "192.168.1.20 or tls://hub.example.net")
+			input("address", &s.addr, false, true, "192.168.1.20, tls://hub.example.net or bch://join?…")
 		case 2:
 			body("On the machine that should be the hub, run:  bch serve   — it appears in this list within a second or two (press r to look again). For a hub on the internet run  bch serve -public  and type tls://HOST here. PUBLIC-SERVER.md has the details.")
 		}

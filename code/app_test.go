@@ -345,9 +345,11 @@ func TestAppFormBuildsCommand(t *testing.T) {
 	r.key(keyTab)
 	r.key(keyRight) // encryption: on
 	r.key(keyTab)
+	r.key(keyRight) // storage: peers
+	r.key(keyTab)
 	r.key(keyRight) // self-destruct: 10m
 	r.key(keyRight) // 2h
-	if got := r.a.form.build(r.a.form.values()); got != "/create launch q4 launch e2e=on expire=2h" {
+	if got := r.a.form.build(r.a.form.values()); got != "/create launch q4 launch e2e=on store=peers expire=2h" {
 		t.Fatalf("form command: %q", got)
 	}
 	r.key(keyTab)
@@ -362,7 +364,7 @@ func TestAppFormBuildsCommand(t *testing.T) {
 			got = &m
 		}
 	}
-	if got == nil || got.Args["name"] != "launch" || got.Args["e2e"] != "on" || got.Args["expire"] != "2h" || got.Args["topic"] != "q4 launch" {
+	if got == nil || got.Args["name"] != "launch" || got.Args["e2e"] != "on" || got.Args["store"] != "peers" || got.Args["expire"] != "2h" || got.Args["topic"] != "q4 launch" {
 		t.Fatalf("create frame: %+v", got)
 	}
 }
@@ -421,5 +423,25 @@ func TestAppPasswordPromptIsMasked(t *testing.T) {
 	r.a.handle(event{kind: evKey, key: keyRune, r: 'c', ctrl: true}) // cancels the prompt
 	if r.c.pending != nil || r.a.hidden {
 		t.Fatal("ctrl-c should cancel a password prompt")
+	}
+}
+
+// The app shows a slash command above its output, with inline passwords masked.
+func TestAppEchoesCommands(t *testing.T) {
+	_, a := offlineClient(t, t.TempDir())
+	for in, want := range map[string]string{
+		"/admin stats":                                "› /admin stats",
+		"/admin useradd bob hunter2-pass":             "› /admin useradd bob ••••",
+		"/a adduser bob hunter2-pass":                 "› /a adduser bob ••••",
+		"/admin mod bob pass=hunter2-pass quota_mb=5": "› /admin mod bob pass=•••• quota_mb=5",
+		"/2":         "",
+		"/quit":      "",
+		"/find x":    "",
+		"/send f.go": "",
+		"hello":      "",
+	} {
+		if got := escRE.ReplaceAllString(a.echo(in), ""); got != want {
+			t.Errorf("echo(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

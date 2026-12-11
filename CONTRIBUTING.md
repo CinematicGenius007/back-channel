@@ -16,23 +16,55 @@ project values boring, inspectable code over framework-heavy abstractions.
 
 ## Local checks
 
-Run these from `code/`:
+Run the CI jobs on your machine before you push:
 
 ```sh
-go test ./...
-go test -race .
-go vet ./...
-go build -trimpath -o bch .
-./build.sh
+scripts/ci-local.sh            # workflow lint, Go, site, Rust client, Windows type check
+scripts/ci-local.sh go         # one job
+scripts/ci-local.sh linux      # Go tests on Linux with CI's Go version (needs Docker)
 ```
 
-The build script writes six release binaries to `code/dist/`:
+The `windows` job type-checks `bch-core` for Windows; run
+`rustup target add x86_64-pc-windows-msvc` in `client/` once. Windows tests, the desktop
+crate on Windows and the Rust client on Linux run only on GitHub. Batch commits
+before pushing, so one push covers them all.
 
-- macOS: arm64 and amd64
-- Windows: arm64 and amd64
-- Linux: arm64 and amd64
+`code/build.sh` writes the six release binaries (macOS, Windows and Linux, each arm64
+and amd64) to `code/dist/`. The directory is ignored and must not be committed. The
+`go` job above compiles the same targets without writing them.
 
-The generated directory is ignored and must not be committed.
+## Releases
+
+Releases are built by GoReleaser from `.goreleaser.yaml` at the repository root. Pushing
+a tag that starts with `v` runs `.github/workflows/release.yml`: tests and vet, then
+GoReleaser, which
+
+- builds the six binaries with `-X main.version=<tag without the v>`
+- attaches one archive per target (README, LICENSE, `docs/prompts/`) and
+  `checksums.txt` to a GitHub release
+- commits a cask to `CinematicGenius007/homebrew-tap` and a manifest to
+  `CinematicGenius007/scoop-bucket`
+
+The workflow needs two repository secrets, `HOMEBREW_TAP_TOKEN` and
+`SCOOP_BUCKET_TOKEN`: fine-grained tokens with contents write access to the tap and the
+bucket only. The default `GITHUB_TOKEN` creates the release.
+
+To try a release locally without publishing anything:
+
+```sh
+goreleaser check
+goreleaser release --snapshot --clean   # output in dist/, which is ignored
+```
+
+To cut one:
+
+```sh
+git tag -a v2.1.0 -m "bch 2.1.0"
+git push origin v2.1.0
+```
+
+Builds are not signed or notarized, by decision (see PLAN.md). Don't add a signing step
+that needs a paid account.
 
 ## Tests
 
@@ -40,6 +72,11 @@ Add a focused test when behavior changes. Permission changes belong in the table
 matrix in `code/perms_test.go`. Hub behavior should use the loopback integration helpers
 in `code/hub_test.go`. Crypto changes need both primitive tests and a relayed exchange
 test in `code/e2e_test.go`.
+
+A change to the wire protocol also needs a script in `code/conformance/` (format in its
+README), because other clients replay those scripts against the hub. A change to the e2e
+format needs new vectors: `go test -run TestE2EVectors -update-vectors .` rewrites
+`code/testdata/e2e-vectors.json`, and other clients must then open the new file.
 
 For concurrency changes, the race test is required. For crypto or syscall-adjacent
 changes, run the cross-build script as well.
@@ -54,6 +91,8 @@ Documentation at the repository root is canonical. Update the smallest relevant 
 - `PROTOCOL.md` for wire or HTTP behavior
 - `ENCRYPTION.md` for end-to-end encryption behavior
 - `WINDOWS-SETUP.md` for Windows-specific instructions
+- `docs/prompts/` when install, hub or join steps change: the prompts quote commands and
+  output, so they go stale with them
 
 Write for a person following commands under pressure. State prerequisites, expected
 output, failure modes, and security caveats directly. Do not promise features the code

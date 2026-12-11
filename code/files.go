@@ -5,6 +5,8 @@ package main
 //
 //	PUT /up?ch=design&name=spec.pdf     Authorization: Bearer <session>   (or X-Token for guests)
 //	GET /f/<fid>                        same auth
+//	GET /export/<token>                 same auth; your own export, once (account.go)
+//	POST /restore                       same auth; server admins restore an export (account.go)
 //	GET /                               public one-line status
 //
 // Uploads are checked (membership, size, quota, rate) *before* the body is sent thanks
@@ -111,7 +113,7 @@ func (h *hub) handleHTTP(conn net.Conn) {
 		for _, ms := range h.msgs {
 			n += len(ms)
 		}
-		s := fmt.Sprintf("%s hub %s — %d connections, %d channels, %d messages\n", appName, version, len(h.sessions), len(h.st.Channels), n)
+		s := fmt.Sprintf("%s hub %s — %d connections, %d channels, %d messages\n", appName, version, len(h.sessions), h.channelCount(), n)
 		h.mu.Unlock()
 		writeText(conn, 200, s)
 		return
@@ -128,17 +130,36 @@ func (h *hub) handleHTTP(conn net.Conn) {
 	case req.path == "/up":
 		h.upload(conn, req, s)
 
+	case strings.HasPrefix(req.path, "/pf/"):
+		h.servePeerPush(conn, req, s, strings.TrimPrefix(req.path, "/pf/"))
+
+	case strings.HasPrefix(req.path, "/export/"):
+		h.serveExport(conn, u, guest, strings.TrimPrefix(req.path, "/export/"))
+
+	case req.path == "/restore":
+		h.restoreHTTP(conn, req, u, guest)
+
 	case strings.HasPrefix(req.path, "/f/"):
 		fid := sanitizeName(strings.TrimPrefix(req.path, "/f/"))
 		h.mu.Lock()
-		allowed := srvRank(u) >= srvAdmin
-		for cid := range h.fileRefs[fid] {
-			if ch := h.st.Channels[cid]; ch != nil && h.rankIn(u, ch) >= rankReadonly {
+		// You need to be able to read a channel that references the file. Server admins
+		// read every channel (rankIn) and may also fetch unreferenced hub-stored files;
+		// they have no rank in a DM, so a file that is only in DMs is for its two members alone.
+		refs := h.fileRefs[fid]
+		isHubFile := h.st.Files[fid] != nil || len(refs) > 0
+		isPeerFile := h.peerFiles[fid] != nil
+		allowed := srvRank(u) >= srvAdmin && len(refs) == 0 && isHubFile
+		for cid := range refs {
+			if ch := h.st.Channels[cid]; ch != nil && can(h.rankIn(u, ch), actFileFetch) {
 				allowed = true
 				break
 			}
 		}
 		h.mu.Unlock()
+		if !isHubFile && isPeerFile {
+			h.servePeerGet(conn, req, s, fid)
+			return
+		}
 		matches, _ := filepath.Glob(filepath.Join(h.dir, "files", fid+"_*"))
 		if !allowed || len(matches) == 0 { // identical answer for "no such file" and "not yours to see"
 			writeText(conn, 404, "no such file\n")
@@ -180,6 +201,11 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 	if ch == nil {
 		h.mu.Unlock()
 		writeText(conn, 404, textNoChan+"\n")
+		return
+	}
+	if ch.isPeers() {
+		h.mu.Unlock()
+		writeText(conn, 400, "peer-stored channels use fileoffer, not HTTP /up\n")
 		return
 	}
 	rank := h.rankIn(u, ch)
@@ -242,7 +268,9 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 	hasher := sha256.New()
 	conn.SetReadDeadline(time.Now().Add(time.Duration(10+req.length/(256<<10)) * time.Second)) // ≥256 KB/s or bust
 	n, err := io.Copy(io.MultiWriter(f, hasher), req.body)
-	f.Close()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil || n != req.length {
 		os.Remove(path)
 		writeText(conn, 500, "upload incomplete\n")
@@ -273,7 +301,7 @@ func (h *hub) upload(conn net.Conn, req *httpReq, s *session) {
 		os.WriteFile(filepath.Join(h.dir, "files", fid+".sha256"), []byte(sum), 0o644)
 		h.markDirty()
 	}
-	h.post(ch, Msg{T: "file", From: u.Name, Device: device, Name: name, Size: n, FID: fid, Sha: sum, Epoch: epoch})
+	h.post(ch, Msg{T: "file", From: u.Name, Device: device, Name: name, Size: n, FID: fid, Sha: sum, Epoch: epoch, Bot: u.Bot})
 	h.refFile(fid, ch.ID)
 	if quota > 0 && !s.guest {
 		after := h.used[u.ID]

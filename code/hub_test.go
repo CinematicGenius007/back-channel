@@ -13,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestMain(m *testing.M) {
-	hashIter = 1000 // keep tests fast; production uses 600k
+	hashIter = 1000                  // keep tests fast; production uses 600k
+	os.Setenv("BCH_SECRETS", "file") // never touch the real keychain from tests
 	dummyHash = hashPassword("-")
 	os.Exit(m.Run())
 }
@@ -44,36 +46,45 @@ func startHub(t *testing.T) *testHub {
 	t.Helper()
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "files"), 0o755)
-	for {
-		port := freePort(t)
-		h := newHub(dir, 100, port)
-		_, pass := h.loadOrInit()
-		h.st.Settings.Limits.LoginRate = 100
-		h.loadMessages()
-		h.indexFiles()
-		ln, err := h.listen(port)
-		if err != nil {
-			continue
+	ln, hln, port := listenPair(t)
+	h := newHub(dir, 100, port)
+	_, pass := h.loadOrInit() // once: a second load of the same dir has no owner password
+	h.st.Settings.Limits.LoginRate = 100
+	h.loadMessages()
+	h.indexFiles()
+	go h.acceptLoop(ln)
+	go h.acceptHTTP(hln)
+	t.Cleanup(func() {
+		ln.Close()
+		hln.Close()
+		h.mu.Lock()
+		if h.logf != nil {
+			h.logf.Close()
+			h.logf = nil
 		}
-		hln, err := net.Listen("tcp", fmt.Sprintf(":%d", port+1))
-		if err != nil {
-			ln.Close()
-			continue
+		h.mu.Unlock()
+	})
+	return &testHub{h: h, port: port, dir: dir, pass: pass}
+}
+
+// listenPair listens on a free loopback port and the one above it (chat and files).
+// It binds 127.0.0.1, the address tests dial: macOS lets a wildcard listen succeed on a
+// port another process holds on 127.0.0.1, and dials would then reach that process.
+func listenPair(t *testing.T) (ln, hln net.Listener, port int) {
+	t.Helper()
+	var err error
+	for range 100 {
+		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
 		}
-		go h.acceptLoop(ln)
-		go h.acceptHTTP(hln)
-		t.Cleanup(func() {
-			ln.Close()
-			hln.Close()
-			h.mu.Lock()
-			if h.logf != nil {
-				h.logf.Close()
-				h.logf = nil
-			}
-			h.mu.Unlock()
-		})
-		return &testHub{h: h, port: port, dir: dir, pass: pass}
+		port = ln.Addr().(*net.TCPAddr).Port
+		if hln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+1)); err == nil {
+			return ln, hln, port
+		}
+		ln.Close()
 	}
+	t.Fatal("no free pair of ports: ", err)
+	return nil, nil, 0
 }
 
 type tc struct {
@@ -194,7 +205,7 @@ func TestLoginAndSession(t *testing.T) {
 	}
 	c = th.dial(t)
 	ok := c.login("owner", th.pass)
-	if ok.T != "ok" || ok.User != "owner" || ok.Role != "owner" || ok.Session == "" || ok.V != 2 {
+	if ok.T != "ok" || ok.User != "owner" || ok.Role != "owner" || ok.Session == "" || ok.V != protoVersion {
 		t.Fatalf("login: %+v", ok)
 	}
 	if len(ok.Channels) != 1 || ok.Channels[0].Name != "general" || ok.Channels[0].Role != "owner" {
@@ -242,7 +253,7 @@ func TestChannelsInvitesAndSecrecy(t *testing.T) {
 
 	// bob registers through the invite
 	bob := th.dial(t)
-	bob.send(Msg{T: "hello", V: 2, Device: "bobpc", Auth: &Auth{Invite: code, User: "Bob", Pass: "bobpassword"}})
+	bob.send(Msg{T: "hello", V: 2, Device: "bobpc", Auth: &Auth{Invite: code, User: "Bob", Pass: "copper-meadow-17"}})
 	ok := bob.recvT("ok", "err")
 	if ok.T != "ok" || ok.User != "bob" || ok.Session == "" {
 		t.Fatalf("signup: %+v", ok)
@@ -252,7 +263,7 @@ func TestChannelsInvitesAndSecrecy(t *testing.T) {
 	}
 	// the code was single-use
 	x := th.dial(t)
-	x.send(Msg{T: "hello", V: 2, Auth: &Auth{Invite: code, User: "eve", Pass: "evepassword"}})
+	x.send(Msg{T: "hello", V: 2, Auth: &Auth{Invite: code, User: "eve", Pass: "violet-anchor-58"}})
 	if m := x.recvT("ok", "err"); m.T != "err" {
 		t.Fatalf("used invite accepted: %+v", m)
 	}
@@ -420,9 +431,9 @@ func TestReadOnlyMuteAndRateLimit(t *testing.T) {
 	th := startHub(t)
 	owner := th.dial(t)
 	owner.login("owner", th.pass)
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "carol", "pass": "carolpass1"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "carol", "pass": "amber-thicket-9"}))
 	carol := th.dial(t)
-	carol.login("carol", "carolpass1")
+	carol.login("carol", "amber-thicket-9")
 	carol.sub("general")
 	owner.sub("general")
 	owner.recvT("join")
@@ -525,9 +536,9 @@ func TestFilesMembershipDedupQuota(t *testing.T) {
 	owner := th.dial(t)
 	ok := owner.login("owner", th.pass)
 	mustOK(t, owner.cmd("create", "", map[string]string{"name": "design"}))
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "dave", "pass": "davepass1"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "dave", "pass": "granite-willow-6"}))
 	dave := th.dial(t)
-	dok := dave.login("dave", "davepass1") // member of #general only
+	dok := dave.login("dave", "granite-willow-6") // member of #general only
 	owner.sub("design")
 
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", th.port+1)
@@ -632,9 +643,9 @@ func TestClipboardRoutingAndRead(t *testing.T) {
 	win := th.dial(t)
 	win.send(Msg{T: "hello", V: 2, Device: "win", Auth: &Auth{Session: ok.Session}})
 	win.recvT("ok")
-	mustOK(t, mac.cmd("useradd", "", map[string]string{"name": "erin", "pass": "erinpass1"}))
+	mustOK(t, mac.cmd("useradd", "", map[string]string{"name": "erin", "pass": "cobalt-harvest-4"}))
 	erin := th.dial(t)
-	erin.login("erin", "erinpass1")
+	erin.login("erin", "cobalt-harvest-4")
 
 	mac.send(Msg{T: "clip", Text: "secret paste"})
 	if m := win.recvT("clip"); m.Text != "secret paste" || m.From != "test" {
@@ -670,10 +681,10 @@ func TestServerAdminAndOwnerRules(t *testing.T) {
 	th := startHub(t)
 	owner := th.dial(t)
 	owner.login("owner", th.pass)
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "adam", "pass": "adampass1"}))
-	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "zed", "pass": "zedpass11"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "adam", "pass": "maple-circuit-81"}))
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "zed", "pass": "tundra-beacon-27"}))
 	adam := th.dial(t)
-	adam.login("adam", "adampass1")
+	adam.login("adam", "maple-circuit-81")
 	// plain user can't do server admin things
 	if m := adam.cmd("useradd", "", map[string]string{"name": "x", "pass": "xxxxxxxx"}); m.OK || m.Code != codePerm {
 		t.Fatalf("user ran useradd: %+v", m)
@@ -693,12 +704,12 @@ func TestServerAdminAndOwnerRules(t *testing.T) {
 	}
 	mustOK(t, adam.cmd("userban", "", map[string]string{"user": "zed", "reason": "spam"}))
 	zed := th.dial(t)
-	if m := zed.login("zed", "zedpass11"); m.T != "err" || m.Code != codeBanned {
+	if m := zed.login("zed", "tundra-beacon-27"); m.T != "err" || m.Code != codeBanned {
 		t.Fatalf("banned user logged in: %+v", m)
 	}
 	mustOK(t, adam.cmd("userunban", "", map[string]string{"user": "zed"}))
 	zed = th.dial(t)
-	if m := zed.login("zed", "zedpass11"); m.T != "ok" {
+	if m := zed.login("zed", "tundra-beacon-27"); m.T != "ok" {
 		t.Fatalf("unbanned user refused: %+v", m)
 	}
 	// server admin sees every channel and can act inside it
@@ -714,9 +725,35 @@ func TestServerAdminAndOwnerRules(t *testing.T) {
 	if m := adam.cmd("passwd", "", map[string]string{"old": "wrong", "new": "newpass123"}); m.OK {
 		t.Fatal("passwd with wrong old password")
 	}
-	mustOK(t, adam.cmd("passwd", "", map[string]string{"old": "adampass1", "new": "newpass123"}))
+	for pw, want := range map[string]string{"short1": "at least 10", "1234567890": "common", "adam-is-great": "username", "%%%%%%%%%%%%%%": "repeated"} {
+		if m := adam.cmd("passwd", "", map[string]string{"old": "maple-circuit-81", "new": pw}); m.OK || !strings.Contains(m.Text, want) {
+			t.Fatalf("passwd %q: want refusal mentioning %q, got %+v", pw, want, m)
+		}
+	}
+	// a change ends adam's other sessions; keep=on leaves them alone
+	adamPhone := th.dial(t)
+	if m := adamPhone.login("adam", "maple-circuit-81"); m.T != "ok" {
+		t.Fatalf("second adam session: %+v", m)
+	}
+	mustOK(t, adam.cmd("passwd", "", map[string]string{"old": "maple-circuit-81", "new": "newpass123", "keep": "on"}))
+	adamPhone2 := th.dial(t)
+	if m := adamPhone2.login("adam", "newpass123"); m.T != "ok" {
+		t.Fatalf("third adam session: %+v", m)
+	}
+	res := mustOK(t, adam.cmd("passwd", "", map[string]string{"old": "newpass123", "new": "newpass456"}))
+	if !strings.Contains(res.Text, "other sessions signed out") {
+		t.Fatalf("passwd reply: %q", res.Text)
+	}
+	for _, c := range []*tc{adamPhone, adamPhone2} {
+		if m := c.recvT("err"); m.Code != codeAuth || !strings.Contains(m.Text, "password changed") {
+			t.Fatalf("other session not revoked: %+v", m)
+		}
+	}
+	if m := mustOK(t, adam.cmd("channels", "", nil)); !m.OK {
+		t.Fatal("the session that changed the password must stay")
+	}
 	a2 := th.dial(t)
-	if m := a2.login("adam", "newpass123"); m.T != "ok" {
+	if m := a2.login("adam", "newpass456"); m.T != "ok" {
 		t.Fatalf("new password refused: %+v", m)
 	}
 	// admin password reset logs the user out everywhere and the new password works
@@ -763,5 +800,94 @@ func TestCreateIsPushedToOtherDevices(t *testing.T) {
 	}
 	if m.By != "" {
 		t.Fatalf("self-created channel should carry no 'added by': %+v", m)
+	}
+}
+
+func TestPasswordRulesAndUpgrade(t *testing.T) {
+	for pw, ok := range map[string]bool{"short": false, "qwertyuiop": false, "QwertyUiop": false, "zzzzzzzzzzzz": false,
+		"bob-the-builder": false, "tangerine-ladder-3": true, "correct horse battery": true} {
+		if got := passwordProblem(pw, "bob") == ""; got != ok {
+			t.Errorf("passwordProblem(%q) ok=%v, want %v (%s)", pw, got, ok, passwordProblem(pw, "bob"))
+		}
+	}
+	// A hash with fewer iterations than today's is replaced on the next good login.
+	th := startHub(t)
+	owner := th.dial(t)
+	owner.login("owner", th.pass)
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "olga", "pass": "plum-harbor-731"}))
+	old := hashIter
+	hashIter = 500
+	weak := hashPassword("plum-harbor-731")
+	hashIter = old
+	th.h.mu.Lock()
+	th.h.userByName("olga").Pass = weak
+	th.h.mu.Unlock()
+	c := th.dial(t)
+	if m := c.login("olga", "plum-harbor-731"); m.T != "ok" {
+		t.Fatalf("login with old hash: %+v", m)
+	}
+	th.h.mu.Lock()
+	now := th.h.userByName("olga").Pass
+	th.h.mu.Unlock()
+	if now == weak || hashIterOf(now) != hashIter || !checkPassword(now, "plum-harbor-731") {
+		t.Fatalf("hash not upgraded: %s", now)
+	}
+}
+
+// Two logins that both read the old, weak hash: the one that finishes second finds the
+// hash already upgraded and must still accept the correct password.
+func TestConcurrentLoginsDuringHashUpgrade(t *testing.T) {
+	th := startHub(t)
+	owner := th.dial(t)
+	owner.login("owner", th.pass)
+	mustOK(t, owner.cmd("useradd", "", map[string]string{"name": "olga", "pass": "plum-harbor-731"}))
+	old := hashIter
+	hashIter = 500
+	weak := hashPassword("plum-harbor-731")
+	hashIter = old
+
+	var mu sync.Mutex
+	arrived, both := 0, make(chan struct{})
+	th.h.mu.Lock()
+	th.h.userByName("olga").Pass = weak
+	th.h.afterHash = func() { // hold each login until both have checked the weak hash
+		mu.Lock()
+		if arrived++; arrived == 2 {
+			close(both)
+		}
+		mu.Unlock()
+		<-both
+	}
+	th.h.mu.Unlock()
+
+	a, b := th.dial(t), th.dial(t)
+	a.send(Msg{T: "hello", V: 2, Device: "a", Auth: &Auth{User: "olga", Pass: "plum-harbor-731"}})
+	b.send(Msg{T: "hello", V: 2, Device: "b", Auth: &Auth{User: "olga", Pass: "plum-harbor-731"}})
+	for _, c := range []*tc{a, b} {
+		if m := c.recvT("ok", "err"); m.T != "ok" {
+			t.Errorf("correct password refused: %+v", m)
+		}
+	}
+}
+
+func TestLoginLimitPerAddress(t *testing.T) {
+	th := startHub(t)
+	th.h.mu.Lock()
+	th.h.st.Settings.Limits.LoginRate = 2 // per name; an address gets 8
+	th.h.mu.Unlock()
+	// Two failures per name across many names: no name hits its own limit, the address does.
+	limited := false
+	for i := 0; i < 12 && !limited; i++ {
+		for j := 0; j < 2; j++ {
+			c := th.dial(t)
+			m := c.login(fmt.Sprintf("name%d", i), "wrong-password-1")
+			if m.Code == codeRateLimit {
+				limited = true
+				break
+			}
+		}
+	}
+	if !limited {
+		t.Fatal("one address tried 24 logins across 12 names without being limited")
 	}
 }

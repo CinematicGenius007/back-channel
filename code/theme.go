@@ -16,7 +16,7 @@ type theme struct {
 	nicks                              [8]colorV
 }
 
-var themes = []*theme{
+var builtinThemes = []*theme{
 	mkTheme("site-dark", "Site dark", "#0b0b0b", "#1c1c1c", "#ececec", "#bdbdbd", "#8a8a8a", "#3a3a3a", "#3dff7f", "#3dff7f", "#0a0a0a", "#ffd166", "#ff6b5e",
 		"#7fd4ff", "#3dff7f", "#e59cff", "#8ab4ff", "#ff8a7a", "#5ff2e6", "#b8f28a", "#ffb3e6"),
 	mkTheme("site-light", "Site light", "#ffffff", "#ededed", "#0a0a0a", "#3a3a3a", "#6e6e6e", "#c9c9c9", "#27e36a", "#0a7d34", "#0a0a0a", "#8a5a00", "#b3261e",
@@ -33,6 +33,8 @@ var themes = []*theme{
 		warn: ansiColor(3), danger: ansiColor(1),
 		nicks: [8]colorV{ansiColor(6), ansiColor(2), ansiColor(5), ansiColor(4), ansiColor(9), ansiColor(14), ansiColor(10), ansiColor(13)}},
 }
+
+var themes = builtinThemes
 
 func mkTheme(id, name, bg, panel, ink, copy, muted, rule, sig, sigText, sigInk, warn, danger string, nicks ...string) *theme {
 	t := &theme{id: id, name: name, bg: hexColor(bg), panel: hexColor(panel), ink: hexColor(ink), copy: hexColor(copy),

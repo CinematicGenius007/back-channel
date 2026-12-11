@@ -515,7 +515,7 @@ Built in `code/` as v2.0.0. Deviations from the sections above, with the reason:
 | XChaCha20-Poly1305 via `golang.org/x/crypto` (§11) | AES-256-GCM via `crypto/aes` + `crypto/cipher` (stdlib) | keeps the stdlib-only rule; AES-NI makes it fast in practice, and Go's stdlib has no XChaCha20 |
 | `keyshare` as a persisted **message** (§11) | `keyreq`/`keyshare` as live-only frames, exactly like `clip` — never written to `messages.jsonl`, never replayed | a compromised hub disk should not be able to contain even a wrapped copy of a channel key; the cost is that key delivery only happens between two devices online at the same moment (see ENCRYPTION.md §4) |
 | files "encrypted client-side" (§11), no detail | filenames sealed the same way as message text; whole-file single-shot AES-256-GCM rather than a chunked stream cipher | closes an obvious metadata leak (filenames) for a few extra lines; chunking was skipped because AES-GCM's per-nonce limit is far above `max_file_mb`, so a single seal is simpler and still correct — at the cost of buffering the whole file in memory on both ends (see ENCRYPTION.md §6) |
-| rotation unspecified beyond "creator or admin" | `actE2ERotate` = channel admin+ (like `actSettings`), not owner-only; auto-triggered client-side after a successful `/kick` or `/ban` in an e2e channel if the acting device holds the key, else a nudge to rotate from one that does | matches §11's "rotate on kick/ban" recommendation without needing the hub to run any cryptography |
+| rotation unspecified beyond "creator or admin" | `actE2ERotate` = channel mod+ (like `actKick`), and either member in a DM; auto-triggered client-side after a successful `/kick` or `/ban` in an e2e channel if the acting device holds the key, else a nudge to rotate from one that does | matches §11's "rotate on kick/ban" recommendation without needing the hub to run any cryptography |
 
 Not built: Alt/Ctrl key bindings (cooked-mode TUI cannot see them reliably; `/1`…`/9`,
 `/n`, `/p`, `/c NAME` instead), @mention autocompletion.
@@ -528,4 +528,4 @@ reclaim on purge; clipboard routing (never to another user, never stored); read 
 server admin/owner rules; password reset; expiry sweep incl. file deletion and replay
 filtering; store round-trip on restart; e2e crypto round trips (text, file, key wrap,
 tamper detection), the full hub-relayed keyreq/keyshare flow asserting the log never
-holds plaintext, and rotation permission (channel admin+ only).
+holds plaintext, and rotation permission (channel mod+, or either DM member).

@@ -1,0 +1,19 @@
+{
+  "note": "made by code/e2e_vectors_test.go; see ENCRYPTION.md for the format",
+  "a_priv": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "a_pub": "e06Qm75//kTEZaIgA31gjuNYl9Me+XLwf3SJLLD3PxM",
+  "b_priv": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+  "b_pub": "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA",
+  "a_fingerprint": "d19b-f3f0-8278-2c87",
+  "channel": "incident-room",
+  "epoch": 3,
+  "aad_hex": "696e636964656e742d726f6f6d0000000000000003",
+  "shared_hex": "9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056",
+  "wrap_key_hex": "b06e6492ed54d27a90e8e1765ebe11ddc68d2fbbe51356699d278711e3ecf96b",
+  "channel_key_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "wrapped": "gZMDhyvn3z4fumhbUaf0HFPpTSDB52A9WQBZyANzsW3vRONZCO2Lt/7J6oxpU2ZNajHa4QNn9QiV0mPn",
+  "text": "the hub cannot read this · ünïcode ✓",
+  "text_sealed": "V0mUv8E502U17LP2q8ra5gqwP+3DanOztrwA0gBr0jKZYCd8Q4DLdxOKJ68Ed5WOM8Llzq8rZ/p08IqQIHbAcrbb+ZJT",
+  "file_b64": "ZmlsZSBieXRlcwABAiBhbmQgbW9yZQ==",
+  "file_sealed_b64": "SGYgX6cyeyFYli8gVeyTOkeHkTEmfaaIaNh8daTbrvk+awOhPnooiBSA9mKmKCfajOo="
+}

@@ -1,0 +1,128 @@
+# Release build for bch. Runs on a v* tag from .github/workflows/release.yml.
+# Native runners build the Tauri bundles. OSS extra_files uploads and checksums
+# them, but cannot feed them into homebrew_casks or scoops. The desktop script
+# generates those manifests from the same ZIPs. Prebuilt import requires Pro.
+#
+#   six binaries (macOS, Windows, Linux; arm64 and amd64), static, -trimpath
+#   one archive per target, with README, LICENSE and the setup prompts
+#   checksums.txt on the release page
+#   a cask in CinematicGenius007/homebrew-tap   → brew install CinematicGenius007/tap/bch
+#   a manifest in CinematicGenius007/scoop-bucket → scoop install bch
+#
+# Nothing is signed or notarized (the project spends no money). The cask removes the
+# quarantine attribute from the bch binary only; the Scoop manifest needs nothing.
+# Try it locally without publishing:  goreleaser release --snapshot --clean
+version: 2
+
+project_name: bch
+
+before:
+  hooks:
+    - 'bash client/bch-desktop/scripts/prepare-release.sh {{ .Version }} {{ .IsSnapshot }}'
+
+builds:
+  - id: bch
+    dir: code
+    main: .
+    binary: bch
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, windows, linux]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    # Same inputs, same bytes: anyone can rebuild a tag and compare checksums.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    hooks:
+      post:
+        # Stage desktop output once GoReleaser has initialized dist.
+        - cmd: '{{ if and (eq .Os "linux") (eq .Arch "arm64") }}python3 client/bch-desktop/scripts/release-manifests.py {{ .Version }} dist{{ else }}true{{ end }}'
+          output: true
+
+archives:
+  - id: bch
+    ids: [bch]
+    name_template: "bch_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+      - docs/prompts/*.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+  extra_files:
+    - glob: "dist/backchannel-desktop_{{ .Version }}_*.zip"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^site:"
+      - "^ci:"
+
+release:
+  extra_files:
+    - glob: "dist/backchannel-desktop_{{ .Version }}_*.zip"
+  github:
+    owner: CinematicGenius007
+    name: back-channel
+  footer: |
+    **Install**
+
+    macOS: `brew install CinematicGenius007/tap/bch`
+    Windows: `scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket` then `scoop install bch`
+    Or download an archive below and check it against `checksums.txt`.
+
+    These builds are not signed. docs/prompts/install-macos.md and install-windows.md
+    cover the first-run prompts.
+
+homebrew_casks:
+  - name: bch
+    ids: [bch]
+    repository:
+      owner: CinematicGenius007
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Casks
+    homepage: https://github.com/CinematicGenius007/back-channel
+    description: Private, self-hosted channels for text, clipboard and files between your machines
+    license: MIT
+    binaries: [bch]
+    commit_author:
+      name: bch-release-bot
+      email: bch-release-bot@users.noreply.github.com
+    commit_msg_template: "bch {{ .Tag }}"
+    caveats: |
+      bch is not signed or notarized. This cask removes the quarantine attribute from
+      the bch binary it installs (the same as running
+      xattr -d com.apple.quarantine on it yourself), so macOS does not block it.
+      Start a hub with `bch serve`, or join one with `bch join 'bch://join?...'`.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/bch"]
+          end
+
+scoops:
+  - name: bch
+    ids: [bch]
+    repository:
+      owner: CinematicGenius007
+      name: scoop-bucket
+      token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
+    homepage: https://github.com/CinematicGenius007/back-channel
+    description: Private, self-hosted channels for text, clipboard and files between your machines
+    license: MIT
+    commit_author:
+      name: bch-release-bot
+      email: bch-release-bot@users.noreply.github.com
+    commit_msg_template: "bch {{ .Tag }}"

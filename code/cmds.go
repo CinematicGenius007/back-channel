@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,21 +31,32 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 
 	// Password hashing is slow (~0.3 s) and must never run under the hub lock.
 	var passHash string
+	if name == "useradd" || name == "usermod" {
+		// Answer "not allowed" before judging the password, so a non-admin learns nothing.
+		h.mu.Lock()
+		allowed := !s.guest && canServerAct(s.user)
+		h.mu.Unlock()
+		if !allowed {
+			return fail(codePerm, "server admins only")
+		}
+	}
 	switch name {
+	case "keybackup":
+		return h.handleKeyBackup(s, m)
 	case "useradd":
 		pw := arg("pass")
 		if pw == "" {
 			pw = randAlnum(12)
 			args["pass"] = pw
 		}
-		if len(pw) < 8 {
-			return fail(codeBadArg, "password: at least 8 characters")
+		if p := passwordProblem(pw, arg("name")); p != "" {
+			return fail(codeBadArg, p)
 		}
 		passHash = hashPassword(pw)
 	case "usermod":
 		if pw := arg("pass"); pw != "" {
-			if len(pw) < 8 {
-				return fail(codeBadArg, "password: at least 8 characters")
+			if p := passwordProblem(pw, arg("user")); p != "" {
+				return fail(codeBadArg, p)
 			}
 			passHash = hashPassword(pw)
 		}
@@ -52,8 +64,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if s.guest {
 			return fail(codeGuest, "guests have no password")
 		}
-		if len(arg("new")) < 8 {
-			return fail(codeBadArg, "new password: at least 8 characters")
+		if p := passwordProblem(arg("new"), s.user.Name); p != "" {
+			return fail(codeBadArg, "new "+p)
 		}
 		h.mu.Lock()
 		stored := s.user.Pass
@@ -72,6 +84,8 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 	if s.guest {
 		switch name {
 		case "channels":
+		case "dm", "dmlink":
+			return fail(codePerm, "guests can't send direct messages — ask for an account")
 		default:
 			return fail(codeGuest, "guests can't do that — ask for an account")
 		}
@@ -133,7 +147,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if h.chanByName(cn) != nil {
 			return fail(codeExists, "#"+cn+" already exists")
 		}
-		if len(h.st.Channels) >= S.MaxChannels {
+		if h.channelCount() >= S.MaxChannels {
 			return fail(codeLimit, "channel limit reached")
 		}
 		if v := arg("expire"); v != "" {
@@ -141,14 +155,27 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				return fail(codeBadArg, "expire: 10m, 2h, 7d, 1w or off")
 			}
 		}
+		store := strings.ToLower(arg("store"))
+		if store == "" {
+			store = storeMode(S.Store)
+		}
+		if store != storeHub && store != storePeers {
+			return fail(codeBadArg, "store: hub or peers")
+		}
+		if !canUseChannelStore(store, S) {
+			return fail(codeBadArg, "this hub requires store=peers for new channels")
+		}
 		ch := h.newChannel(cn, s.user.ID)
 		ch.Topic = arg("topic")
 		ch.Readonly = arg("readonly") == "on"
 		ch.ExpireSec, _ = parseExpire(arg("expire"))
+		if store == storePeers {
+			ch.Store = storePeers
+		}
 		if arg("e2e") == "on" {
 			ch.E2E, ch.KeyEpoch = true, 1
 		}
-		h.audit(s.user, "create", "", ch, fmt.Sprintf("expire=%s e2e=%v", fmtExpire(ch.ExpireSec), ch.E2E))
+		h.audit(s.user, "create", "", ch, fmt.Sprintf("expire=%s e2e=%v store=%s", fmtExpire(ch.ExpireSec), ch.E2E, storeMode(ch.Store)))
 		h.save()
 		info := h.chanInfoFor(s.user, ch)
 		// the creator's other connected devices learn about it now, not at next login
@@ -190,6 +217,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if e != nil {
 			return *e
 		}
+		if !canCreateInvite(s.user, rank) {
+			return fail(codePerm, "bot accounts cannot create invites")
+		}
 		uses := atoi("uses", 1)
 		if arg("uses") == "inf" || uses < 0 {
 			uses = -1
@@ -220,12 +250,24 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		h.audit(s.user, "invite", "", ch, fmt.Sprintf("code %s role=%s uses=%d hours=%d signup=%v", code, role, uses, hours, signup))
 		h.save()
 		desc := fmt.Sprintf("uses: %s · expires: %s · role: %s", plural(uses, "use", "unlimited"), expiry(hours), role)
-		lines := []string{"invite code:  " + code + "   (#" + ch.Name + " · " + desc + ")"}
+		jl := joinLink{Code: code, FP: h.fp, Addrs: h.inviteAddrs()}
+		if h.relay != nil {
+			jl.Relay = h.relay.url()
+		}
+		link := jl.String()
+		lines := []string{"invite code:  " + code + "   (#" + ch.Name + " · " + desc + ")",
+			"  link:            " + link}
 		if signup {
-			lines = append(lines, "  new person:      "+binName+" -hub <hub address> -invite "+code+" -user THEIR_NAME")
+			lines = append(lines, "  new person:      "+binName+" join '<link>'   (or paste the link into setup)")
 		}
 		lines = append(lines, "  existing member: /join "+code)
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
+		switch {
+		case h.relay != nil:
+			lines = append(lines, "  the link includes your relay, so it works from other networks")
+		case S.PublicAddr == "" && !slices.ContainsFunc(jl.Addrs, func(a string) bool { return !privateHost(a) }):
+			lines = append(lines, "  the link holds LAN addresses only; for people elsewhere: /admin set public_addr HOST")
+		}
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines, Link: link}
 
 	case "invites":
 		ch, _, e := chCtx(actInvite)
@@ -278,7 +320,10 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if ch.Members[s.user.ID] != nil {
 			return Msg{T: "res", RID: m.RID, OK: true, Text: "you're already in #" + ch.Name, Channels: []ChanInfo{h.chanInfoFor(s.user, ch)}}
 		}
-		ch.Members[s.user.ID] = &Membership{Role: inv.Role, JoinedAt: now, InvitedBy: inv.CreatedBy}
+		if !canGrantChannelRole(s.user, inv.Role) {
+			return fail(codePerm, "bot accounts cannot join as channel admins")
+		}
+		ch.Members[s.user.ID] = &Membership{Role: inv.Role, JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: inv.CreatedBy}
 		h.consumeInvite(inv)
 		h.audit(s.user, "join", s.user.Name, ch, "invite from "+h.nameOf(inv.CreatedBy))
 		h.save()
@@ -312,6 +357,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			name string
 			rank int
 			line string
+			peer *Peer
 		}
 		var rows []row
 		for uid, mem := range ch.Members {
@@ -330,13 +376,13 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			if srvRank(u) >= srvAdmin {
 				extra += "  (server " + u.Role + ")"
 			}
-			rows = append(rows, row{u.Name, roleRank[mem.Role], fmt.Sprintf("%s %-16s %-8s%s", dot, u.Name, mem.Role, extra)})
+			rows = append(rows, row{u.Name, roleRank[mem.Role], fmt.Sprintf("%s %-16s %-8s%s", dot, botName(u.Name, u.Bot), mem.Role, extra), &Peer{User: u.Name, Bot: u.Bot}})
 		}
 		for uid := range h.presence[ch.ID] { // guests are online but never members
 			if h.st.Users[uid] == nil {
 				for ses := range h.sessions {
 					if ses.user.ID == uid {
-						rows = append(rows, row{ses.user.Name, 0, fmt.Sprintf("● %-16s guest", ses.user.Name)})
+						rows = append(rows, row{name: ses.user.Name, line: fmt.Sprintf("● %-16s guest", ses.user.Name)})
 						break
 					}
 				}
@@ -349,10 +395,14 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return rows[i].name < rows[j].name
 		})
 		lines := []string{fmt.Sprintf("#%s — %d members, %d online", ch.Name, len(ch.Members), len(h.presence[ch.ID]))}
+		var peers []Peer
 		for _, r := range rows {
 			lines = append(lines, r.line)
+			if r.peer != nil {
+				peers = append(peers, *r.peer)
+			}
 		}
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines, Peers: peers}
 
 	case "add":
 		ch, _, e := chCtx(actAdd)
@@ -369,7 +419,7 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if ch.Members[t.ID] != nil {
 			return ok(t.Name + " is already in #" + ch.Name)
 		}
-		ch.Members[t.ID] = &Membership{Role: "member", JoinedAt: now, InvitedBy: s.user.ID}
+		ch.Members[t.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: s.user.ID}
 		h.audit(s.user, "add", t.Name, ch, "")
 		h.save()
 		h.toUser(t.ID, Msg{T: "invited", Ch: ch.Name, By: s.user.Name, Channels: []ChanInfo{h.chanInfoFor(t, ch)}}, nil)
@@ -487,6 +537,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if nr >= rank && rank < rankSrvAdmin {
 			return fail(codePerm, "you can only grant roles below your own")
 		}
+		if !canGrantChannelRole(t, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be channel admins")
+		}
 		mem.Role = arg("role")
 		h.toChan(ch.ID, Msg{T: "role", Ch: ch.Name, From: t.Name, By: s.user.Name, Role: mem.Role})
 		h.audit(s.user, "role", t.Name, ch, mem.Role)
@@ -504,6 +557,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		}
 		if t.ID == s.user.ID {
 			return fail(codeBadArg, "you already own it")
+		}
+		if !canGrantChannelRole(t, "owner") {
+			return fail(codePerm, "bot accounts cannot own channels")
 		}
 		ch.Members[t.ID].Role = "owner"
 		if mine := ch.Members[s.user.ID]; mine != nil && mine.Role == "owner" {
@@ -528,17 +584,38 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				break
 			}
 		}
-		if found == nil || found.T == "deleted" {
+		if found != nil && found.T != "deleted" {
+			own := found.From == s.user.Name
+			if !own && !can(rank, actDelAny) {
+				return fail(codePerm, "you can only delete your own messages")
+			}
+			h.tombstone(ch, id, s.user.Name)
+			h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: id, By: s.user.Name})
+			if !own {
+				h.audit(s.user, "del", found.From, ch, fmt.Sprintf("#%d", id))
+			}
+			return ok(fmt.Sprintf("deleted #%d", id))
+		}
+		var pfound *PeerMsg
+		for i := range ch.PeerMeta {
+			if ch.PeerMeta[i].ID == id {
+				pfound = &ch.PeerMeta[i]
+				break
+			}
+		}
+		if pfound == nil || h.peerIsDeleted(ch, pfound.ID, pfound.Seq) {
 			return fail(codeNotFound, "no such message in #"+ch.Name)
 		}
-		own := found.From == s.user.Name
+		own := pfound.From == s.user.Name
 		if !own && !can(rank, actDelAny) {
 			return fail(codePerm, "you can only delete your own messages")
 		}
-		h.tombstone(ch, id, s.user.Name)
-		h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: id, By: s.user.Name})
+		pm := *pfound
+		h.peerMarkDeleted(ch, pm.ID, pm.Seq)
+		h.save()
+		h.toChan(ch.ID, Msg{T: "deleted", Ch: ch.Name, ID: pm.ID, Seq: pm.Seq, By: s.user.Name})
 		if !own {
-			h.audit(s.user, "del", found.From, ch, fmt.Sprintf("#%d", id))
+			h.audit(s.user, "del", pm.From, ch, fmt.Sprintf("#%d", id))
 		}
 		return ok(fmt.Sprintf("deleted #%d", id))
 
@@ -547,13 +624,20 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if e != nil {
 			return *e
 		}
-		var ids []int64
+		var ids, seqs []int64
+		var peerDels []PeerDel
 		ms := h.msgs[ch.ID]
+		pm := ch.PeerMeta
 		switch {
 		case arg("user") != "":
 			for _, x := range ms {
 				if x.T != "deleted" && strings.EqualFold(x.From, arg("user")) {
 					ids = append(ids, x.ID)
+				}
+			}
+			for _, x := range pm {
+				if strings.EqualFold(x.From, arg("user")) {
+					peerDels = append(peerDels, PeerDel{ID: x.ID, Seq: x.Seq})
 				}
 			}
 		case arg("before") != "":
@@ -563,8 +647,19 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 					ids = append(ids, x.ID)
 				}
 			}
+			for _, x := range pm {
+				if x.ID < b {
+					peerDels = append(peerDels, PeerDel{ID: x.ID, Seq: x.Seq})
+				}
+			}
 		case arg("last") != "":
 			n := atoi("last", 0)
+			if len(pm) > 0 {
+				for i := len(pm) - 1; i >= 0 && n > 0; i-- {
+					peerDels = append(peerDels, PeerDel{ID: pm[i].ID, Seq: pm[i].Seq})
+					n--
+				}
+			}
 			for i := len(ms) - 1; i >= 0 && n > 0; i-- {
 				if ms[i].T != "deleted" {
 					ids = append(ids, ms[i].ID)
@@ -577,23 +672,66 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		for _, id := range ids {
 			h.tombstone(ch, id, s.user.Name)
 		}
+		for _, d := range peerDels {
+			h.peerMarkDeleted(ch, d.ID, d.Seq)
+			ids = append(ids, d.ID)
+			seqs = append(seqs, d.Seq)
+		}
+		if len(peerDels) > 0 {
+			h.save()
+		}
 		if len(ids) > 0 {
-			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, By: s.user.Name})
+			h.toChan(ch.ID, Msg{T: "purged", Ch: ch.Name, IDs: ids, Seqs: seqs, By: s.user.Name})
 		}
 		h.audit(s.user, "purge", arg("user"), ch, fmt.Sprintf("%d messages", len(ids)))
 		return ok(fmt.Sprintf("purged %d messages", len(ids)))
 
 	case "settings":
-		ch, _, e := chCtx(actSettings)
+		ch, rank, e := chCtx(actSettings)
 		if e != nil {
 			return *e
 		}
 		if len(args) == 0 {
 			return Msg{T: "res", RID: m.RID, OK: true, Lines: []string{
-				fmt.Sprintf("#%s settings — expire=%s  max_file_mb=%d  msg_rate=%g  readonly=%v   (0 = server default)",
-					ch.Name, fmtExpire(ch.ExpireSec), ch.MaxFileMB, ch.MsgRate, ch.Readonly),
+				fmt.Sprintf("#%s settings — expire=%s  max_file_mb=%d  msg_rate=%g  readonly=%v  store=%s   (0 = server default)",
+					ch.Name, fmtExpire(ch.ExpireSec), ch.MaxFileMB, ch.MsgRate, ch.Readonly, storeMode(ch.Store)),
 				"  expire: messages (and their files) self-destruct after this age — 10m, 2h, 7d, 1w, off",
+				"  store: hub (hub keeps history) or peers (devices keep history); switching to peers applies going forward (add purge=on to remove the hub's older copy)",
 				fmt.Sprintf("  e2e=%v (set at /create time only — see /e2e)", ch.E2E)}}
+		}
+		// Validate store and purge permissions/constraints before mutating anything.
+		wantStore := storeMode(ch.Store)
+		if v, hasStore := args["store"]; hasStore {
+			if !can(rank, actStore) {
+				return fail(codePerm, "channel owner or server admin only")
+			}
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != storeHub && v != storePeers {
+				return fail(codeBadArg, "store: hub or peers")
+			}
+			if v == storePeers && ch.Default && S.GuestAccess {
+				return fail(codeBadArg, "turn guest_access off before switching the default channel to store=peers")
+			}
+			if !canUseChannelStore(v, S) {
+				return fail(codeBadArg, "this hub requires store=peers")
+			}
+			wantStore = v
+		}
+		purgeHub := false
+		if v, hasPurge := args["purge"]; hasPurge {
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != "on" && v != "true" && v != "off" && v != "false" {
+				return fail(codeBadArg, "purge: on or off")
+			}
+			if v == "on" || v == "true" {
+				if !can(rank, actPurge) {
+					return fail(codePerm, "channel owner or server admin only")
+				}
+				if wantStore != storePeers {
+					return fail(codeBadArg, "purge=on is only used with store=peers")
+				}
+				purgeHub = true
+			}
 		}
 		for k, v := range args {
 			switch k {
@@ -613,16 +751,40 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				}
 			case "readonly":
 				ch.Readonly = v == "on" || v == "true"
+			case "store":
+				if wantStore == storePeers {
+					ch.Store = storePeers
+				} else {
+					ch.Store = ""
+				}
+			case "purge":
+				// handled below after applying store
 			default:
-				return fail(codeBadArg, "unknown setting "+k+" (expire, max_file_mb, msg_rate, readonly)")
+				return fail(codeBadArg, "unknown setting "+k+" (expire, max_file_mb, msg_rate, readonly, store)")
 			}
+		}
+		extra := ""
+		if purgeHub {
+			oldN := len(h.msgs[ch.ID])
+			for _, x := range h.msgs[ch.ID] {
+				if x.T == "file" && x.FID != "" {
+					h.unrefFile(x.FID, ch.ID)
+				}
+			}
+			delete(h.msgs, ch.ID)
+			if oldN > 0 {
+				h.compactLog()
+			}
+			extra = fmt.Sprintf(" · purged %d older hub-stored message(s)", oldN)
+		} else if _, hasStore := args["store"]; hasStore && ch.isPeers() && len(h.msgs[ch.ID]) > 0 {
+			extra = fmt.Sprintf(" · hub still holds %d older message(s) — run /settings store=peers purge=on to remove the hub's copy", len(h.msgs[ch.ID]))
 		}
 		h.audit(s.user, "settings", "", ch, fmt.Sprint(args))
 		h.save()
 		h.expireMessages() // a shorter expiry applies immediately
 		h.toChan(ch.ID, Msg{T: "settings", Ch: ch.Name, By: s.user.Name,
-			Channels: []ChanInfo{{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Expire: ch.ExpireSec}}})
-		return ok("#" + ch.Name + " settings updated (expire=" + fmtExpire(ch.ExpireSec) + ")")
+			Channels: []ChanInfo{{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Expire: ch.ExpireSec, Store: storeMode(ch.Store)}}})
+		return ok("#" + ch.Name + " settings updated (expire=" + fmtExpire(ch.ExpireSec) + " store=" + storeMode(ch.Store) + ")" + extra)
 
 	case "e2epeers":
 		ch, _, e := chCtx(actMembers)
@@ -641,14 +803,18 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			if dk == nil {
 				continue
 			}
-			peers = append(peers, Peer{User: other.user.Name, Device: other.device, Pub: dk.Pub})
+			peers = append(peers, Peer{User: other.user.Name, Device: other.device, Pub: dk.Pub, Bot: other.user.Bot})
 		}
 		return Msg{T: "res", RID: m.RID, OK: true, Peers: peers}
 
 	case "e2erotate":
-		ch, _, e := chCtx(actE2ERotate)
+		// actRead resolves the channel (nochan for non-members); the rule is canE2ERotate
+		ch, rank, e := chCtx(actRead)
 		if e != nil {
 			return *e
+		}
+		if !canE2ERotate(rank, ch) {
+			return fail(codePerm, "you need "+rankRole[need[actE2ERotate]]+" in #"+ch.Name)
 		}
 		if !ch.E2E {
 			return fail(codeBadArg, "#"+ch.Name+" is not end-to-end encrypted")
@@ -659,11 +825,50 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		return Msg{T: "res", RID: m.RID, OK: true, Text: fmt.Sprintf("#%s rotated to epoch %d — share the new key with peers", ch.Name, ch.KeyEpoch),
 			Channels: []ChanInfo{{Name: ch.Name, E2E: true, Epoch: ch.KeyEpoch}}}
 
+	// ---- direct messages ---------------------------------------------------------
+
+	case "dm":
+		return h.cmdDM(s, m, args)
+
+	case "dmlink":
+		return h.cmdDMLink(s, m)
+
+	// ---- your data (account.go) ------------------------------------------------------
+
+	case "me":
+		return h.cmdMe(s, m)
+
+	case "deleteaccount":
+		return h.cmdDeleteAccount(s, m, args)
+
 	// ---- account -----------------------------------------------------------------
 
 	case "passwd":
 		s.user.Pass = passHash
+		// A password change after a suspected leak must also log the attacker out, so
+		// every other session of this account ends unless keep=on.
+		n := 0
+		if arg("keep") != "on" {
+			for k, se := range h.st.Sessions {
+				if se.UserID == s.user.ID && k != s.sessHash {
+					delete(h.st.Sessions, k)
+					n++
+				}
+			}
+			for ses := range h.sessions {
+				if ses != s && ses.user != nil && ses.user.ID == s.user.ID && !ses.guest {
+					ses.push(Msg{T: "err", Code: codeAuth, Text: "session revoked: password changed"})
+					go func(c interface{ Close() error }) { time.Sleep(300 * time.Millisecond); c.Close() }(ses.conn)
+				}
+			}
+			h.audit(s.user, "passwd", s.user.Name, nil, fmt.Sprintf("%d other session(s) ended", n))
+		} else {
+			h.audit(s.user, "passwd", s.user.Name, nil, "other sessions kept")
+		}
 		h.save()
+		if n > 0 {
+			return ok(fmt.Sprintf("password changed · %s signed out", plural(n, "other session", "")))
+		}
 		return ok("password changed")
 
 	case "sessions":
@@ -762,6 +967,12 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		if !canServerAct(s.user) {
 			return fail(codePerm, "server admins only")
 		}
+		if v, set := args["bot"]; set && v != "on" && v != "off" {
+			return fail(codeBadArg, "bot: on or off")
+		}
+		if !canGrantServerRole(&User{Bot: arg("bot") == "on"}, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be server admins or owners")
+		}
 		un := strings.ToLower(arg("name"))
 		if !validName(un, 2, 24, true) {
 			return fail(codeBadArg, "username: 2-24 chars, a-z 0-9 _ . -")
@@ -773,8 +984,9 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return fail(codeLimit, "user limit reached")
 		}
 		u := h.newUserHashed(un, passHash, "user", s.user.ID)
+		u.Bot = arg("bot") == "on"
 		if def := h.defaultChan(); def != nil {
-			def.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, InvitedBy: s.user.ID}
+			def.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: def.Seq, InvitedBy: s.user.ID}
 		}
 		h.audit(s.user, "useradd", u.Name, nil, "")
 		h.save()
@@ -819,9 +1031,32 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 			return fail(codeNotFound, "no such user")
 		}
 		changed := []string{}
+		bot := *t
+		if v, set := args["bot"]; set {
+			if v != "on" && v != "off" {
+				return fail(codeBadArg, "bot: on or off")
+			}
+			if !canServerTarget(s.user, t) {
+				return fail(codePerm, "you can't change "+t.Name)
+			}
+			bot.Bot = v == "on"
+			if !canGrantServerRole(&bot, t.Role) {
+				return fail(codePerm, "server admins and owners cannot become bots")
+			}
+			if bot.Bot {
+				for _, ch := range h.st.Channels {
+					if mem := ch.Members[t.ID]; !ch.isDM() && mem != nil && !canGrantChannelRole(&bot, mem.Role) {
+						return fail(codePerm, "channel admins and owners cannot become bots")
+					}
+				}
+			}
+		}
+		if !canGrantServerRole(t, arg("role")) || !canGrantServerRole(&bot, arg("role")) {
+			return fail(codePerm, "bot accounts cannot be server admins or owners")
+		}
 		for k, v := range args {
 			switch k {
-			case "user":
+			case "user", "bot":
 			case "role":
 				if !isServerOwner(s.user) {
 					return fail(codePerm, "only the server owner changes server roles")
@@ -880,8 +1115,30 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				}
 				changed = append(changed, "status="+v)
 			default:
-				return fail(codeBadArg, "unknown field "+k+" (role, pass, quota_mb, msg_rate, upload_rate, status)")
+				return fail(codeBadArg, "unknown field "+k+" (role, bot, pass, quota_mb, msg_rate, upload_rate, status)")
 			}
+		}
+		if v, set := args["bot"]; set {
+			t.Bot = bot.Bot
+			if t.Bot {
+				for ses := range h.sessions {
+					if ses.user.ID == t.ID {
+						for cid := range ses.subs {
+							if ch := h.st.Channels[cid]; ch != nil && ch.isDM() {
+								h.unsubscribe(ses, cid)
+							}
+						}
+					}
+				}
+			}
+			for cid, users := range h.presence {
+				if ch := h.st.Channels[cid]; ch != nil && users[t.ID] > 0 {
+					frame := h.whoFrame(ch)
+					frame.Args = map[string]string{"refresh": "on"}
+					h.toChan(cid, frame)
+				}
+			}
+			changed = append(changed, "bot="+v)
 		}
 		if len(changed) == 0 {
 			return fail(codeBadArg, "nothing to change")
@@ -934,17 +1191,29 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 				orphanBytes += f.Size
 			}
 		}
-		L := h.lim()
-		return Msg{T: "res", RID: m.RID, OK: true, Lines: []string{
-			fmt.Sprintf("uptime %s · %d users (%d banned/disabled) · %d channels · %d connections online",
-				humanDur(time.Since(h.started)), len(h.st.Users), banned, len(h.st.Channels), len(h.sessions)),
-			fmt.Sprintf("%d messages in memory · %d files, %s on disk · %d unreferenced files (%s) — /admin prune",
-				nmsg, len(h.st.Files), humanSize(h.totalBytes), orphans, humanSize(orphanBytes)),
-			fmt.Sprintf("registration=%s guest_access=%v allow_user_channels=%v default_channel=%s",
-				S.Registration, S.GuestAccess, S.AllowUserChannels, S.DefaultChannel),
-			fmt.Sprintf("limits: msg_rate=%g burst=%g max_msg_kb=%d upload_rate=%g/min max_file_mb=%d quota_mb=%d invite_rate=%g/h login_rate=%g/min conn_rate=%g/min sessions_max=%d conns_per_user=%d max_uploads=%d auto_mute=%d hits→%d min",
-				L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB, L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads, L.AutoMuteHits, L.AutoMuteMin),
-		}}
+		dms := len(h.st.Channels) - h.channelCount()
+		lines := []string{
+			statRow("uptime", humanDur(time.Since(h.started))),
+			statRow("accounts", fmt.Sprintf("%d (%d banned or disabled)", len(h.st.Users), banned)),
+			statRow("channels", fmt.Sprintf("%d · %s", h.channelCount(), plural(dms, "DM", ""))),
+			statRow("online", plural(len(h.sessions), "connection", "")),
+			statRow("messages", fmt.Sprintf("%d in memory", nmsg)),
+			statRow("files", fmt.Sprintf("%d, %s on disk", len(h.st.Files), humanSize(h.totalBytes))),
+		}
+		if orphans > 0 {
+			lines = append(lines, statRow("unreferenced", fmt.Sprintf("%s, %s — /admin prune", plural(orphans, "file", ""), humanSize(orphanBytes))))
+		}
+		lines = append(lines,
+			statRow("sign-up", S.Registration+" · guests "+onOff(S.GuestAccess)+" · user channels "+onOff(S.AllowUserChannels)),
+			statRow("default", "#"+S.DefaultChannel),
+		)
+		for _, line := range []string{h.relayLine(), h.portmapLine()} {
+			if k, v, ok := strings.Cut(line, ": "); ok {
+				lines = append(lines, statRow(k, v))
+			}
+		}
+		lines = append(lines, statRow("limits", "/admin set"))
+		return Msg{T: "res", RID: m.RID, OK: true, Lines: lines}
 
 	case "prune":
 		if !canServerAct(s.user) {
@@ -963,12 +1232,28 @@ func (h *hub) handleCmd(s *session, m Msg) Msg {
 		return ok(fmt.Sprintf("removed %d unreferenced files (%s)", n, humanSize(bytes)))
 
 	case "set":
-		if !isServerOwner(s.user) {
+		if !canEditHubSettings(s.user, args) {
 			return fail(codePerm, "server owner only")
 		}
 		if len(args) == 0 {
 			return Msg{T: "res", RID: m.RID, OK: true, Lines: h.settingsLines()}
 		}
+		// A bad value later in the list leaves earlier ones applied.
+		defer func(typing bool, policy string) {
+			S := h.st.Settings
+			if S.NoTyping == typing && S.ExtPolicy == policy {
+				return
+			}
+			m := Msg{T: "policy", TypingOff: S.NoTyping}
+			if S.ExtPolicy != policy {
+				m.ExtPolicy = extensionPolicy(S.ExtPolicy)
+			}
+			for other := range h.sessions {
+				if other.has(capTyping) || m.ExtPolicy != "" {
+					other.push(m)
+				}
+			}
+		}(h.st.Settings.NoTyping, h.st.Settings.ExtPolicy)
 		for k, v := range args {
 			if msg := h.applySetting(k, v); msg != "" {
 				return fail(codeBadArg, msg)
@@ -995,6 +1280,13 @@ func (h *hub) tombstone(ch *Channel, id int64, by string) {
 }
 
 func (h *hub) deleteChannel(ch *Channel, by *User) {
+	h.audit(by, "delete", "", ch, fmt.Sprintf("%d members", len(ch.Members)))
+	h.removeChannel(ch, by)
+}
+
+// removeChannel is deleteChannel without the audit line, for a caller that records the
+// deletion itself. Caller holds h.mu.
+func (h *hub) removeChannel(ch *Channel, by *User) {
 	for _, x := range h.msgs[ch.ID] {
 		if x.T == "file" && x.FID != "" {
 			h.unrefFile(x.FID, ch.ID)
@@ -1006,7 +1298,7 @@ func (h *hub) deleteChannel(ch *Channel, by *User) {
 			delete(h.st.Invites, code)
 		}
 	}
-	ev := Msg{T: "removed", Ch: ch.Name, By: by.Name, Text: "channel deleted"}
+	ev := Msg{T: "removed", Ch: ch.Name, By: by.Name, Text: textChanDeleted}
 	for s := range h.sessions {
 		if s.subs[ch.ID] {
 			delete(s.subs, ch.ID)
@@ -1014,25 +1306,71 @@ func (h *hub) deleteChannel(ch *Channel, by *User) {
 		}
 	}
 	delete(h.presence, ch.ID)
+	h.cancelPeerReqsForChan(ch.ID)
 	delete(h.st.Channels, ch.ID)
 	delete(h.chByName, ch.Name)
-	h.audit(by, "delete", "", ch, fmt.Sprintf("%d members", len(ch.Members)))
 	h.save()
 	h.compactLog()
+}
+
+// channelCount counts channels, not DMs (max_channels limits channels only).
+func (h *hub) channelCount() int {
+	n := 0
+	for _, ch := range h.st.Channels {
+		if !ch.isDM() {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *hub) settingsLines() []string {
 	S := h.st.Settings
 	L := S.Limits
-	return []string{
-		"server settings (/admin set KEY VALUE):",
-		fmt.Sprintf("  registration=%s   allow_user_channels=%v   default_channel=%s   guest_access=%v   legacy_token=%s", S.Registration, S.AllowUserChannels, S.DefaultChannel, S.GuestAccess, S.LegacyToken),
-		fmt.Sprintf("  max_users=%d   max_channels=%d", S.MaxUsers, S.MaxChannels),
-		fmt.Sprintf("  msg_rate=%g   msg_burst=%g   max_msg_kb=%d   upload_rate=%g   max_file_mb=%d   quota_mb=%d", L.MsgRate, L.MsgBurst, L.MaxMsgKB, L.UploadRate, L.MaxFileMB, L.QuotaMB),
-		fmt.Sprintf("  invite_rate=%g   login_rate=%g   conn_rate=%g   sessions_max=%d   conns_per_user=%d   max_uploads=%d", L.InviteRate, L.LoginRate, L.ConnRate, L.SessionsMax, L.ConnsPerUser, L.MaxUploads),
-		fmt.Sprintf("  auto_mute_hits=%d   auto_mute_min=%d", L.AutoMuteHits, L.AutoMuteMin),
+	type row struct {
+		group string
+		kvs   []string
 	}
+	r := func(group string, kvs ...string) row { return row{group, kvs} }
+	g := func(f float64) string { return fmt.Sprintf("%g", f) }
+	d := func(n any) string { return fmt.Sprint(n) }
+	rows := []row{
+		r("access", "registration", S.Registration, "guest_access", fmt.Sprint(S.GuestAccess), "allow_user_channels", fmt.Sprint(S.AllowUserChannels)),
+		r("", "default_channel", S.DefaultChannel, "legacy_token", S.LegacyToken, "store", storeMode(S.Store)),
+		r("", "ext_policy", extensionPolicy(S.ExtPolicy)),
+		r("size", "max_users", d(S.MaxUsers), "max_channels", d(S.MaxChannels)),
+		r("network", "public_addr", orDash(S.PublicAddr), "portmap", onOff(h.portmapWanted()), "typing", onOff(!S.NoTyping)),
+		r("messages", "msg_rate", g(L.MsgRate), "msg_burst", g(L.MsgBurst), "max_msg_kb", d(L.MaxMsgKB)),
+		r("files", "upload_rate", g(L.UploadRate), "max_file_mb", d(L.MaxFileMB), "quota_mb", d(L.QuotaMB)),
+		r("", "max_uploads", d(L.MaxUploads)),
+		r("logins", "login_rate", g(L.LoginRate), "conn_rate", g(L.ConnRate), "invite_rate", g(L.InviteRate)),
+		r("", "sessions_max", d(L.SessionsMax), "conns_per_user", d(L.ConnsPerUser)),
+		r("auto-mute", "auto_mute_hits", d(L.AutoMuteHits), "auto_mute_min", d(L.AutoMuteMin)),
+	}
+	// each column as wide as its widest KEY=VALUE, so the columns line up
+	var width []int
+	for _, x := range rows {
+		for i := 0; i+1 < len(x.kvs); i += 2 {
+			if c := i / 2; c >= len(width) {
+				width = append(width, 0)
+			}
+			width[i/2] = max(width[i/2], len(x.kvs[i])+1+len(x.kvs[i+1]))
+		}
+	}
+	lines := []string{"server settings · change one with /admin set KEY VALUE"}
+	for _, x := range rows {
+		var b strings.Builder
+		for i := 0; i+1 < len(x.kvs); i += 2 {
+			fmt.Fprintf(&b, "%-*s", width[i/2]+3, x.kvs[i]+"="+x.kvs[i+1])
+		}
+		lines = append(lines, statRow(x.group, strings.TrimRight(b.String(), " ")))
+	}
+	return lines
 }
+
+// statRow is one "label  value" row of /admin stats and /admin settings, the labels
+// padded so the values line up.
+func statRow(label, value string) string { return fmt.Sprintf("%-13s %s", label, value) }
 
 // applySetting sets one server setting from a string; returns an error message or "".
 func (h *hub) applySetting(k, v string) string {
@@ -1085,11 +1423,37 @@ func (h *hub) applySetting(k, v string) string {
 		if k == "allow_user_channels" {
 			S.AllowUserChannels = b
 		} else {
+			if b {
+				if def := h.defaultChan(); def != nil && def.isPeers() {
+					return "the default channel uses store=peers; switch it to hub or change default_channel before turning guest_access on"
+				}
+			}
 			S.GuestAccess = b
 			if b && S.LegacyToken == "" {
 				S.LegacyToken = randHex(6)
 			}
 		}
+	case "store":
+		if v != storeHub && v != storePeers {
+			return "store: hub or peers"
+		}
+		S.Store = v
+	case "typing":
+		b, ok := onoff()
+		if !ok {
+			return "typing: on or off"
+		}
+		S.NoTyping = !b
+	case "portmap":
+		b, ok := onoff()
+		if !ok {
+			return "portmap: on or off"
+		}
+		if b && h.tlsCfg == nil {
+			return "portmap needs TLS on the hub (serve -tls or -public): without it the internet would see passwords and messages"
+		}
+		S.PortMap = onOff(b)
+		h.applyPortmap()
 	case "legacy_token":
 		if v == "new" {
 			v = randHex(6)
@@ -1097,14 +1461,30 @@ func (h *hub) applySetting(k, v string) string {
 		S.LegacyToken = v
 	case "default_channel":
 		ch := h.chanByName(v)
-		if ch == nil {
+		if ch == nil || ch.isDM() {
 			return "no such channel"
+		}
+		if ch.isPeers() && S.GuestAccess {
+			return "can't make a peer-stored channel the default while guest_access is on"
 		}
 		for _, c := range h.st.Channels {
 			c.Default = false
 		}
 		ch.Default = true
 		S.DefaultChannel = ch.Name
+	case "ext_policy":
+		if !extPolicyValid(v) {
+			return "ext_policy: expected any, none, or comma-separated extension ids"
+		}
+		S.ExtPolicy = v
+	case "public_addr":
+		if v == "off" || v == "none" || v == "-" {
+			v = ""
+		}
+		if strings.ContainsAny(v, " /?&#") {
+			return "public_addr: a host name or IP, optionally with :port"
+		}
+		S.PublicAddr = v
 	case "max_users":
 		return num(&S.MaxUsers)
 	case "max_channels":

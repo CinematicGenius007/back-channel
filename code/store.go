@@ -18,19 +18,23 @@ import (
 )
 
 type User struct {
-	ID         int64   `json:"id"`
-	Name       string  `json:"name"`   // 2-24 chars, [a-z0-9_.-], unique (case-insensitive)
-	Pass       string  `json:"pass"`   // pbkdf2 hash string, see auth.go
-	Role       string  `json:"role"`   // owner | admin | user   (guests are never stored)
-	Status     string  `json:"status"` // active | banned | disabled
-	BanReason  string  `json:"ban_reason,omitempty"`
-	BanUntil   int64   `json:"ban_until,omitempty"` // 0 = permanent (while status=banned)
-	CreatedAt  int64   `json:"created_at"`
-	CreatedBy  int64   `json:"created_by,omitempty"`
-	LastSeen   int64   `json:"last_seen,omitempty"`
-	QuotaMB    int64   `json:"quota_mb,omitempty"`    // 0 = server default
-	MsgRate    float64 `json:"msg_rate,omitempty"`    // 0 = channel/server default
-	UploadRate float64 `json:"upload_rate,omitempty"` // 0 = server default
+	Bot          bool       `json:"bot,omitempty"`
+	ID           int64      `json:"id"`
+	Name         string     `json:"name"`   // 2-24 chars, [a-z0-9_.-], unique (case-insensitive)
+	Pass         string     `json:"pass"`   // pbkdf2 hash string, see auth.go
+	Role         string     `json:"role"`   // owner | admin | user   (guests are never stored)
+	Status       string     `json:"status"` // active | banned | disabled
+	BanReason    string     `json:"ban_reason,omitempty"`
+	BanUntil     int64      `json:"ban_until,omitempty"` // 0 = permanent (while status=banned)
+	CreatedAt    int64      `json:"created_at"`
+	CreatedBy    int64      `json:"created_by,omitempty"`
+	LastSeen     int64      `json:"last_seen,omitempty"`
+	QuotaMB      int64      `json:"quota_mb,omitempty"`    // 0 = server default
+	MsgRate      float64    `json:"msg_rate,omitempty"`    // 0 = channel/server default
+	UploadRate   float64    `json:"upload_rate,omitempty"` // 0 = server default
+	Prefs        string     `json:"prefs,omitempty"`       // profile: a JSON object as text, synced to the account's devices (prefs.go)
+	KeyBackup    *KeyBackup `json:"key_backup,omitempty"`
+	KeyBackupRev int64      `json:"key_backup_rev,omitempty"`
 }
 
 type Session struct {
@@ -44,6 +48,7 @@ type Session struct {
 type Membership struct {
 	Role       string `json:"role"` // owner | admin | mod | member | readonly
 	JoinedAt   int64  `json:"joined_at"`
+	JoinedSeq  int64  `json:"joined_seq,omitempty"` // peers: channel seq when this member joined (bounds how far back they may catch up)
 	InvitedBy  int64  `json:"invited_by,omitempty"`
 	MutedUntil int64  `json:"muted_until,omitempty"`
 	LastRead   int64  `json:"last_read,omitempty"` // message id, synced across the user's devices
@@ -72,6 +77,44 @@ type Channel struct {
 	KeyEpoch      int                   `json:"key_epoch,omitempty"`      // e2e: bumped by /e2e rotate; the hub never sees the key itself
 	Members       map[int64]*Membership `json:"members"`
 	Bans          map[int64]*Ban        `json:"bans,omitempty"`
+	Kind          string                `json:"kind,omitempty"`     // "" = channel, "dm" = direct messages
+	DMUsers       []int64               `json:"dm_users,omitempty"` // dm: the two account ids, low first (members may have left)
+	Store         string                `json:"store,omitempty"`    // ""/"hub" = hub-stored, "peers" = peer-stored (no bodies on hub)
+	Seq           int64                 `json:"seq,omitempty"`      // peers: consecutive per-channel message counter
+	PeerMeta      []PeerMsg             `json:"peer_meta,omitempty"`
+	PeerDeleted   []PeerDel             `json:"peer_deleted,omitempty"`
+	PeerDelBase   int64                 `json:"peer_del_base,omitempty"` // peers: seqs <= this are expired or pruned from PeerDeleted
+}
+
+// PeerMsg is the minimum per-message metadata kept for a peer-stored channel so /del,
+// /purge, self-destruct expiry, and peer file stream verification work without storing
+// any message body, filename, or file content on the hub.
+type PeerMsg struct {
+	ID   int64  `json:"id"`
+	Seq  int64  `json:"seq"`
+	From string `json:"from"`
+	TS   int64  `json:"ts"`
+	FID  string `json:"fid,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	Sha  string `json:"sha256,omitempty"`
+}
+
+// PeerDel records one deleted peer-stored message so peers cannot resurrect it and
+// returning clients do not report its seq as a missing gap.
+type PeerDel struct {
+	ID  int64 `json:"id"`
+	Seq int64 `json:"seq"`
+}
+
+func (c *Channel) isDM() bool    { return c.Kind == kindDM }
+func (c *Channel) isPeers() bool { return c.Store == storePeers }
+
+// DMLink is a one-time `bch://dm` link: whoever redeems it is connected with UserID, so
+// the two may open a DM without sharing a channel. Stored under sha256(code).
+type DMLink struct {
+	UserID  int64 `json:"uid"`
+	Created int64 `json:"created"`
+	Expires int64 `json:"expires"`
 }
 
 // DeviceKey is one device's public X25519 identity, so other devices can wrap a
@@ -128,6 +171,13 @@ type Settings struct {
 	LegacyToken       string `json:"legacy_token,omitempty"`
 	MaxUsers          int    `json:"max_users"`
 	MaxChannels       int    `json:"max_channels"`
+	ExtPolicy         string `json:"ext_policy,omitempty"`
+	PublicAddr        string `json:"public_addr,omitempty"`       // host[:port] put first in invite links
+	NoTyping          bool   `json:"no_typing,omitempty"`         // typing=off: drop every typing frame
+	RelayURL          string `json:"relay_url,omitempty"`         // wss://HOST of the owner's relay (relay.go)
+	RelaySecretFile   string `json:"relay_secret_file,omitempty"` // path to its secret, never the secret
+	PortMap           string `json:"portmap,omitempty"`           // on|off; "" is on with -public, else off
+	Store             string `json:"store,omitempty"`             // ""/"hub" = either allowed, "peers" = new channels must be store=peers
 	Limits            Limits `json:"limits"`
 }
 
@@ -135,6 +185,7 @@ type State struct {
 	Version    int                   `json:"version"`
 	NextUser   int64                 `json:"next_user"`
 	NextChan   int64                 `json:"next_chan"`
+	NextMsg    int64                 `json:"next_msg,omitempty"` // highest assigned message id (survives restart even when no messages.jsonl exists)
 	Users      map[int64]*User       `json:"users"`
 	Channels   map[int64]*Channel    `json:"channels"`
 	Sessions   map[string]*Session   `json:"sessions"` // key: sha256(token) hex
@@ -142,10 +193,30 @@ type State struct {
 	Files      map[string]*FileMeta  `json:"files"`
 	DeviceKeys map[string]*DeviceKey `json:"device_keys,omitempty"` // key: "<user id>:<device>"
 	Settings   Settings              `json:"settings"`
+	DMPairs    map[string]int64      `json:"dm_pairs,omitempty"`   // key: dmPairKey; value: when a DM link connected them
+	DMLinks    map[string]*DMLink    `json:"dm_links,omitempty"`   // key: sha256(code without dashes) hex
+	ExportKey  string                `json:"export_key,omitempty"` // HMAC key that signs account exports (account.go); never sent
 }
 
 // deviceKeyID is the DeviceKeys map key for one (account, device) pair.
 func deviceKeyID(uid int64, device string) string { return fmt.Sprintf("%d:%s", uid, device) }
+
+// dmPairKey is the DMPairs key for two accounts, in either order.
+func dmPairKey(a, b int64) string {
+	if a > b {
+		a, b = b, a
+	}
+	return fmt.Sprintf("%d:%d", a, b)
+}
+
+// dmName is a DM's channel name: "@" + both usernames sorted, joined by "+". Channel
+// names may not contain "@" or "+", so /create and /join can never make or reach one.
+func dmName(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return "@" + a + "+" + b
+}
 
 func defaultLimits() Limits {
 	return Limits{
@@ -162,6 +233,7 @@ func newState() *State {
 		Version: 2, NextUser: 1, NextChan: 1,
 		Users: map[int64]*User{}, Channels: map[int64]*Channel{}, Sessions: map[string]*Session{},
 		Invites: map[string]*Invite{}, Files: map[string]*FileMeta{}, DeviceKeys: map[string]*DeviceKey{},
+		DMPairs: map[string]int64{}, DMLinks: map[string]*DMLink{},
 		Settings: Settings{Registration: "invite", DefaultChannel: "general", MaxUsers: 500, MaxChannels: 200, Limits: defaultLimits()},
 	}
 }
@@ -176,6 +248,15 @@ func loadState(dir string) (*State, error) {
 	st := newState()
 	if err := json.Unmarshal(b, st); err != nil {
 		return nil, fmt.Errorf("state.json is corrupt: %w", err)
+	}
+	if st.DMPairs == nil {
+		st.DMPairs = map[string]int64{}
+	}
+	if st.DMLinks == nil {
+		st.DMLinks = map[string]*DMLink{}
+	}
+	if st.DeviceKeys == nil {
+		st.DeviceKeys = map[string]*DeviceKey{}
 	}
 	for _, ch := range st.Channels {
 		if ch.Members == nil {
@@ -262,6 +343,10 @@ func (h *hub) nameOf(id int64) string {
 // data directory (history.jsonl + token + files/) if one is found in the same dir.
 // Returns whether this was the first start and the owner's initial password.
 func (h *hub) loadOrInit() (first bool, ownerPass string) {
+	if err := h.loadSignKey(); err != nil {
+		fmt.Fprintln(os.Stderr, "signing key:", err)
+		os.Exit(1)
+	}
 	st, err := loadState(h.dir)
 	if err == nil {
 		h.st = st
@@ -353,6 +438,9 @@ func (h *hub) logPath() string { return filepath.Join(h.dir, "messages.jsonl") }
 // applies tombstones, and compacts the file if it has grown well past what is kept.
 func (h *hub) loadMessages() {
 	h.msgs = map[int64][]Msg{}
+	if h.st != nil && h.st.NextMsg > h.nextID {
+		h.nextID = h.st.NextMsg
+	}
 	f, err := os.Open(h.logPath())
 	lines := 0
 	if err == nil {
@@ -386,6 +474,9 @@ func (h *hub) loadMessages() {
 			h.msgs[cid] = ms
 		}
 		kept += len(ms)
+	}
+	if h.st != nil && h.nextID > h.st.NextMsg {
+		h.st.NextMsg = h.nextID
 	}
 	if lines > kept+kept/2+200 {
 		h.compactLog()
@@ -454,11 +545,16 @@ func (h *hub) tombstoneInMem(cid, id int64, by string) (Msg, bool) {
 
 // lastID returns the newest message id in a channel (0 if none).
 func (h *hub) lastID(cid int64) int64 {
-	ms := h.msgs[cid]
-	if len(ms) == 0 {
-		return 0
+	var last int64
+	if ms := h.msgs[cid]; len(ms) > 0 {
+		last = ms[len(ms)-1].ID
 	}
-	return ms[len(ms)-1].ID
+	if ch := h.st.Channels[cid]; ch != nil && len(ch.PeerMeta) > 0 {
+		if id := ch.PeerMeta[len(ch.PeerMeta)-1].ID; id > last {
+			last = id
+		}
+	}
+	return last
 }
 
 // unreadCount counts live messages in memory newer than `since`.
@@ -469,6 +565,19 @@ func (h *hub) unreadCount(cid, since int64) int {
 	for ; i < len(ms); i++ {
 		if ms[i].T != "deleted" {
 			n++
+		}
+	}
+	if ch := h.st.Channels[cid]; ch != nil && len(ch.PeerMeta) > 0 {
+		cut := int64(0)
+		if ch.ExpireSec > 0 {
+			cut = nowMs() - ch.ExpireSec*1000
+		}
+		pm := ch.PeerMeta
+		j := sort.Search(len(pm), func(k int) bool { return pm[k].ID > since })
+		for ; j < len(pm); j++ {
+			if cut == 0 || pm[j].TS >= cut {
+				n++
+			}
 		}
 	}
 	return n
@@ -492,6 +601,14 @@ func (h *hub) audit(actor *User, action, targetUser string, ch *Channel, detail 
 	}
 	if ch != nil {
 		r.Ch = ch.Name
+	}
+	if ch != nil && ch.isDM() {
+		// Admins can read the audit log but not DMs: record that something happened in
+		// a DM, never who or which one.
+		r = auditRec{TS: r.TS, Actor: "system", Action: action, Detail: "in a dm"}
+		if action == "dm" {
+			r.Detail = "dm created"
+		}
 	}
 	h.auditLog = append(h.auditLog, r)
 	if len(h.auditLog) > 2000 {

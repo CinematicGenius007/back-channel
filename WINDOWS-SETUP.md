@@ -6,6 +6,19 @@ One-time setup to connect a Windows PC to a `bch` hub (for example the one runni
 
 ## 1. Install
 
+**With Scoop**, once the first release is published (not yet; see ROADMAP.md). No
+administrator rights; updates with `scoop update bch`:
+```powershell
+scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket
+scoop install bch
+bch version
+```
+Scoop puts `bch.exe` on PATH, so skip §2. No Scoop yet: see https://scoop.sh, or
+[docs/prompts/install-windows.md](docs/prompts/install-windows.md) to have an AI assistant
+walk you through it.
+
+**By hand:**
+
 1. Create a folder for it:
    ```powershell
    mkdir C:\Tools
@@ -30,7 +43,14 @@ One-time setup to connect a Windows PC to a `bch` hub (for example the one runni
 ## 3. Connect (first run)
 
 You need the hub's address and **your account name**. If you don't have an account yet, the
-hub owner gives you an invite code.
+hub owner gives you an invite link or code.
+
+**With an invite link** (`bch://join?...`, creates your account):
+```powershell
+bch join 'bch://join?c=k7Qz-9mPd2&a=192.168.1.20:7777'
+```
+Setup opens with the hub and the invite filled in; choose a device name, a username and
+a password (10 or more characters).
 
 **With an account:**
 ```powershell
@@ -40,7 +60,7 @@ password for ayush@192.168.1.20: ********
 **With an invite code (creates your account):**
 ```powershell
 bch -hub 192.168.1.20 -invite k7Qz-9mPd2 -user ayush -name work
-choose a password (8+ characters): ********
+choose a password (10+ characters): ********
 ```
 **Public hub** (started with `-public`): use the `tls://` address and the fingerprint the operator sent you:
 ```powershell
@@ -49,7 +69,8 @@ bch -hub tls://203.0.113.10:7777 -user ayush -fingerprint DC:CB:53:... -name wor
 **Guest** (only if the hub allows it): `bch -hub 192.168.1.20 -token TOKEN -name work`
 
 `-name` is just a label for this device ("work", "laptop") — it shows up in `/sessions` and in
-clipboard-sync notes. The login is saved as a *session* in `config.json` (never the password), so
+clipboard-sync notes. The login is saved as a *session* (never the password) in `secrets.bin`,
+sealed with a key that Windows DPAPI protects for your Windows account, so
 **every run after this, just**:
 ```powershell
 bch
@@ -78,7 +99,9 @@ channel, or into `outbox\<channel>\` for a specific one.
 
 | File | Purpose |
 |---|---|
-| `%USERPROFILE%\backchannel\config.json` | hub address, account, session token, device name, preferences |
+| `%USERPROFILE%\backchannel\config.json` | hub address, account, device name, preferences. No secrets |
+| `%USERPROFILE%\backchannel\secrets.bin` | session token and end-to-end keys, sealed (AES-256-GCM) |
+| `%USERPROFILE%\backchannel\secrets.key` | the key for `secrets.bin`, protected with DPAPI: only your Windows account on this PC can unprotect it |
 | `%USERPROFILE%\backchannel\inbox\<channel>\` | files received |
 | `%USERPROFILE%\backchannel\outbox\` | drop files here to auto-send |
 | `%USERPROFILE%\backchannel\outbox\sent\` | moved here after upload |
@@ -111,6 +134,8 @@ schtasks /delete /tn "backchannel" /f     # remove it later
 | Hangs on "connecting…" | Wrong `-hub` IP/port, hub isn't running, or a firewall blocks TCP 7777/7778 |
 | "bad username or password" | Case doesn't matter for the name; the password does. An admin can set a new one with `/admin mod NAME pass=TEMPORARY`; for the owner account, `bch serve -reset-owner` on the hub machine |
 | "session expired or revoked" | You were logged out from another device or the hub rotated. Run `bch -user NAME` again |
+| "session revoked: password changed" | The password was changed with `/passwd` on another device. Sign in with the new one |
+| "secrets: could not open …" at start | `secrets.key` no longer unprotects (Windows profile reset, or the folder was copied from another PC). The old file is renamed `secrets.bin.unreadable-…`; sign in again |
 | "hub closed the connection before hello" | Hub runs with TLS — use `-hub tls://HOST` |
 | "HUB CERTIFICATE CHANGED" | Either the hub was reinstalled (get the new fingerprint, re-run with `-fingerprint`) or someone is intercepting — ask the operator before trusting it |
 | Password prompt shows what I type | The terminal isn't a real console (e.g. some IDE terminals). Use Windows Terminal or PowerShell |

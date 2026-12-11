@@ -190,6 +190,7 @@ func (h *hub) janitor() {
 		n++
 		h.mu.Lock()
 		h.expireMessages()
+		h.sweepExports(nowMs())
 		if n%240 == 0 {
 			h.sweep()
 		}
@@ -207,6 +208,12 @@ func (h *hub) expireMessages() {
 			continue
 		}
 		cut := now - ch.ExpireSec*1000
+		if ch.isPeers() {
+			if pids, pseqs := h.peerExpireChan(ch, now); len(pids) > 0 {
+				h.markDirty()
+				h.toChan(ch.ID, Msg{T: "expired", Ch: ch.Name, IDs: pids, Seqs: pseqs})
+			}
+		}
 		ms := h.msgs[ch.ID]
 		i := 0
 		var ids []int64
@@ -286,6 +293,7 @@ func (h *hub) sweep() {
 			}
 		}
 	}
+	h.sweepDMLinks(now)
 	for code, inv := range h.st.Invites {
 		if (inv.ExpiresAt > 0 && inv.ExpiresAt < now) || inv.UsesLeft == 0 {
 			delete(h.st.Invites, code)
@@ -307,9 +315,20 @@ func (h *hub) sweep() {
 	}
 }
 
+// refund gives back n tokens taken from key for something that turned out to be free.
+func (l *limiter) refund(key string, n float64) {
+	l.mu.Lock()
+	b := l.buckets[key]
+	l.mu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.tokens+n, b.burst)
+}
+
 // exhausted reports whether the bucket for key is empty without consuming anything.
-// Used for logins: only *failed* attempts are charged, so a user logging in from several
-// devices in a minute isn't locked out by their own successes.
 func (l *limiter) exhausted(key string) bool {
 	l.mu.Lock()
 	b := l.buckets[key]

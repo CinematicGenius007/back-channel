@@ -7,7 +7,7 @@ const lineNumbers = Array.from({ length: 16 }, (_, i) => String(i + 1).padStart(
 const facts = ['BUILT FOR SMALL TRUSTED GROUPS', 'NO CLOUD', 'NO DATABASE', 'STD LIBRARY ONLY', 'GO 1.24+'];
 
 const modules = [
-  ['CHANNELS', 'Many unlisted channels on one port. Accounts, roles, invites, moderation, and history that replays from the last message a client saw.'],
+  ['CHANNELS', 'Many unlisted channels on one port. Accounts, roles, invites, moderation, and history that replays from the last message a device received; a new device gets the recent history.'],
   ['FILES + CLIPBOARD', 'Drag a file into the terminal and it lands in each device’s inbox. Clipboard sync between your own devices is opt-in and never stored.'],
   ['ENCRYPTED ROOMS', 'Optional per channel, chosen when the channel is created. Keys are generated and wrapped on client devices, never sent to the hub.'],
   ['ONE BINARY', 'About 6 MB, Go standard library only. macOS, Windows, and Linux on arm64 and amd64.'],
@@ -81,12 +81,21 @@ const transmission = transmissionArt(200, 46, 0);
 
 // Mirrors ROADMAP.md at the repository root. Keep the two in step.
 const roadmap = [
-  ['SHIPPED', 'Hub, e2e channels, app TUI', 'Channels, accounts, roles, files, clipboard sync, end-to-end encrypted channels with device verification, and a full-screen terminal app with touch input.'],
-  ['NEXT', 'Tagged release binaries', 'A workflow that builds the six macOS, Windows, and Linux targets on a version tag and attaches them to a GitHub release.'],
-  ['NEXT', 'Check macOS and Linux by hand', 'Raw mode, focus reports, and notifications are tested by cross-compiling, but have only been run on Windows.'],
-  ['CONSIDERED', 'Edit and reply', 'Needs message references in frames and a rule for history, including in e2e channels.'],
-  ['CONSIDERED', 'Typing indicators, image previews', 'Typing adds idle traffic. Previews depend on terminal graphics support.'],
-  ['NOT PLANNED', 'Dependencies, browser client, retroactive e2e', 'Standard library only, a terminal tool you host yourself, and e2e chosen when a channel is created.'],
+  ['SHIPPED', 'Hub, e2e channels, app TUI', 'Channels, accounts, roles, files, opt-in clipboard sync across terminal and desktop, end-to-end encrypted channels with device verification, and a full-screen terminal app with touch input.'],
+  ['SHIPPED', 'Secrets, passwords, invite links', 'Session tokens and e2e keys sealed under a key in the macOS keychain, Windows DPAPI, or the Linux Secret Service. Stricter passwords. One bch://join link carries the code, addresses, and fingerprint.'],
+  ['SHIPPED', 'Local archive, DMs, typing', 'An encrypted history on each device for offline reading, search, and export. Two-person channels, e2e by default. Typing indicators that send nothing when idle.'],
+  ['SHIPPED', 'Your account and settings', 'Settings sync between your devices. Save a signed account ZIP from /me export or desktop Settings → Account. A hub admin can restore it with /admin restore. Delete the account with /me delete in the terminal.'],
+  ['SHIPPED', 'Terminal process extensions', 'Run local programs with declared capabilities, verified files and hub policy.'],
+  ['SHIPPED', 'Tailscale extension', 'Check tailnet status and find peer routes for the hub from the terminal client.'],
+  ['SHIPPED', 'Terminal packs', 'Install themes, aliases, snippets, and device presets from a local directory or pin them to a Git commit.'],
+  ['SHIPPED', 'Peer storage and key backup', 'Channels and new DMs where the hub relays messages and files and stores neither. Devices catch up from each other. Optional encrypted key backup works across terminal and desktop.'],
+  ['SHIPPED', 'Replies', '/reply #ID TEXT in either terminal interface or Reply on desktop shows the first line of the referenced message, including signed peer replies.'],
+  ['SHIPPED', 'Desktop app', 'A Rust and Tauri app for macOS and Windows beside the terminal client, with data packs and local process extensions.'],
+  ['SHIPPED', 'Connect from anywhere', 'Automatic port mapping, IPv6, and a relay on the owner\'s own free Cloudflare account that sees only ciphertext. Not yet verified on real networks.'],
+  ['NEXT', 'Verify on real machines and networks', 'The desktop screens, router port mapping, and the Windows and Linux secret stores still need runs by hand.'],
+  ['PLANNED', 'Releases through Homebrew and Scoop', 'Nothing is published yet. Until then, build from source.'],
+  ['CONSIDERED', 'Android', 'Deferred. Tauri 2 can build an APK on a free runner.'],
+  ['NOT PLANNED', 'Edits, iOS, Go dependencies, retroactive e2e', 'No message edits. iOS needs a paid Apple account. The hub stays standard library only, and e2e is chosen when a channel is created.'],
 ];
 
 const install = [
@@ -98,20 +107,22 @@ const install = [
 
 const keeps = [
   ['accounts, channels, bans, invites', 'hub: state.json', 'Passwords are stored as PBKDF2-SHA256 hashes (600,000 rounds). Clients keep a revocable session token, never the password.'],
-  ['messages', 'hub: messages.jsonl', 'The last 2,000 per channel replay on reconnect. In an e2e channel the hub holds ciphertext. Self-destruct channels are swept every 15 seconds.'],
+  ['messages', 'hub: messages.jsonl', 'The hub keeps the last 2,000 per channel; a reconnecting client fetches up to 400 newer than its archive. In an e2e channel the hub holds ciphertext. Self-destruct channels are swept every 15 seconds.'],
   ['files', 'hub: files/', 'Identical files are stored once, by sha256. In an e2e channel the contents and names are ciphertext.'],
   ['audit trail', 'hub: audit.jsonl', 'Moderation and admin actions: who did what, to whom, and when.'],
-  ['session, device key, verified marks', 'client: config.json', 'A device’s e2e private key is created on that device and stays there.'],
+  ['session, device key, channel keys', 'client: secrets.bin', 'Sealed with AES-256-GCM under a key held by the macOS keychain, Windows DPAPI, or the Linux Secret Service. A device’s e2e private key is created on that device and stays there.'],
+  ['message history', 'client: archive/', 'What the device has shown, encrypted under a key in secrets.bin, e2e messages included. Self-destruct channels are never written.'],
+  ['hub address, device name, verified marks', 'client: config.json', 'No secrets. Written atomically, so a crash mid-save leaves the old file.'],
 ];
 
 const faq = [
   ['Who is this for?', 'Your own machines first, such as a Mac and a work PC, and then a small group you trust. It is built around one hub you run yourself, not a service for strangers.'],
   ['Can the person running the hub read my messages?', 'In an ordinary channel, yes. They can read content and the files. In a channel created with e2e=on, no: the hub relays ciphertext and never holds the key. In both cases the hub still sees who is in a channel, who is online, and when messages and files move. ENCRYPTION.md lists what e2e does not cover.'],
-  ['Where do I download it?', 'There are no prebuilt downloads yet. Build it from source with Go 1.24 or newer; see Install. Tagged release binaries are on the roadmap with no date.'],
+  ['Where do I download it?', 'There are no prebuilt downloads yet. Build it from source with Go 1.24 or newer; see Install. Releases through Homebrew and Scoop are the last item on the roadmap.'],
   ['What does it run on?', 'macOS, Linux, and Windows 10 1809 or newer, on arm64 and amd64. The interface needs a terminal that can enter raw mode. If yours cannot, it falls back to a line-mode interface.'],
   ['Does it work across the internet?', 'Yes. The hub needs to be reachable from both machines. Tailscale or a similar overlay is the simplest for your own devices. For a group, run bch serve -public on a small VPS: TLS 1.3 with a certificate fingerprint that clients pin, like SSH host keys.'],
   ['What happens to my clipboard?', 'Nothing, until you run /clip on on a device. Then it goes only to your other devices, is never stored by the hub, and is never replayed.'],
-  ['Is there a web or phone app?', 'No. It is a terminal program. The interface accepts mouse and touch input, so it works in a terminal app on a phone.'],
+  ['Is there a web or phone app?', 'No. There is a terminal program and a desktop app for macOS and Windows. The terminal interface accepts mouse and touch input, so it works in a terminal app on a phone.'],
   ['I lost the owner password.', 'Run bch serve -reset-owner on the hub machine. It prints a new one.'],
   ['Can I script it?', 'Yes. bch send "text" or a file works from any shell, and PROTOCOL.md documents the JSON frames and the HTTP file API for anything else.'],
   ['What does it cost, and under what license?', 'Nothing. It is MIT licensed.'],
@@ -223,7 +234,7 @@ connected · ayush@hub · #design (owner)</pre>
           <span class="tx-node tx-right">WINDOWS PC <b>bch -name work</b></span>
           <span class="tx-node tx-hub">HUB <b>:7777 / :7778</b></span>
           <span class="tx-corner tx-bl"><i></i> one JSON frame: text, a file, or clipboard</span>
-          <span class="tx-corner tx-br">history replays from the last id a client saw</span>
+          <span class="tx-corner tx-br">history replays from the last id a device received</span>
         </div>
         <figcaption class="sr-only">Two terminals on either side of a hub. Frames travel both ways along a single channel.</figcaption>
       </figure>

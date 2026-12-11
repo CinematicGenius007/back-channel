@@ -55,10 +55,12 @@ func (a *app) sections() []section {
 	c := a.c
 	cfg := c.snapshot()
 	act := c.active
-	actName := ""
+	actName, actLabel := "", ""
 	if act != nil && act.name != "…" {
-		actName = act.name
+		actName, actLabel = act.name, act.label()
 	}
+	// A DM has no roles, invites or moderation, so its Manage screens offer none.
+	dm := act != nil && act.kind == kindDM
 	var out []section
 
 	// channels
@@ -68,7 +70,9 @@ func (a *app) sections() []section {
 			continue
 		}
 		var flags []string
-		if ch.role != "" {
+		if ch.kind == kindDM {
+			flags = append(flags, "direct messages")
+		} else if ch.role != "" {
 			flags = append(flags, ch.role)
 		}
 		if ch.members > 0 {
@@ -77,22 +81,33 @@ func (a *app) sections() []section {
 		if ch.e2e {
 			flags = append(flags, "e2e")
 		}
+		if ch.isPeers() {
+			flags = append(flags, "peers")
+		}
 		if ch.expire > 0 {
 			flags = append(flags, "expires "+fmtExpire(ch.expire))
 		}
 		if ch.readonly {
 			flags = append(flags, "read-only")
 		}
-		chs.info = append(chs.info, [2]string{"#" + ch.name, strings.Join(flags, " · ")})
+		chs.info = append(chs.info, [2]string{ch.label(), strings.Join(flags, " · ")})
 	}
 	if len(chs.info) == 0 {
 		chs.info = append(chs.info, [2]string{"none yet", "join one with an invite code, or create one"})
 	}
 	chs.actions = []action{
-		{label: "New channel…", desc: "/create — name, topic, e2e, self-destruct", form: newChannelForm},
+		{label: "New channel…", desc: "/create — name, topic, e2e, storage, self-destruct", form: newChannelForm},
 		{label: "Join with an invite code…", desc: "/join CODE", form: joinForm},
+		{label: "Direct messages with…", desc: "/dm NAME — someone you share a channel with", form: nameForm("Direct messages with", "/dm")},
+		{label: "Make a one-time DM link", desc: "/dm link — for someone you share no channel with", cmd: "/dm link"},
 	}
-	if actName != "" {
+	switch {
+	case dm:
+		chs.actions = append(chs.actions,
+			action{label: watchLabel(c, actName), desc: "/watch — auto-download files while it is not open", cmd: "/watch " + actName},
+			action{label: "Leave " + actLabel, desc: "/leave — /dm " + act.peer + " brings it back", cmd: "/leave"},
+		)
+	case actName != "":
 		chs.actions = append(chs.actions,
 			action{label: "Set the topic of #" + actName + "…", desc: "/topic TEXT", form: topicForm},
 			action{label: "Settings for #" + actName + "…", desc: "/settings — expiry, read-only, file size", form: settingsForm},
@@ -103,7 +118,7 @@ func (a *app) sections() []section {
 	out = append(out, chs)
 
 	// people
-	ppl := section{id: "people", name: "People", title: "People in #" + actName + "."}
+	ppl := section{id: "people", name: "People", title: "People in " + actLabel + "."}
 	if actName == "" {
 		ppl.title = "People."
 	} else if act.online != nil {
@@ -112,14 +127,18 @@ func (a *app) sections() []section {
 	ppl.actions = []action{
 		{label: "Who is online", desc: "/who", cmd: "/who"},
 		{label: "Everyone in this channel", desc: "/members", cmd: "/members"},
-		{label: "Add someone with an account…", desc: "/add NAME", form: addForm},
-		{label: "Mute…", desc: "/mute NAME [minutes] [reason]", form: muteForm},
-		{label: "Unmute…", desc: "/unmute NAME", form: nameForm("Unmute", "/unmute")},
-		{label: "Kick…", desc: "/kick NAME [reason]", form: kickForm},
-		{label: "Ban…", desc: "/ban NAME [days] [reason]", form: banForm},
-		{label: "Lift a ban…", desc: "/unban NAME", form: nameForm("Lift a ban", "/unban")},
-		{label: "List bans", desc: "/bans", cmd: "/bans"},
-		{label: "Change someone's role…", desc: "/role NAME ROLE", form: roleForm},
+	}
+	if !dm {
+		ppl.actions = append(ppl.actions, []action{
+			{label: "Add someone with an account…", desc: "/add NAME", form: addForm},
+			{label: "Mute…", desc: "/mute NAME [minutes] [reason]", form: muteForm},
+			{label: "Unmute…", desc: "/unmute NAME", form: nameForm("Unmute", "/unmute")},
+			{label: "Kick…", desc: "/kick NAME [reason]", form: kickForm},
+			{label: "Ban…", desc: "/ban NAME [days] [reason]", form: banForm},
+			{label: "Lift a ban…", desc: "/unban NAME", form: nameForm("Lift a ban", "/unban")},
+			{label: "List bans", desc: "/bans", cmd: "/bans"},
+			{label: "Change someone's role…", desc: "/role NAME ROLE", form: roleForm},
+		}...)
 	}
 	out = append(out, ppl)
 
@@ -130,6 +149,12 @@ func (a *app) sections() []section {
 		{label: "List open invites", desc: "/invites", cmd: "/invites"},
 		{label: "Revoke an invite…", desc: "/revoke CODE", form: nameForm("Revoke an invite", "/revoke")},
 		{label: "Join with an invite code…", desc: "/join CODE", form: joinForm},
+	}
+	if dm {
+		inv.actions = []action{
+			{label: "Join with an invite code…", desc: "/join CODE", form: joinForm},
+			{label: "Make a one-time DM link", desc: "/dm link", cmd: "/dm link"},
+		}
 	}
 	out = append(out, inv)
 
@@ -148,14 +173,17 @@ func (a *app) sections() []section {
 	}
 	sec.info = append(sec.info, [2]string{"hub", cfg.Hub}, [2]string{"transport", transport})
 	sec.actions = []action{
-		{label: "Encryption status of #" + actName, desc: "/e2e status", cmd: "/e2e status"},
-		{label: "Rotate this channel's key", desc: "/e2e rotate — after someone leaves", cmd: "/e2e rotate"},
+		{label: "Encryption status of " + actLabel, desc: "/e2e status", cmd: "/e2e status"},
+		{label: "Rotate this channel's key", desc: "/e2e rotate — after someone leaves or loses a device", cmd: "/e2e rotate"},
 		{label: "Share the key with devices that lack it", desc: "/e2e reshare", cmd: "/e2e reshare"},
-		{label: "Verify devices in #" + actName, desc: "fingerprints of everyone here — mark the ones you checked", run: a.openVerify},
+		{label: "Verify devices in " + actLabel, desc: "fingerprints of everyone here — mark the ones you checked", run: a.openVerify},
 		{label: "Signed-in sessions", desc: "/sessions", cmd: "/sessions"},
 		{label: "Change password", desc: "/passwd — asks on the input line", cmd: "/passwd"},
 		{label: "Sign out this device", desc: "/logout", cmd: "/logout"},
 		{label: "Sign out everywhere", desc: "/logout all", cmd: "/logout all"},
+		{label: "My account, devices and storage", desc: "/me", cmd: "/me"},
+		{label: "Export my data", desc: "/me export — a zip of what the hub holds for you", cmd: "/me export"},
+		{label: "Delete my account…", desc: "/me delete — asks for your account name, offers an export first", cmd: "/me delete"},
 		{label: "Run setup again", desc: "bch setup — hub, account, device, look", run: func() {
 			a.c.sys("run  " + binName + " setup  to go through setup again")
 			a.mode = scrMain
@@ -184,8 +212,11 @@ func (a *app) sections() []section {
 	out = append(out, fl)
 
 	// appearance
-	ap := section{id: "appearance", name: "Appearance", title: "Theme and input."}
+	ap := section{id: "appearance", name: "Appearance", title: "Theme and input. Saved to your account; add  device  to a command for this device only."}
 	ap.info = [][2]string{{"colour", fmt.Sprintf("%d-bit", a.depth)}, {"theme", a.th.name}}
+	if ov := cfg.overrides(); len(ov) > 0 {
+		ap.info = append(ap.info, [2]string{"this device only", strings.Join(ov, ", ")})
+	}
 	for _, t := range themes {
 		t := t
 		mark := "  "
@@ -202,7 +233,13 @@ func (a *app) sections() []section {
 			desc: "/notify desktop — when you're elsewhere; e2e text never leaves the app", cmd: "/notify desktop", stay: true},
 		action{label: notifyMark(cfg.Notify, "off") + "Notify: off", desc: "/notify off", cmd: "/notify off", stay: true},
 		action{label: "Send a test notification", desc: "/notify test", cmd: "/notify test", stay: true},
+		action{label: "Typing indicators: turn " + onOff(cfg.Typing == "off"), desc: "/typing " + onOff(cfg.Typing == "off") + c.typingHubNote(),
+			cmd: "/typing " + onOff(cfg.Typing == "off"), stay: true},
 	)
+	for _, k := range cfg.overrides() {
+		ap.actions = append(ap.actions, action{label: "Use the account's " + k + " on this device",
+			desc: "/" + k + " reset device", cmd: "/" + k + " reset device", stay: true})
+	}
 	out = append(out, ap)
 
 	if c.role == "owner" || c.role == "admin" {
@@ -214,6 +251,7 @@ func (a *app) sections() []section {
 			{label: "Audit log (last 50)", desc: "/admin audit 50", cmd: "/admin audit 50"},
 			{label: "Hub settings", desc: "/admin set", cmd: "/admin set"},
 			{label: "Remove unreferenced files", desc: "/admin prune", cmd: "/admin prune"},
+			{label: "Restore an account from an export…", desc: "/admin restore FILE", form: restoreForm},
 		}
 		out = append(out, sv)
 	}
@@ -448,11 +486,12 @@ func cmdJoin(parts ...string) string {
 }
 
 func newChannelForm() *form {
-	return &form{title: "NEW CHANNEL", note: "Encryption can only be chosen now; it can't be turned on later.",
+	return &form{title: "NEW CHANNEL", note: "Encryption can only be chosen now; peer storage keeps messages on member devices, not the hub.",
 		fields: []*field{
 			text("name", "lowercase letters, digits, - and _", true),
 			text("topic", "optional", false),
 			choice("encryption", "off", "on"),
+			choice("storage", "hub", "peers"),
 			choice("self-destruct", "off", "10m", "2h", "24h", "7d"),
 			choice("read-only", "off", "on"),
 		},
@@ -461,10 +500,13 @@ func newChannelForm() *form {
 			if v[2] == "on" {
 				cmd += " e2e=on"
 			}
-			if v[3] != "off" {
-				cmd += " expire=" + v[3]
+			if v[3] == "peers" {
+				cmd += " store=peers"
 			}
-			if v[4] == "on" {
+			if v[4] != "off" {
+				cmd += " expire=" + v[4]
+			}
+			if v[5] == "on" {
 				cmd += " readonly=on"
 			}
 			return cmd
@@ -482,10 +524,12 @@ func topicForm() *form {
 }
 
 func settingsForm() *form {
-	return &form{title: "CHANNEL SETTINGS", note: "Needs admin or owner in this channel.",
+	return &form{title: "CHANNEL SETTINGS", note: "Needs admin or owner in this channel (changing storage or purging needs owner).",
 		fields: []*field{
 			choice("self-destruct", "keep", "off", "10m", "2h", "24h", "7d"),
 			choice("read-only", "keep", "off", "on"),
+			choice("storage", "keep", "hub", "peers"),
+			choice("purge hub copy", "no", "yes"),
 			text("max file MB", "empty keeps the current limit", false),
 		},
 		build: func(v []string) string {
@@ -496,8 +540,14 @@ func settingsForm() *form {
 			if v[1] != "keep" {
 				cmd += " readonly=" + v[1]
 			}
-			if v[2] != "" {
-				cmd += " max_file_mb=" + v[2]
+			if v[2] != "keep" {
+				cmd += " store=" + v[2]
+			}
+			if v[2] == "peers" && v[3] == "yes" {
+				cmd += " purge=on"
+			}
+			if v[4] != "" {
+				cmd += " max_file_mb=" + v[4]
 			}
 			return cmd
 		}}
@@ -529,6 +579,12 @@ func sendForm() *form {
 		build:  func(v []string) string { return cmdJoin("/send", v[0]) }}
 }
 
+func restoreForm() *form {
+	return &form{title: "RESTORE AN ACCOUNT", note: "A zip made by /me export on this hub. The name must be free.",
+		fields: []*field{text("path", "full path to the zip", true)},
+		build:  func(v []string) string { return cmdJoin("/admin restore", v[0]) }}
+}
+
 func addForm() *form {
 	return &form{title: "ADD SOMEONE", note: "They need an account on this hub already. Otherwise send an invite.",
 		fields: []*field{text("name", "account name", true)},
@@ -541,13 +597,13 @@ func muteForm() *form {
 }
 
 func kickForm() *form {
-	return &form{title: "KICK", note: "In an encrypted channel your device then rotates the key.",
+	return &form{title: "KICK", note: "Encrypted: also rotates the key, if this device holds it.",
 		fields: []*field{text("name", "", true), text("reason", "optional", false)},
 		build:  func(v []string) string { return cmdJoin("/kick", v[0], v[1]) }}
 }
 
 func banForm() *form {
-	return &form{title: "BAN", note: "In an encrypted channel your device then rotates the key.",
+	return &form{title: "BAN", note: "Encrypted: also rotates the key, if this device holds it.",
 		fields: []*field{text("name", "", true), text("days", "empty = permanent", false), text("reason", "optional", false)},
 		build:  func(v []string) string { return cmdJoin("/ban", v[0], v[1], v[2]) }}
 }

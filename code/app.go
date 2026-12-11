@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,12 +30,16 @@ type ui interface {
 	print(s string)
 	redraw(lines []string)
 	setStatus(s string)
+	setTyping(s string)                 // typing indicator for the active channel ("" = none); unchanged values are ignored
+	applyLook(theme string, mouse bool) // effective theme and mouse setting after a settings change (prefs.go)
 	setBar(s string)
 	setPrompt(p string)
 	resetInput()
+	insertDraft(string)
 	bell()
 	secret(on bool) // hide what is typed (passwords)
-	flush()         // draw pending changes (called once per main-loop turn)
+	showRecoveryCode(string)
+	flush() // draw pending changes (called once per main-loop turn)
 }
 
 func (t *tui) secret(on bool) {
@@ -44,6 +50,10 @@ func (t *tui) secret(on bool) {
 	}
 }
 func (t *tui) flush() {}
+
+func (t *tui) showRecoveryCode(code string) {
+	t.print("Save this recovery code. It is shown once.\n" + code)
+}
 
 type screenMode int
 
@@ -71,10 +81,12 @@ type hit struct {
 }
 
 type app struct {
-	c       *client
-	out     io.Writer
-	events  chan event
-	restore func()
+	recoveryCode  string
+	recoveryInput editor
+	c             *client
+	out           io.Writer
+	events        chan event
+	restore       func()
 
 	w, h   int
 	prev   []string
@@ -85,15 +97,17 @@ type app struct {
 	dirty  bool
 	closed bool
 
-	mode    screenMode
-	ov      overlay
-	status  string
-	prompt  string
-	hidden  bool
-	in      editor
-	hist    []string
-	histPos int
-	draft   string
+	mode          screenMode
+	ov            overlay
+	status        string
+	typing        string // typing indicator shown after the status text
+	prompt        string
+	hidden        bool
+	in            editor
+	hist          []string
+	histPos       int
+	draft         string
+	literalDrafts map[string]bool
 
 	scroll   int // rows scrolled up from the bottom of the message pane
 	msgTotal int // wrapped message rows in the last frame
@@ -229,6 +243,25 @@ func (a *app) setStatus(s string) {
 
 func (a *app) setBar(string) { a.dirty = true }
 
+// applyLook follows a settings change: a /theme or /mouse here, or a profile pushed by
+// another device. Unchanged values draw nothing.
+func (a *app) applyLook(theme string, mouse bool) {
+	if themeByID(theme) != a.th {
+		a.setThemeID(theme)
+	}
+	if mouse != a.mouse {
+		a.setMouse(mouse)
+		a.dirty = true
+	}
+}
+
+func (a *app) setTyping(s string) {
+	if s != a.typing {
+		a.typing = s
+		a.dirty = true
+	}
+}
+
 func (a *app) setPrompt(p string) {
 	a.prompt = p
 	a.dirty = true
@@ -237,6 +270,10 @@ func (a *app) setPrompt(p string) {
 func (a *app) resetInput()    {}
 func (a *app) bell()          { io.WriteString(a.out, "\a") }
 func (a *app) secret(on bool) { a.hidden = on; a.dirty = true }
+
+func (a *app) showRecoveryCode(code string) {
+	a.recoveryCode, a.dirty = code, true
+}
 
 func (a *app) flush() {
 	if a.dirty && !a.closed {
@@ -376,6 +413,13 @@ func (a *app) clampScroll() {
 		a.scroll = 0
 	}
 	if m := a.maxScroll(); a.scroll > m {
+		// Scrolled back past what is loaded: bring in the previous part of the archive.
+		// The view stays put (scroll counts rows from the bottom); the next frame's
+		// clamp sees the new rows.
+		if a.mode == scrMain && a.c != nil && a.c.loadOlder(a.c.active) > 0 {
+			a.dirty = true
+			return
+		}
 		a.scroll = m
 	}
 	if a.scroll == 0 {
@@ -394,7 +438,7 @@ func abs(v int) int {
 
 // runApp runs the client with the app TUI. It returns false, having touched nothing,
 // when the terminal can't do raw mode; the caller then uses the classic TUI.
-func runApp(cfg Config, dir string, f clientFlags) bool {
+func runApp(cfg Config, dir string, f clientFlags, packs ...*pack) bool {
 	if !isTerminal() || os.Getenv("TERM") == "dumb" {
 		return false
 	}
@@ -433,6 +477,9 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		c = newClient(cfg, dir)
 	}
 	a.c = c
+	c.packs = packs
+	c.extensions = newExtHost(c)
+	defer c.extensions.close()
 	c.ui = a
 	a.mode = scrMain
 	a.setThemeID(c.snapshot().Theme)
@@ -450,7 +497,11 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 	c.active = c.ensureChan("…")
 	c.sys(fmt.Sprintf("%s %s · hub %s · you are %s · inbox %s", appName, version, cfg.Hub, bold(who), filepath.Join(c.dir, "inbox")))
 	c.sys("type to chat · drag a file in to send it · / for commands · Ctrl-K for the command list · F1 for keys")
+	for _, n := range takeStartupNotes() {
+		c.sys(n)
+	}
 	a.setStatus(fmt.Sprintf("connecting to %s…", c.tcpAddr))
+	c.startFromArchive()
 
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -463,7 +514,7 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		case m := <-c.events:
 			c.handleEvent(m)
 		case <-tick.C:
-			c.flushReads()
+			a.tick()
 		case ev := <-a.events:
 			a.handle(ev)
 		}
@@ -471,6 +522,13 @@ func runApp(cfg Config, dir string, f clientFlags) bool {
 		a.flush()
 	}
 	return true
+}
+
+// tick is the existing 2 s tick: read markers go out, and typing indicators that ran
+// out are dropped. Neither marks the screen dirty unless something visible changed.
+func (a *app) tick() {
+	a.c.flushReads()
+	a.c.showTyping()
 }
 
 // afterTurn keeps presence for the open channel filled in without printing the reply.
@@ -494,6 +552,10 @@ func (a *app) submit(line string) {
 		c.feedPrompt(line)
 		return
 	}
+	if hasBackupArguments(line) {
+		c.handleInput(line)
+		return
+	}
 	if strings.TrimSpace(line) != "" {
 		if n := len(a.hist); n == 0 || a.hist[n-1] != line {
 			a.hist = append(a.hist, line)
@@ -504,12 +566,70 @@ func (a *app) submit(line string) {
 	}
 	a.histPos = len(a.hist)
 	a.scroll, a.unseen = 0, 0
-	if a.appCommand(line) {
-		return
+	if e := a.echo(line); e != "" {
+		c.addLine(c.active, e)
 	}
 	if !c.handleInput(line) {
 		a.quit = true
 	}
+}
+
+func (a *app) hasLiteralDraft() bool {
+	return a.c != nil && a.c.active != nil && a.c.pending == nil && a.literalDrafts[a.c.active.name]
+}
+
+func (a *app) submitEditor() {
+	line := a.in.String()
+	a.in.set("")
+	if a.hasLiteralDraft() {
+		delete(a.literalDrafts, a.c.active.name)
+		a.c.sendTypedText(strings.TrimSpace(line), 0)
+		return
+	}
+	a.submit(line)
+}
+
+func (a *app) insertDraft(text string) {
+	a.in.set(text)
+	if a.literalDrafts == nil {
+		a.literalDrafts = map[string]bool{}
+	}
+	a.literalDrafts[a.c.active.name] = true
+	a.comp, a.dirty = nil, true
+}
+
+// noEcho are commands that move to another channel or screen, or quit; /send, whose
+// file line says it; and the ones a tap on a file line runs (an echo would move the line
+// under the finger).
+var noEcho = map[string]bool{"q": true, "quit": true, "exit": true, "c": true, "ch": true, "switch": true, "go": true,
+	"n": true, "next": true, "p": true, "prev": true, "clear": true, "manage": true, "join": true, "dm": true,
+	"find": true, "send": true, "s": true, "f": true, "get": true, "g": true, "open": true, "o": true}
+
+// echo is the line the app puts above a slash command's output, so the output says
+// what produced it ("" for none). The classic TUI needs none: the terminal keeps the
+// typed line. Passwords typed inline are masked.
+func (a *app) echo(line string) string {
+	f := fields(strings.TrimSpace(line))
+	if len(f) == 0 || !strings.HasPrefix(f[0], "/") || asFilePath(line) != "" {
+		return ""
+	}
+	name := strings.ToLower(f[0][1:])
+	if _, err := strconv.Atoi(name); err == nil || noEcho[name] {
+		return ""
+	}
+	if a.c.chanByName(name) != nil && !isBuiltin(name) {
+		return ""
+	}
+	for i, w := range f {
+		if k, _, ok := strings.Cut(w, "="); ok && (strings.EqualFold(k, "pass") || strings.EqualFold(k, "password")) {
+			f[i] = k + "=••••"
+		}
+	}
+	if (name == "admin" || name == "a") && len(f) >= 4 && (f[1] == "useradd" || f[1] == "adduser") {
+		f[3] = "••••" // /admin useradd NAME PASSWORD
+		f = f[:4]
+	}
+	return dim("›") + " " + bold(strings.Join(f, " "))
 }
 
 // appCommand handles the few commands that only exist in the app TUI.
@@ -522,14 +642,20 @@ func (a *app) appCommand(line string) bool {
 	case "/manage":
 		a.openManage(0)
 	case "/theme":
-		if len(f) == 1 {
+		name, device := prefArgs(strings.Join(f[1:], " "))
+		if name == "" && !device {
 			a.openManage(sectionIndex("appearance"))
 			return true
 		}
+		if name == "reset" {
+			scope := a.c.setPref("theme", nil, device)
+			a.c.sys("theme: " + a.th.name + " (" + scope + ")")
+			return true
+		}
 		for _, t := range themes {
-			if strings.EqualFold(t.id, f[1]) || strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), f[1]) {
-				a.applyTheme(t.id)
-				a.c.sys("theme: " + t.name)
+			if strings.EqualFold(t.id, name) || (slices.Contains(builtinThemes, t) && strings.EqualFold(strings.ReplaceAll(t.name, " ", "-"), name)) {
+				scope := a.c.setPref("theme", t.id, device)
+				a.c.sys("theme: " + t.name + " (" + scope + ")")
 				return true
 			}
 		}
@@ -537,16 +663,31 @@ func (a *app) appCommand(line string) bool {
 		for _, t := range themes {
 			ids = append(ids, t.id)
 		}
-		a.c.sys("themes: " + strings.Join(ids, ", "))
+		a.c.sys("themes: " + strings.Join(ids, ", ") + "  (/theme NAME [device] · /theme reset [device])")
 	case "/mouse":
-		on := len(f) < 2 || f[1] != "off"
-		a.applyMouse(on)
-		if on {
-			a.c.sys("mouse and touch on (hold Shift to select text)")
+		arg, device := prefArgs(strings.Join(f[1:], " "))
+		var scope string
+		switch arg {
+		case "reset":
+			scope = a.c.setPref("mouse", nil, device)
+		case "", "on":
+			scope = a.c.setPref("mouse", "on", device)
+		case "off":
+			scope = a.c.setPref("mouse", "off", device)
+		default:
+			a.c.sys("usage: /mouse on|off|reset [device]")
+			return true
+		}
+		a.dirty = true
+		if a.mouse {
+			a.c.sys("mouse and touch on (hold Shift to select text) (" + scope + ")")
 		} else {
-			a.c.sys("mouse and touch off — normal text selection works again")
+			a.c.sys("mouse and touch off — normal text selection works again (" + scope + ")")
 		}
 	case "/find":
+		if len(f) > 1 && strings.EqualFold(f[1], "all") {
+			return false // archive search: handled by the client, the same in both TUIs
+		}
 		a.openFind(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), f[0])))
 	case "/verify":
 		if len(f) > 1 || a.c.active == nil || !a.c.active.e2e {
@@ -565,21 +706,20 @@ func (a *app) appCommand(line string) bool {
 	return true
 }
 
+// applyTheme is /theme ID from Manage and the palette: it sets the account's theme.
 func (a *app) applyTheme(id string) {
-	a.setThemeID(id)
-	if a.c != nil {
-		a.c.update(func(cf *Config) { cf.Theme = id })
-	}
+	a.submit("/theme " + id)
 }
 
+// applyMouse is /mouse on|off from Manage and the palette: it sets the account's value.
 func (a *app) applyMouse(on bool) {
 	a.setMouse(on)
-	v := ""
+	v := "on"
 	if !on {
 		v = "off"
 	}
 	if a.c != nil {
-		a.c.update(func(cf *Config) { cf.Mouse = v })
+		a.c.setPref("mouse", v, false)
 	}
 	a.dirty = true
 }

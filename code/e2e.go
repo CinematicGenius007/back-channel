@@ -4,7 +4,8 @@ package main
 // full design, protocol and threat model). Summary:
 //
 //   - Every device holds a long-term X25519 identity keypair, generated on first use and
-//     kept in the device's own config.json. The public half is registered with the hub.
+//     kept in the device's secret store (secrets.go), never in config.json. The public
+//     half is registered with the hub.
 //   - A channel created with e2e=on has a random 32-byte AES-256 key. It is generated on
 //     whichever device creates the channel and never sent to the hub in the clear.
 //   - Handing the key to another device is done by wrapping it (ECDH + AES-256-GCM) to
@@ -26,6 +27,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // genDeviceKey creates a new X25519 identity for this device.
@@ -114,11 +116,35 @@ func decryptText(key []byte, ch string, epoch int, payload string) (string, erro
 	return string(pt), nil
 }
 
+// encryptName / decryptName seal a file name like text, then swap '/' for '_'. The hub
+// keeps only what follows the last '/' of an upload name (sanitizeName), and standard
+// base64 never contains '_', so the swap is lossless.
+func encryptName(key []byte, ch string, epoch int, name string) (string, error) {
+	s, err := encryptText(key, ch, epoch, name)
+	return strings.ReplaceAll(s, "/", "_"), err
+}
+
+func decryptName(key []byte, ch string, epoch int, payload string) (string, error) {
+	return decryptText(key, ch, epoch, strings.ReplaceAll(payload, "_", "/"))
+}
+
 // encryptFile / decryptFile seal whole file contents in one AES-256-GCM call. AES-GCM's
 // safe plaintext limit for one nonce (~64 GB) is far above any realistic upload, so a
 // single seal is used rather than a chunked stream cipher — simpler and still correct,
 // at the cost of holding the whole file in memory on both ends. See ENCRYPTION.md.
 func encryptFile(key []byte, ch string, epoch int, plaintext []byte) ([]byte, error) {
+	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return encryptFileWithNonce(key, ch, epoch, nonce, plaintext)
+}
+
+// encryptFileWithNonce seals plaintext under an explicit 12-byte nonce so a peer-stored
+// e2e file holder can reproduce the exact signed ciphertext without storing a second
+// copy of the file on disk. Callers must verify SHA-256 against the hub-signed offer
+// before transmitting so a modified local file is never sent under a reused nonce.
+func encryptFileWithNonce(key []byte, ch string, epoch int, nonce, plaintext []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -127,11 +153,12 @@ func encryptFile(key []byte, ch string, epoch int, plaintext []byte) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
+	if len(nonce) != gcm.NonceSize() {
+		return nil, fmt.Errorf("nonce must be %d bytes, got %d", gcm.NonceSize(), len(nonce))
 	}
-	return gcm.Seal(nonce, nonce, plaintext, aad(ch, epoch)), nil
+	dst := make([]byte, len(nonce), len(nonce)+len(plaintext)+gcm.Overhead())
+	copy(dst, nonce)
+	return gcm.Seal(dst, nonce, plaintext, aad(ch, epoch)), nil
 }
 
 func decryptFile(key []byte, ch string, epoch int, ciphertext []byte) ([]byte, error) {

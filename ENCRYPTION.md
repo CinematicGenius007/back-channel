@@ -13,13 +13,18 @@ the hub — can read it all.
 
 In an end-to-end (e2e) channel, the hub sees only ciphertext. Messages, file contents,
 and file names are sealed on the sending device and opened only on receiving devices
-that hold the channel's key. The hub relays bytes it cannot read, stores bytes it cannot
-read, and has no way to get the key: it is never sent to the hub, not even encrypted.
+that hold the channel's key. The hub relays wrapped keys between devices and can store
+an optional encrypted account backup. Neither path gives the hub the plaintext key.
 
 What the hub still learns, because a relay with server-side history inherently learns
 it: who is in the channel, who is online, roughly how large each message or file is
 (ciphertext is the plaintext size plus 28 bytes), and when everything happened. If that
 metadata matters to you, it is not hidden by this feature — see §7.
+
+For a reply, the hub also sees the `re` field, a plaintext message ID that links the
+reply to another message in the same channel. Clients take the quoted line from locally
+decrypted text. They send the ID and the encrypted reply body, and never send the
+quoted text.
 
 ## 2. Using it
 
@@ -47,7 +52,7 @@ channel just stays locked for you until someone is.
 
 ```
 /e2e status      what epoch, do I have the key, my device's fingerprint
-/e2e rotate      generate a new key and hand it to everyone online now (mod+)
+/e2e rotate      generate a new key and hand it to everyone online now (channel mod+; either person in a DM)
 /e2e reshare     re-send the *current* key to everyone online (no new epoch)
 /verify NAME     show a member's device fingerprint(s), for comparing out of band
 /verify NAME FP  mark that fingerprint as checked (on this device only)
@@ -64,6 +69,13 @@ a typo can't mark a key nobody holds. Marks are never sent to the hub or to othe
 `/e2e rotate` runs automatically after `/kick` or `/ban` in an e2e channel, from
 whichever device performed it — see §5.
 
+**Direct messages** are end-to-end encrypted by default; `/dm NAME e2e=off`, given when
+the DM is first created, makes a plain one. The device that creates the DM generates the
+key, and the other person's device asks for it as above, so both have to be online at the
+same time once for live exchange. Either person can rotate the key (§5). If every copy
+of the old key is lost, `/e2e rotate` starts a new key for future messages. The hub knows
+who has a DM with whom.
+
 One-shot `bch send` works too, but only from a device that has already opened the
 channel at least once in the interactive app (so it has a saved key). Otherwise it
 refuses outright rather than silently sending plaintext:
@@ -75,16 +87,31 @@ open it once in the bch TUI so it can receive the key, then try again
 ## 3. Trust model: device identities, not accounts
 
 Every **device**, not every account, has its own long-term key pair (X25519), generated
-the first time `bch` runs and kept in that device's `config.json` next to its session
-token — protected the same way, by file permissions on that machine, not by a
-passphrase. Logging in as the same person on a second computer does not carry the
+the first time `bch` runs and kept with the device's session token and channel keys in
+`secrets.bin`. That file is sealed with AES-256-GCM under a key held by the OS: the
+login keychain on macOS, DPAPI for the Windows user, the Secret Service on Linux. Where
+none is available, the key sits in `secrets.key` (mode 0600) next to it, and `bch secrets
+status` says so. There is no passphrase: anything running as you on that machine can ask
+the OS store for the key, the same as it could read the files. Logging in as the same person on a second computer does not carry the
 private key over; that computer generates its own identity and asks for the channel
 keys it needs, the same way any new member's device would.
+
+A saved channel key belongs to one channel, not to its name. The device files it under the
+name plus the channel's `uid` from the hub, so a channel deleted and created again under
+the same name (or a DM with someone who deleted their account and signed up again) starts
+with no key and asks for one. Keys saved by name only, by a version before this, are bound
+to the first channel of that name the device sees, once. If the name was already reused
+before that first sight, and the device has no local archive recording the old channel,
+the old key is bound to the new one: `/e2e rotate` from a device holding the right key
+replaces it.
 
 This means:
 - **Losing a device** means whatever channel keys were on it are gone with it, along
   with everything else on that machine (session token, clipboard state). Rotate the
   e2e channels it had access to (§5) if that matters.
+- **A copied data folder** (a backup, a synced `~/backchannel`) doesn't carry working
+  keys to another machine: the key that opens `secrets.bin` stays in the first machine's
+  OS store. The copy logs in again and asks for channel keys like a new device.
 - **A stolen laptop** that was logged in can still read the channels it had keys for,
   same as it could read your other sessions — the account being remote-logged-out
   (`/logout all`, or an admin ban) stops it from talking to the hub again, but does not
@@ -121,16 +148,52 @@ This means:
   enforce that both the requester and the person answering are *currently members* of
   the channel — someone kicked or never invited gets nothing, even if they still know
   the channel's name.
-- Key delivery only ever happens between two **currently connected** devices. There is
-  no offline mailbox for it on the hub — that's a deliberate choice: it means a
-  compromised hub disk can never contain even a wrapped copy of a channel key. The
-  practical effect is that a brand-new device has to wait for someone who already holds
-  the key to be online at the same time, which for a small, mostly-overlapping group of
-  people is rarely more than a few minutes.
+- Live key delivery requires two **currently connected** devices. The hub never stores
+  or replays `keyreq` or `keyshare`. A new device can wait for a peer or use an account
+  backup if it was enabled.
+
+### Optional account key backup
+
+Backup is off by default. On desktop, open Settings → Devices & keys → Encrypted key
+backup to check its status, turn it on, restore keys, or turn it off. Both Go TUIs
+support these commands from any channel.
+
+```
+/e2e backup on       create a backup and show the recovery code once
+/e2e backup restore  enter the recovery code at a hidden prompt on the new device
+/e2e backup status   check the hub's backup and whether this device can sync
+/e2e backup off      delete the hub's backup and turn off sync
+```
+
+Save the recovery code when it appears. Desktop has a Copy code button. On a new
+device, sign in to the same account and hub, then restore. Both clients can restore a
+backup made by either client with all other devices offline. Restoring requires the
+recovery code.
+
+The client generates 256 random bits plus a 24-bit checksum and displays them as 14
+groups of four Crockford base32 characters. It derives a 32-byte key with
+PBKDF2-HMAC-SHA256 and 600,000 iterations, then stores that derived key in the device's
+sealed `secrets.bin`. Enter the code only at the hidden prompt. The client never saves
+the code or sends it to the hub.
+
+The hub stores a versioned AES-256-GCM ciphertext blob. Its authentication binds it to
+the hub's pinned signing key, account ID and name, and backup revision. Each entry
+identifies a channel by name, UID and key epoch. Restoring fills missing entries and
+preserves existing local keys. Devices with a newer verified revision reject older
+revisions. A fresh device has no prior revision to compare, so a hub with an older
+valid copy can withhold newer keys. The hub still supplies the channel directory.
+
+An enabled device syncs when it learns a key or reconnects. It adds keys it holds for
+its current encrypted channels and carries forward the keys in the backup. If a sync
+fails, the next key change, reconnect, or status check retries it. Turning backup off
+keeps local channel keys. Other devices stop syncing when they discover the deletion.
+Backup covers channel keys. Message and file availability still depends on hub history,
+local archives, or online peers.
 
 ## 5. Rotation
 
-A channel key never expires on its own, but anyone mod+ can force a new one:
+A channel key never expires on its own. A channel mod or higher can force a new one, and
+in a DM either of the two people can:
 ```
 /e2e rotate
 ```
@@ -146,17 +209,27 @@ they can still read what they could already read. What rotation buys you is that
 stop being able to read *anything new*.
 
 **Kick or ban in an e2e channel rotates automatically**, from whichever device performed
-the action, if that device holds the current key:
+the action, if that device holds the current key. This includes a mod's kick or ban.
 ```
 — 🔒 #incident-room rotated to epoch 4 — sharing the new key with everyone online
 ```
 If the device that kicked someone didn't hold the key itself (e.g. a server admin
 moderating a channel they don't normally read), you'll see a nudge instead:
 ```
-— ⚠ #incident-room is end-to-end encrypted — its key should be rotated (/e2e rotate) by
-  a device that holds it
+— ⚠ #incident-room is end-to-end encrypted — its key should be rotated: a channel mod or
+  admin runs /e2e rotate
 ```
-Rotating manually from any device that does hold it closes the gap.
+
+**A device that was offline** during a rotation keeps its old keys, so what it could read
+stays readable. When it reconnects it asks for the current key and gets it once a device
+holding that key is online. It asks only for the current epoch: if the key was rotated two
+or more times while it was away, messages sent under the epochs in between stay locked on
+that device.
+
+**Two rotations at once** each get their own epoch from the hub, in the order the requests
+arrive. Each rotating device makes and shares the key for its own epoch, online devices end
+up holding both, and everyone sends under the later one. A device that was offline gets only
+the later key, as above.
 
 ## 6. Messages and files, precisely
 
@@ -167,7 +240,9 @@ Rotating manually from any device that does hold it closes the gap.
   limit, so very long messages in an e2e channel hit that ceiling slightly sooner than
   in a plain one.
 - **Files**: the same AES-256-GCM construction over the whole file in one seal, plus the
-  file name sealed the same way as a short text message. **The whole file is held in
+  file name sealed the same way as a short text message, with each `/` of the base64
+  replaced by `_` (the hub keeps only what follows the last `/` of an upload name;
+  standard base64 never contains `_`, so the receiver swaps it back). **The whole file is held in
   memory on both ends** while this happens — simpler and still fully correct (AES-GCM's
   safe limit for one seal is far beyond anything this tool's `max_file_mb` allows), at
   the cost of not streaming a huge encrypted upload byte-by-byte the way a plain-channel
@@ -183,17 +258,55 @@ Rotating manually from any device that does hold it closes the gap.
   hub confirm two files are identical — a small information leak in exchange for dedup
   that this version does not take.
 
+- **The local archive.** Each device archives what it shows (README.md, "Archive and
+  offline mode"). For an e2e channel it stores the decrypted text and file name, with the
+  epoch dropped from messages, re-encrypted with AES-256-GCM under the device's archive
+  key: 32 random bytes kept in `secrets.bin`, whose wrap key is in the OS secret store.
+  The associated data is the channel name and the record's offset in its file, so records
+  can't be moved between files or reordered unnoticed. A key rotation therefore never
+  makes archived messages unreadable, and the channel key is not needed to read the
+  archive. File records keep their epoch, because `/get` still downloads the hub's
+  ciphertext and has to know which key opens it.
+- **Messages waiting for a key** are not archived. The device records the oldest one
+  (`pending_enc` in `config.json`, a message id, not a secret) and asks the hub for
+  messages from there after a restart. The hub replays at most 400, so a held message
+  further back than that is not recovered. Each archive is bound to the channel's `uid`,
+  like the saved keys (§3).
+- **Combining with peer storage (`e2e=on store=peers`).** Peer storage keeps message
+  bodies and files off the hub's disk, but does not encrypt them in transit; `e2e=on`
+  does. When both are enabled, the hub signs the canonical header over
+  `SHA-256(ciphertext)`, `epoch` and any nonzero `re` for `msg`, and over `fid`, encrypted `name`,
+  ciphertext `size`, ciphertext `sha256`, and `epoch` for `fileoffer` (PROTOCOL.md §3c).
+  A returning device verifies the hub's signature before the channel key arrives, holds
+  the verified frames in memory, decrypts and displays them once `keyshare` arrives, and
+  keeps both decrypted plaintext (for local search and `/export`) and the signed wire
+  ciphertext (`wire_text` / `wire_name`) in its encrypted local archive so it can replay
+  them to other members later. For peer files in an e2e channel, what streams through the
+  hub's file port is always AES-256-GCM ciphertext (never plaintext): the holder keeps the
+  offer's 12-byte GCM nonce (in memory and, when archiving is on, in the channel's archive
+  `index.json`), re-seals the local copy with that nonce and channel key, verifies that
+  the ciphertext matches the signed `size` and `sha256` before sending a byte, and declines
+  with `filenack` if the key is absent or the local file changed.
+
 ## 7. What this does not protect against
 
 - **Metadata.** Who is in the channel, who is online, message/file sizes and timing are
   all visible to the hub regardless. If the existence of the conversation matters more
-  than its contents, e2e does not hide that.
+  than its contents, e2e does not hide that. A hub that uses a relay (PUBLIC-SERVER.md
+  §8) adds a second observer of timing and sizes. The relay sees only the transport's
+  TLS, so it learns nothing about channels or content, e2e or not.
 - **A compromised device.** If a device is compromised while it holds the key —
   malware, physical access, a person you gave access who turns out not to deserve it —
   everything sent while they had it is exposed to them, going forward until you rotate,
   and everything from before whenever they choose to look. This is the same limitation
   every end-to-end system has; there is no cryptography that protects data from a device
-  that is allowed to decrypt it.
+  that is allowed to decrypt it. The local archive widens this in time: a device keeps
+  the plaintext of every e2e message it has shown, under its archive key, for as long as
+  the channel's retention allows (forever by default). Anyone who can unlock that
+  device's secret store (its logged-in user, or malware running as them) can read that
+  history without any channel key, including messages from before a rotation that
+  removed them. Copying the archive files alone is not enough: they open only with the
+  archive key. Set `/archive keep=30d` or `keep=off` on a channel where that matters.
 - **Server admins.** They outrank every channel's own membership by design (ADMIN-GUIDE.md
   §3) — that applies to e2e channels too. An admin can join, appear as a valid peer, and
   send a `keyreq` that another member's device answers exactly as it would for anyone
@@ -204,12 +317,12 @@ Rotating manually from any device that does hold it closes the gap.
   runs `/verify` and compares fingerprints out of band. The feature makes this attack
   detectable; it does not make it impossible without that step, exactly like TLS
   certificate pinning in `PUBLIC-SERVER.md`.
-- **Deniability, forward secrecy of the wrap itself, multi-device key sync without
-  someone online.** All real limitations of this design, called out honestly rather
-  than glossed over. A system like Signal solves harder versions of some of these with
-  substantially more protocol machinery; this is deliberately the simpler thing that
-  covers the actual threat this project's owner cares about — the hub operator (or
-  whoever compromises the hub) not being able to read a specific room's contents.
+- **Stolen backup and recovery code.** Together they reveal every channel key in that
+  backup. Anyone with those keys and the corresponding ciphertext can decrypt messages
+  and files from those epochs, even after the backup is deleted.
+- **Deniability and forward secrecy of device key wrapping.** The live exchange uses
+  long-term device keys. A stolen device key can open saved wraps addressed to that
+  device.
 
 ## 8. Reference: frames and fields
 
@@ -218,3 +331,4 @@ public key (`pub`); a channel's `e2e` and `epoch` fields ride along on every `Ch
 `keyreq`/`keyshare` are the two new frame types, both un-persisted and relayed live only;
 `msg`/`file` frames in an e2e channel carry an `epoch` alongside their (now opaque)
 `text`/`name`, so a recipient knows which of its saved keys to try.
+Account key backup uses `cmd keybackup` (PROTOCOL.md §6.6).

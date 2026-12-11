@@ -8,6 +8,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -47,12 +49,44 @@ type hub struct {
 	totalBytes int64
 	uploading  map[int64]int // user id → concurrent uploads
 
+	// your data (account.go)
+	exports   map[string]*exportTicket // token → export waiting for its download
+	exporting map[int64]bool           // user id → an export is being built
+
+	// test hooks (nil outside tests), run without h.mu to open a race window
+	afterHash   func() // login: after the password check
+	beforeJoin  func() // handleConn: after authenticate, before the session is added
+	exportBuilt func() // cmdExport: after the zip is written
+
 	// live
 	sessions map[*session]struct{}
 	presence map[int64]map[int64]int // channel id → user id → subscribed sessions
 	rateHits map[string][]int64
 	removed  int       // messages expired since the last compaction
 	lastComp time.Time // last compaction
+
+	// relay (relay.go): nil when none is running; relayOff says why a configured one is not
+	relay    *hubRelay
+	relayOff string
+
+	// direct paths from elsewhere (portmap_hub.go); set before the hub accepts anything.
+	// pm is nil and ipv6Addrs is nil in test hubs, so tests never ask a real router.
+	pm        *portMapper
+	public    bool            // started with -public
+	ipv6Addrs func() []net.IP // global IPv6 addresses; nil unless the hub listens on IPv6
+
+	// peer storage (peers.go, peers_files.go): hub signing key + in-flight histreq/file coordination
+	signPriv         ed25519.PrivateKey
+	signPub          ed25519.PublicKey
+	peerReqs         map[peerReqKey]*peerHistReq
+	peerReqN         int64
+	peerWait         map[peerReqKey]Msg // newest rate-limited histreq per (session, channel)
+	peerFiles        map[string]*peerFileEntry
+	peerHolders      map[string]map[*session]struct{} // fid → online holder sessions (memory only)
+	peerPulls        map[string]*peerFilePull         // transfer token → in-flight pull
+	peerPullN        int64
+	peerStreamsUser  map[int64]int // user id → concurrent hub-piped peer file transfers
+	peerStreamsTotal int
 
 	// transport / limits
 	tlsCfg    *tls.Config
@@ -66,25 +100,37 @@ type hub struct {
 }
 
 type session struct {
-	h        *hub
-	conn     net.Conn
-	out      chan []byte
-	ip       string
-	user     *User // never nil; guests get a transient User{Role:"guest"}
-	guest    bool
-	v        int
-	device   string
-	sessHash string
-	subs     map[int64]bool
-	closed   bool // set under h.mu when the session is torn down
+	h         *hub
+	conn      net.Conn
+	out       chan []byte
+	ip        string
+	user      *User // never nil; guests get a transient User{Role:"guest"}
+	guest     bool
+	v         int
+	device    string
+	sessHash  string
+	subs      map[int64]bool
+	caps      []string         // capabilities the client listed in hello (v3); nil for v1/v2 clients
+	drop      sync.Once        // closes conn once when the client cannot keep up
+	typed     map[int64]int64  // channel id → when this session's last typing frame was relayed (unix ms)
+	prefsIn   partBuf          // a `prefs set` arriving in parts; touched only by this session's reader
+	peerFiles map[string]int64 // fid → channel id held by this session (memory only; guarded by h.mu)
+	closed    bool             // set under h.mu when the session is torn down
 }
 
 func newHub(dir string, keep, port int) *hub {
 	return &hub{dir: dir, keep: keep, tcpPort: port, started: time.Now(),
 		msgs: map[int64][]Msg{}, fileRefs: map[string]map[int64]int{}, used: map[int64]int64{},
 		hashes: map[string]string{}, uploading: map[int64]int{}, sessions: map[*session]struct{}{},
+		exports: map[string]*exportTicket{}, exporting: map[int64]bool{},
 		presence: map[int64]map[int64]int{}, rateHits: map[string][]int64{},
-		msgLim: newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
+		peerReqs:        map[peerReqKey]*peerHistReq{},
+		peerWait:        map[peerReqKey]Msg{},
+		peerFiles:       map[string]*peerFileEntry{},
+		peerHolders:     map[string]map[*session]struct{}{},
+		peerPulls:       map[string]*peerFilePull{},
+		peerStreamsUser: map[int64]int{},
+		msgLim:          newLimiter(5, 20), upLim: newLimiter(0.5, 5), connLim: newLimiter(0.33, 10),
 		loginLim: newLimiter(0.083, 5), inviteLim: newLimiter(0.003, 10)}
 }
 
@@ -98,6 +144,11 @@ func runHub(args []string) {
 	resetOwner := fs.Bool("reset-owner", false, "set and print a new password for the owner account, then exit")
 	token := fs.String("token", envOr("BCH_TOKEN", ""), "legacy shared token for guest access (turns guest_access on)")
 	guest := fs.String("guest", "", "guest access: on|off (v1 clients and -token users land in the default channel)")
+	publicAddr := fs.String("public-addr", "", "host[:port] people outside the LAN reach this hub at; put first in invite links")
+	relayFlag := fs.String("relay", "", "wss://HOST of your relay Worker, for people who cannot reach this hub directly (off: stop using it); needs TLS")
+	relaySecret := fs.String("relay-secret-file", "", "file holding this hub's relay secret (default: <dir>/relay.secret, written by bch relay init)")
+	portmap := fs.String("portmap", "", "ask the router to forward the chat and file ports: on|off (default: on with -public, else off); needs TLS")
+	storeFlag := fs.String("store", "", "storage policy for new channels: hub|peers (peers requires store=peers for all new channels)")
 	maxMsg := fs.Int("max-msg", 64, "max text message size, KB")
 	maxFile := fs.Int64("max-file", 2048, "max upload size, MB")
 	quota := fs.Int64("quota", 5120, "storage quota per user, MB (0 = unlimited)")
@@ -107,6 +158,7 @@ func runHub(args []string) {
 	fs.Parse(args)
 
 	os.MkdirAll(filepath.Join(*dir, "files"), 0o755)
+	os.RemoveAll(filepath.Join(*dir, "exports")) // export tickets live in memory; their files go with a restart
 	dummyHash = hashPassword("-")
 	h := newHub(*dir, *keep, *port)
 	first, ownerPass := h.loadOrInit()
@@ -148,6 +200,34 @@ func runHub(args []string) {
 			S.LegacyToken, S.GuestAccess = *token, true
 		case "guest":
 			S.GuestAccess = *guest == "on"
+		case "public-addr":
+			S.PublicAddr = strings.TrimSpace(*publicAddr)
+		case "relay":
+			if v := strings.TrimSpace(*relayFlag); v == "" || v == "off" {
+				S.RelayURL = ""
+			} else if base, err := relayBase(v); err != nil {
+				log.Fatal("-relay: ", err)
+			} else {
+				S.RelayURL = base
+			}
+		case "portmap":
+			if *portmap != "on" && *portmap != "off" {
+				log.Fatal("-portmap: on or off")
+			}
+			S.PortMap = *portmap
+		case "store":
+			if *storeFlag != storeHub && *storeFlag != storePeers {
+				log.Fatal("-store: hub or peers")
+			}
+			S.Store = *storeFlag
+		case "relay-secret-file":
+			S.RelaySecretFile = ""
+			if v := strings.TrimSpace(*relaySecret); v != "" {
+				if abs, err := filepath.Abs(v); err == nil {
+					v = abs
+				}
+				S.RelaySecretFile = v
+			}
 		}
 	})
 	if S.GuestAccess && S.LegacyToken == "" {
@@ -166,6 +246,7 @@ func runHub(args []string) {
 		h.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
 		h.fp = fp
 	}
+	h.public = *public
 	h.loadMessages()
 	h.indexFiles()
 	h.loadAudit()
@@ -175,17 +256,41 @@ func runHub(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// ":port" listens on IPv6 as well where the system has it. Only then are the
+	// machine's global IPv6 addresses worth telling anyone.
+	if a, ok := ln.Addr().(*net.TCPAddr); ok && a.IP.To4() == nil {
+		h.ipv6Addrs = globalIPv6
+	}
+	h.pm = newPortMapper(*port, portmapOpts{}, func(s string) { fmt.Println("port mapping: " + s) })
 	go h.serveHTTP(*port + 1)
 	go h.serveDiscovery(*port + 2)
 	go h.flusher()
 	go h.janitor()
 
+	if S.RelayURL != "" {
+		err := h.startRelay(S.RelayURL, S.RelaySecretFile, relayOptions{logf: func(s string) { fmt.Println("relay: " + s) }})
+		if err != nil {
+			h.mu.Lock()
+			h.relayOff = err.Error()
+			h.mu.Unlock()
+		} else {
+			select { // so the banner can say whether it worked
+			case <-h.relay.first:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+
 	h.banner(first, ownerPass, *public)
+	h.mu.Lock()
+	h.applyPortmap() // asks in the background; the result is printed when it arrives
+	h.mu.Unlock()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM) // service managers stop with SIGTERM
 	go func() {
 		<-sig
+		h.pm.stop() // remove the router mappings; bounded, and without h.mu
 		h.mu.Lock()
 		h.save()
 		if h.logf != nil {
@@ -224,6 +329,19 @@ func (h *hub) banner(first bool, ownerPass string, public bool) {
 		len(h.st.Users), len(h.st.Channels), nmsg, len(h.st.Files), humanSize(h.totalBytes))
 	if h.fp != "" {
 		fmt.Printf("  fingerprint: %s\n", h.fp)
+	}
+	if S.PublicAddr != "" {
+		fmt.Printf("  public address (first in invite links): %s\n", S.PublicAddr)
+	}
+	if line := h.relayLine(); line != "" {
+		fmt.Println("  " + line)
+	}
+	if h.portmapWanted() {
+		if h.tlsCfg == nil {
+			fmt.Println("  " + h.portmapLine())
+		} else {
+			fmt.Println("  port mapping: asking the router (the result is printed below)")
+		}
 	}
 	if first {
 		fmt.Printf("\n  ★ owner account created —  username: owner   password: %s\n", ownerPass)
@@ -266,8 +384,23 @@ func remoteIP(c net.Conn) string {
 	return host
 }
 
+// relayLine describes the relay for the banner and `cmd stats`; "" when none is set up.
+// Caller holds h.mu, or is still the only goroutine using the settings.
+func (h *hub) relayLine() string {
+	switch {
+	case h.relay != nil:
+		return "relay: " + h.relay.status()
+	case h.relayOff != "":
+		return "relay: NOT RUNNING — " + h.relayOff
+	}
+	return ""
+}
+
 // connAllow charges n connection tokens for an IP against the live conn_rate setting.
 func (h *hub) connAllow(ip string, n float64) bool {
+	if ip == relayIP {
+		return true // charged when the relay announced the connection (hubRelay.admit)
+	}
 	h.mu.Lock()
 	rate := h.lim().ConnRate
 	h.mu.Unlock()
@@ -288,9 +421,13 @@ func (s *session) push(m Msg) {
 	select {
 	case s.out <- b:
 	default:
-		s.conn.Close()
+		// Not here: closing a TLS connection writes to it, and h.mu is held.
+		s.drop.Do(func() { go s.conn.Close() })
 	}
 }
+
+// has reports whether the client listed capability c in its hello.
+func (s *session) has(c string) bool { return hasCap(s.caps, c) }
 
 func (s *session) writer() {
 	for b := range s.out {
@@ -403,9 +540,22 @@ func (h *hub) handleConn(conn net.Conn) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	go s.writer()
 
 	h.mu.Lock()
+	hook := h.beforeJoin
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	h.mu.Lock()
+	// The account can be deleted between authenticate and here; its sessions were
+	// closed then, and this one was not among them yet.
+	if !s.guest && h.st.Users[s.user.ID] != s.user {
+		h.mu.Unlock()
+		writeJSON(conn, Msg{T: "err", Code: codeAuth, Text: "account no longer exists"})
+		return
+	}
+	go s.writer()
 	h.sessions[s] = struct{}{}
 	label := appName + " hub " + version
 	if s.v < 2 {
@@ -413,15 +563,45 @@ func (h *hub) handleConn(conn net.Conn) {
 		// what it missed (it told us `since`), then answer in the v1 `ok` shape.
 		if def := h.defaultChan(); def != nil {
 			h.subscribe(s, def, hello.Since)
-			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label})
+			s.push(Msg{T: "ok", Name: s.user.Name, Users: h.onlineIn(def.ID), Text: label, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)})
 		}
 	} else {
-		s.push(Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession,
-			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label})
+		ok := Msg{T: "ok", V: protoVersion, User: s.user.Name, Role: s.user.Role, Session: rawSession, Bot: s.user.Bot,
+			Channels: h.channelsFor(s.user), Limits: h.limitsFor(s.user), Text: label, Caps: hubCaps,
+			TypingOff: h.st.Settings.NoTyping, ExtPolicy: extensionPolicy(h.st.Settings.ExtPolicy)}
+		if (s.has(capPeers) || s.has(capKeyBackup)) && len(h.signPub) > 0 {
+			ok.HubPub = encodeEdPub(h.signPub)
+		}
+		// Where else this hub can be reached, so a device that paired on the LAN still
+		// finds it from elsewhere. Only inside TLS, where the client can check the pin of
+		// whatever it later reaches there.
+		if h.tlsCfg != nil && s.has(capRelay) {
+			ok.Addrs = h.inviteAddrs()
+			if h.relay != nil {
+				ok.Relay = h.relay.url()
+				ok.Caps = append(append([]string(nil), hubCaps...), capRelay)
+			}
+		}
+		s.push(ok)
 	}
 	h.mu.Unlock()
 
-	for sc.Scan() {
+	// A relayed client that vanishes without closing is not noticed by the relay for a
+	// long time, and holds one of its stream slots. So a relayed session that has sent
+	// nothing for a long while is ended; a live client just connects again. The wait stays
+	// long because a live client may send nothing for hours: bch pings only when it has
+	// heard nothing (watchPeer), not while frames keep arriving.
+	var idle time.Duration
+	if rt, ok := conn.(*relayTLS); ok {
+		idle = rt.idle
+	}
+	for {
+		if idle > 0 {
+			conn.SetReadDeadline(time.Now().Add(idle))
+		}
+		if !sc.Scan() {
+			break
+		}
 		var m Msg
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			continue
@@ -447,15 +627,40 @@ func (h *hub) handleConn(conn net.Conn) {
 			h.handleKeyReq(s, m)
 		case "keyshare":
 			h.handleKeyShare(s, m)
+		case "histreq":
+			h.handleHistReq(s, m)
+		case "histdata":
+			h.handleHistData(s, m, len(sc.Bytes()))
+		case "fileoffer":
+			h.handleFileOffer(s, m)
+		case "filehave":
+			h.handleFileHave(s, m)
+		case "filenack":
+			h.handleFileNack(s, m)
+		case "typing":
+			h.handleTyping(s, m)
 		case "who":
 			h.mu.Lock()
 			if ch := h.chanFor(s, m.Ch); ch != nil {
-				s.push(Msg{T: "who", Ch: ch.Name, Users: h.onlineIn(ch.ID)})
+				s.push(h.whoFrame(ch))
 			} else {
 				s.push(errNoChan(m.RID, m.Ch))
 			}
 			h.mu.Unlock()
 		case "cmd":
+			if strings.EqualFold(strings.TrimSpace(m.Name), "prefs") {
+				h.handlePrefs(s, m) // may answer in several frames
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(m.Name), "export") {
+				go func(m Msg) { // building the zip takes a while; keep reading frames meanwhile
+					res := h.cmdExport(s, m)
+					h.mu.Lock()
+					s.push(res)
+					h.mu.Unlock()
+				}(m)
+				continue
+			}
 			s.push(h.handleCmd(s, m))
 		}
 	}
@@ -479,7 +684,7 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 	fail := func(code, text string) (*session, string, *Msg) {
 		return nil, "", &Msg{T: "err", Code: code, Text: text}
 	}
-	s := &session{h: h, conn: conn, out: make(chan []byte, 8192), ip: ip, v: hello.V, device: strings.TrimSpace(hello.Device), subs: map[int64]bool{}}
+	s := &session{h: h, conn: conn, out: make(chan []byte, 8192), ip: ip, v: hello.V, device: strings.TrimSpace(hello.Device), subs: map[int64]bool{}, caps: hello.Caps}
 	if s.device == "" {
 		s.device = strings.TrimSpace(hello.Name)
 	}
@@ -516,8 +721,8 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		if !validName(name, 2, 24, true) {
 			return fail(codeBadArg, "username: 2-24 chars, a-z 0-9 _ . -")
 		}
-		if len(a.Pass) < 8 {
-			return fail(codeBadArg, "password: at least 8 characters")
+		if p := passwordProblem(a.Pass, name); p != "" {
+			return fail(codeBadArg, p)
 		}
 		h.mu.Lock()
 		L := *h.lim()
@@ -526,7 +731,8 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many attempts — wait a minute")
 		}
-		h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
+		n := relayShare(ip, relayLoginShare)
+		h.loginLim.allowRate(key, n*L.LoginRate/60, n*L.LoginRate, 1)
 		h.mu.Unlock()
 		ph := hashPassword(a.Pass) // slow; outside the lock
 		h.mu.Lock()
@@ -558,11 +764,11 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		u := h.newUserHashed(name, ph, "user", 0)
 		if inv != nil {
 			u.CreatedBy = inv.CreatedBy
-			ch.Members[u.ID] = &Membership{Role: inv.Role, JoinedAt: now, InvitedBy: inv.CreatedBy}
+			ch.Members[u.ID] = &Membership{Role: inv.Role, JoinedAt: now, JoinedSeq: ch.Seq, InvitedBy: inv.CreatedBy}
 			h.consumeInvite(inv)
 			h.audit(u, "signup", u.Name, ch, "invite from "+h.nameOf(inv.CreatedBy))
 		} else if ch != nil {
-			ch.Members[u.ID] = &Membership{Role: "member", JoinedAt: now}
+			ch.Members[u.ID] = &Membership{Role: "member", JoinedAt: now, JoinedSeq: ch.Seq}
 			h.audit(u, "signup", u.Name, ch, "open registration")
 		}
 		s.user = u
@@ -573,8 +779,27 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		name := strings.ToLower(strings.TrimSpace(a.User))
 		h.mu.Lock()
 		L := *h.lim()
-		key := "login:" + name
-		if h.loginLim.exhausted(key) {
+		// Failed logins are charged per username and per address: the first stops
+		// guessing one account's password, the second stops one address from trying a
+		// few passwords against many names. An address gets four times a name's budget,
+		// so a household behind one NAT is not locked out by one person's typos.
+		// Relayed attempts count in a per-name bucket of their own. Anyone with the hub id
+		// can make them without an address to hold them to, so a shared bucket would let
+		// them lock a user out of direct login too. A name therefore gets at most
+		// 2 × login_rate guesses: login_rate direct and login_rate over the relay.
+		key, ipKey := "login:"+name, "loginip:"+ip
+		if ip == relayIP {
+			key = "relaylogin:" + name
+		}
+		// The token is taken before the password is checked and given back if it was
+		// right, so guesses made at the same time cannot all pass an unspent budget.
+		// Only failures cost anything.
+		n := 4 * relayShare(ip, relayLoginShare)
+		nameOK := h.loginLim.allowRate(key, L.LoginRate/60, max(L.LoginRate, 1), 1)
+		if !nameOK || !h.loginLim.allowRate(ipKey, n*L.LoginRate/60, max(n*L.LoginRate, 1), 1) {
+			if nameOK {
+				h.loginLim.refund(key, 1)
+			}
 			h.mu.Unlock()
 			return fail(codeRateLimit, "too many login attempts — wait a minute")
 		}
@@ -583,17 +808,49 @@ func (h *hub) authenticate(conn net.Conn, ip string, hello Msg) (*session, strin
 		if u != nil {
 			stored = u.Pass
 		}
-		h.mu.Unlock()
-		ok := checkPassword(stored, a.Pass) && u != nil // constant work for unknown names too
-		h.mu.Lock()
+		hook := h.afterHash
+		var ok bool
+		var upgraded string
+		for {
+			h.mu.Unlock()
+			ok = checkPassword(stored, a.Pass) && u != nil // constant work for unknown names too
+			// Rehash a password stored with fewer iterations than today's, while the
+			// plaintext is at hand. Slow, so before taking the lock.
+			upgraded = ""
+			if ok && hashIterOf(stored) < hashIter {
+				upgraded = hashPassword(a.Pass)
+			}
+			if hook != nil {
+				hook()
+			}
+			h.mu.Lock()
+			if !ok {
+				break
+			}
+			// The password was checked without the lock. It counts only for that account:
+			// not one deleted or re-created meanwhile. If the stored hash changed, check
+			// again against the new one: another login may have just upgraded it (same
+			// password), or the password was changed.
+			cur := h.userByName(name)
+			if cur == nil || cur.ID != u.ID {
+				ok = false
+				break
+			}
+			if cur.Pass == stored {
+				break
+			}
+			stored = cur.Pass
+		}
 		defer h.mu.Unlock()
 		if !ok {
-			h.loginLim.allowRate(key, L.LoginRate/60, L.LoginRate, 1)
 			h.audit(nil, "login_fail", name, nil, "from "+ip)
 			return fail(codeAuth, "bad username or password")
 		}
-		if u = h.userByName(name); u == nil {
-			return fail(codeAuth, "bad username or password")
+		h.loginLim.refund(key, 1)
+		h.loginLim.refund(ipKey, 1)
+		if upgraded != "" {
+			u.Pass = upgraded
+			h.markDirty()
 		}
 		if msg := h.userBlocked(u); msg != "" {
 			return fail(codeBanned, msg)
@@ -726,8 +983,9 @@ func (h *hub) consumeInvite(inv *Invite) {
 // ---- channels: info, subscribe, presence ------------------------------------
 
 func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
-	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members),
-		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch}
+	ci := ChanInfo{Name: ch.Name, Topic: ch.Topic, Readonly: ch.Readonly, Members: len(ch.Members), Bot: u.Bot,
+		Default: ch.Default, Last: h.lastID(ch.ID), Expire: ch.ExpireSec, E2E: ch.E2E, Epoch: ch.KeyEpoch,
+		Kind: ch.Kind, Store: storeMode(ch.Store), Seq: ch.Seq, UID: chanUID(ch)}
 	if m := ch.Members[u.ID]; m != nil {
 		ci.Role = m.Role
 		ci.Unread = h.unreadCount(ch.ID, m.LastRead)
@@ -735,6 +993,16 @@ func (h *hub) chanInfoFor(u *User, ch *Channel) ChanInfo {
 		ci.Role = "guest"
 	}
 	return ci
+}
+
+// chanUID identifies a channel beyond its name: ids are never reused, and the creation
+// time tells apart a hub whose state was started over.
+func chanUID(ch *Channel) string {
+	id := fmt.Sprintf("%d.%d", ch.ID, ch.CreatedAt)
+	for _, u := range ch.DMUsers {
+		id += fmt.Sprintf(":%d", u)
+	}
+	return id
 }
 
 // channelsFor lists the channels a user may see: their memberships, or everything for
@@ -770,9 +1038,36 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 			continue // past its self-destruct time, the sweep just hasn't run yet
 		}
 		m.Hist, m.CID = true, 0
-		s.push(m)
+		s.push(h.markBotSender(m))
 	}
-	s.push(Msg{T: "synced", Ch: ch.Name, Last: h.lastID(ch.ID)})
+	// Deletions made while the client was away: tombstones keep the original id, so the
+	// replay above never reaches those at or below `since`. Older clients would print a
+	// notice for this frame, so only v3 gets it.
+	if since > 0 && s.v >= 3 {
+		var gone []int64
+		for _, m := range ms {
+			if m.ID <= since && m.T == "deleted" {
+				gone = append(gone, m.ID)
+			}
+		}
+		if len(gone) > 0 {
+			s.push(Msg{T: "purged", Ch: ch.Name, IDs: gone, Hist: true})
+		}
+	}
+	syncMsg := Msg{T: "synced", Ch: ch.Name, Last: h.lastID(ch.ID)}
+	if ch.isPeers() {
+		if ids, _ := h.peerExpireChan(ch, nowMs()); len(ids) > 0 {
+			h.markDirty()
+		}
+		if s.has(capPeers) {
+			if delIDs, delSeqs := h.peerDeletedLists(ch); len(delIDs) > 0 {
+				s.push(Msg{T: "purged", Ch: ch.Name, IDs: delIDs, Seqs: delSeqs, Hist: true})
+			}
+			syncMsg.Seq = ch.Seq
+			syncMsg.After = h.peerMinAfter(s.user, ch)
+		}
+	}
+	s.push(syncMsg)
 	p := h.presence[ch.ID]
 	if p == nil {
 		p = map[int64]int{}
@@ -780,7 +1075,14 @@ func (h *hub) subscribe(s *session, ch *Channel, since int64) {
 	}
 	p[s.user.ID]++
 	if p[s.user.ID] == 1 {
-		h.toChan(ch.ID, Msg{T: "join", Ch: ch.Name, From: s.user.Name})
+		h.toChan(ch.ID, Msg{T: "join", Ch: ch.Name, From: s.user.Name, Bot: s.user.Bot})
+	}
+	if ch.isPeers() && s.has(capPeers) {
+		for other := range h.sessions {
+			if other != s && !other.closed && other.subs[ch.ID] && other.has(capPeers) {
+				other.push(Msg{T: "peerjoin", Ch: ch.Name})
+			}
+		}
 	}
 }
 
@@ -793,6 +1095,7 @@ func (h *hub) unsub(s *session, cid int64, quiet bool) {
 		return
 	}
 	delete(s.subs, cid)
+	h.onPeerSessionUnsub(s, cid)
 	p := h.presence[cid]
 	if p == nil {
 		return
@@ -816,10 +1119,28 @@ func (h *hub) unsubUser(uid, cid int64, why Msg, quiet bool) {
 	}
 }
 
-// post assigns id/ts, persists, and fans out a message or file announcement. Caller holds h.mu.
+// post assigns id/ts, persists (for hub-stored channels) or signs (for peer-stored
+// channels), and fans out a message or file announcement. Caller holds h.mu.
 func (h *hub) post(ch *Channel, m Msg) Msg {
 	h.nextID++
+	h.st.NextMsg = h.nextID
 	m.ID, m.TS, m.Ch, m.CID = h.nextID, nowMs(), ch.Name, ch.ID
+	bot := m.Bot
+	if ch.isPeers() {
+		ch.Seq++
+		out := m
+		out.CID = 0
+		out.Seq = ch.Seq
+		out.Bot = bot
+		if len(h.signPriv) > 0 {
+			out.Sig = signMsg(h.signPriv, chanUID(ch), out)
+		}
+		h.peerRecordMsg(ch, out)
+		h.save() // persist ch.Seq, NextMsg, and header metadata (never the body)
+		h.toChan(ch.ID, out)
+		return out
+	}
+	m.Bot = false
 	ms := append(h.msgs[ch.ID], m)
 	if len(ms) > h.keep+h.keep/4 {
 		ms = append([]Msg(nil), ms[len(ms)-h.keep:]...)
@@ -828,7 +1149,28 @@ func (h *hub) post(ch *Channel, m Msg) Msg {
 	h.appendLog(m)
 	out := m
 	out.CID = 0
+	out.Bot = bot
 	h.toChan(ch.ID, out)
+	return m
+}
+
+// markBotSender annotates a delivery copy using the current account flag.
+func (h *hub) markBotSender(m Msg) Msg {
+	if m.T == "msg" || isFileMsg(m.T) {
+		u := h.userByName(m.From)
+		m.Bot = u != nil && u.Bot
+	}
+	return m
+}
+
+func (h *hub) whoFrame(ch *Channel) Msg {
+	m := Msg{T: "who", Ch: ch.Name, Users: h.onlineIn(ch.ID)}
+	for uid := range h.presence[ch.ID] {
+		if u := h.st.Users[uid]; u != nil && u.Bot {
+			m.BotUsers = append(m.BotUsers, u.Name)
+		}
+	}
+	sort.Strings(m.BotUsers)
 	return m
 }
 
@@ -888,7 +1230,31 @@ func (h *hub) handleMsg(s *session, m Msg) {
 		h.noteRateHit(s.user, ch)
 		return
 	}
-	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch})
+	if m.Re != 0 && !h.hasReplyTarget(ch, m.Re) {
+		s.push(Msg{T: "err", Code: codeBadArg, RID: m.RID, Ch: ch.Name, Text: "no such reply target in this channel"})
+		return
+	}
+	h.post(ch, Msg{T: "msg", From: s.user.Name, Text: m.Text, Epoch: m.Epoch, Bot: s.user.Bot, Re: m.Re})
+}
+
+// hasReplyTarget checks the destination channel only. Caller holds h.mu.
+func (h *hub) hasReplyTarget(ch *Channel, id int64) bool {
+	if id < 0 {
+		return false
+	}
+	cut := int64(0)
+	if ch.ExpireSec > 0 {
+		cut = nowMs() - ch.ExpireSec*1000
+	}
+	if ms := h.msgs[ch.ID]; len(ms) > 0 {
+		i := sort.Search(len(ms), func(i int) bool { return ms[i].ID >= id })
+		if i < len(ms) && ms[i].ID == id {
+			return ms[i].T == "msg" && ms[i].TS >= cut
+		}
+	}
+	pm := ch.PeerMeta
+	i := sort.Search(len(pm), func(i int) bool { return pm[i].ID >= id })
+	return i < len(pm) && pm[i].ID == id && pm[i].FID == "" && pm[i].TS >= cut && pm[i].Seq > ch.PeerDelBase
 }
 
 // handleKeyReq relays "I don't have this channel's key" to every other device currently
@@ -1068,6 +1434,12 @@ func (h *hub) indexFiles() {
 		h.used[meta.Owner] += meta.Size
 		h.totalBytes += meta.Size
 	}
+	for id, u := range h.st.Users { // a stored profile counts toward the account's quota
+		h.used[id] += int64(len(u.Prefs))
+		if u.KeyBackup != nil {
+			h.used[id] += int64(len(u.KeyBackup.Blob))
+		}
+	}
 	for cid, ms := range h.msgs {
 		for _, m := range ms {
 			if m.T == "file" && m.FID != "" {
@@ -1075,4 +1447,5 @@ func (h *hub) indexFiles() {
 			}
 		}
 	}
+	h.indexPeerFiles()
 }

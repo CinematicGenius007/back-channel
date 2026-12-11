@@ -1,0 +1,11 @@
+{
+  "id": "tailscale",
+  "name": "Tailscale",
+  "version": "1.0.0",
+  "command": {
+    "darwin": ["python3", "tailscale_routes.py"],
+    "linux": ["python3", "tailscale_routes.py"],
+    "windows": ["python", "tailscale_routes.py"]
+  },
+  "capabilities": ["transport", "commands"]
+}

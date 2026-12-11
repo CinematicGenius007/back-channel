@@ -98,7 +98,7 @@ func normFP(s string) string {
 type errFingerprint struct{ want, got string }
 
 func (e *errFingerprint) Error() string {
-	return fmt.Sprintf("HUB CERTIFICATE CHANGED — possible man-in-the-middle.\n  pinned: %s\n  got:    %s\n  If the hub was legitimately reinstalled, reconnect with -fingerprint %q", e.want, e.got, e.got)
+	return fmt.Sprintf("HUB CERTIFICATE CHANGED — possible man-in-the-middle.\n  pinned: %s\n  got:    %s\n  Only if the hub's owner confirms this new fingerprint, reconnect with -fingerprint %q\n  (that signs this device out; log in again)", e.want, e.got, e.got)
 }
 
 // clientTLSConfig verifies the hub by fingerprint only. If *pin is empty, the

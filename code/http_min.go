@@ -18,7 +18,7 @@ type httpReq struct {
 	method, path string
 	query        map[string]string
 	header       map[string]string // lower-case keys
-	body         io.Reader         // exactly Content-Length bytes
+	body         io.Reader         // exactly Content-Length bytes; fewer is an error
 	length       int64
 }
 
@@ -93,8 +93,31 @@ func readRequest(r *bufio.Reader) (*httpReq, error) {
 	if te := q.header["transfer-encoding"]; te != "" && !strings.EqualFold(te, "identity") {
 		return nil, fmt.Errorf("unsupported transfer-encoding")
 	}
-	q.body = io.LimitReader(r, q.length)
+	q.body = &exactReader{r: r, n: q.length}
 	return q, nil
+}
+
+// exactReader yields exactly n bytes of r. A stream that ends sooner is an error, not an
+// end of file: a relayed stream closed between two messages, or a TLS close_notify, reads
+// as a clean EOF and would otherwise pass a cut-off body for a whole one.
+type exactReader struct {
+	r io.Reader
+	n int64 // bytes still owed
+}
+
+func (e *exactReader) Read(p []byte) (int, error) {
+	if e.n <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > e.n {
+		p = p[:e.n]
+	}
+	n, err := e.r.Read(p)
+	e.n -= int64(n)
+	if err == io.EOF && e.n > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func splitQuery(target string) (string, map[string]string) {
@@ -177,14 +200,17 @@ func statusText(c int) string {
 		return "Payload Too Large"
 	case 429:
 		return "Too Many Requests"
+	case 503:
+		return "Service Unavailable"
 	}
 	return "Internal Server Error"
 }
 
 // ---- client side ------------------------------------------------------------
 
-// httpDo sends one request and returns status, headers, and a body reader
-// limited to Content-Length. Caller must Close() the returned conn.
+// httpDo sends one request and returns status, headers, and a body reader for exactly
+// Content-Length bytes: a reply without one is refused, and reading a cut-off body
+// fails with io.ErrUnexpectedEOF. Caller must Close() the returned conn.
 type dialFunc func(addr string) (net.Conn, error)
 
 func httpDo(dial dialFunc, addr, method, target string, headers map[string]string, body io.Reader, length int64) (int, map[string]string, io.Reader, net.Conn, error) {
@@ -232,8 +258,11 @@ func httpDo(dial dialFunc, addr, method, target string, headers map[string]strin
 			conn.Close()
 			return 0, nil, nil, nil, err
 		}
-		if _, err := io.Copy(conn, body); err != nil {
+		if _, err := io.CopyN(conn, body, length); err != nil {
 			conn.Close()
+			if err == io.EOF {
+				err = fmt.Errorf("the file got shorter while it was being sent")
+			}
 			return 0, nil, nil, nil, err
 		}
 		if status, err = readStatus(); err != nil {
@@ -246,17 +275,11 @@ func httpDo(dial dialFunc, addr, method, target string, headers map[string]strin
 		conn.Close()
 		return 0, nil, nil, nil, err
 	}
-	n := int64(0)
-	if raw, ok := hdr["content-length"]; ok {
-		n, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || n < 0 {
-			conn.Close()
-			return 0, nil, nil, nil, fmt.Errorf("invalid content-length")
-		}
+	n, err := strconv.ParseInt(hdr["content-length"], 10, 64) // every hub reply has one
+	if err != nil || n < 0 {
+		conn.Close()
+		return 0, nil, nil, nil, fmt.Errorf("missing or invalid content-length")
 	}
-	var rd io.Reader = br
-	if hdr["content-length"] != "" {
-		rd = io.LimitReader(br, n)
-	}
+	rd := &exactReader{r: br, n: n}
 	return status, hdr, rd, conn, nil
 }

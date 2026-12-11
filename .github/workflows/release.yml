@@ -1,0 +1,96 @@
+name: release
+
+# Push a tag like v2.1.0 to build and publish a release:
+#   git tag -a v2.1.0 -m "bch 2.1.0" && git push origin v2.1.0
+#
+# Needs two repository secrets, each a fine-grained token with Contents: read and write
+# on one repository only:
+#   HOMEBREW_TAP_TOKEN   CinematicGenius007/homebrew-tap
+#   SCOOP_BUCKET_TOKEN   CinematicGenius007/scoop-bucket
+# The release itself uses the workflow's own GITHUB_TOKEN.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        os: [macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client/bch-desktop/package.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: build desktop archive
+        shell: bash
+        run: bash client/bch-desktop/scripts/package.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: client/target/desktop-release/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: code/go.mod
+      - name: test
+        working-directory: code
+        run: |
+          go test ./...
+          go vet ./...
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: client/target/desktop-release
+          merge-multiple: true
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: v2.20.2
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+      - name: publish desktop manifests
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          update_manifest() {
+            local endpoint=$1 file=$2 sha
+            local args=(-f "message=backchannel $GITHUB_REF_NAME")
+            if sha=$(gh api "$endpoint" --jq .sha); then
+              args+=(-f "sha=$sha")
+            fi
+            gh api --method PUT "$endpoint" "${args[@]}" -f "content=$(base64 -w0 "$file")" --silent
+          }
+          GH_TOKEN="$HOMEBREW_TAP_TOKEN" update_manifest \
+            repos/CinematicGenius007/homebrew-tap/contents/Casks/backchannel.rb dist/backchannel.rb
+          GH_TOKEN="$SCOOP_BUCKET_TOKEN" update_manifest \
+            repos/CinematicGenius007/scoop-bucket/contents/backchannel.json dist/backchannel.json

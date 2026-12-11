@@ -17,6 +17,20 @@ func (a *app) render() {
 	cv := newCanvas(a.w, a.h, a.stBase())
 	if a.w < 24 || a.h < 8 {
 		cv.text(0, 0, a.w, "window too small", a.stMuted())
+	} else if a.recoveryCode != "" {
+		cv.text(1, 1, a.w-2, "Save your recovery code", a.stBase())
+		code := a.recoveryCode
+		width := (a.w - 1) / 5 * 5
+		for y := 3; len(code) > 0; y++ {
+			n := min(width, len(code))
+			cv.text(1, y, n, strings.TrimSuffix(code[:n], "-"), a.stBase())
+			code = code[n:]
+		}
+		cv.text(1, a.h-1, a.w-2, "Enter or Esc to close", a.stMuted())
+	} else if a.c != nil && a.c.pending != nil && a.c.pending.recovery {
+		cv.text(1, 1, a.w-2, "Enter your recovery code", a.stBase())
+		cv.text(1, 3, a.w-2, "Input is hidden", a.stMuted())
+		cv.text(1, a.h-1, a.w-2, "Enter to restore · Esc to cancel", a.stMuted())
 	} else {
 		switch a.mode {
 		case scrSetup:
@@ -88,7 +102,7 @@ func (a *app) drawTitle(cv *canvas, crumb string) {
 	cv.fill(0, 0, a.w, 1, a.stBase())
 	x := 1
 	if a.mode == scrMain && a.sideWidth() == 0 && a.c != nil && a.c.active != nil {
-		x += a.button(cv, x, 0, "≡ #"+a.c.active.name, style{fg: a.th.ink, bg: a.th.bg, bold: true}, func() { a.ov = ovChannels; a.psel = a.activeIndex() })
+		x += a.button(cv, x, 0, "≡ "+a.c.active.label(), style{fg: a.th.ink, bg: a.th.bg, bold: true}, func() { a.ov = ovChannels; a.psel = a.activeIndex() })
 	} else {
 		x += cv.text(x, 0, a.w, "BACKCHANNEL", style{fg: a.th.ink, bg: a.th.bg, bold: true})
 		x += cv.text(x, 0, a.w, " / BCH", a.stMuted())
@@ -154,9 +168,7 @@ func (a *app) mainKeybar() []kbItem {
 		{"? Help", "?", "F1", func() { a.ov, a.help = ovHelp, 0 }},
 		{"↵ Send", "↵", "", func() {
 			if a.c != nil && !a.in.empty() {
-				line := a.in.String()
-				a.in.set("")
-				a.submit(line)
+				a.submitEditor()
 			}
 		}},
 	}
@@ -209,15 +221,15 @@ func (a *app) drawMain(cv *canvas) [2]int {
 		stl = style{rev: true}
 	}
 	cv.fill(0, statusY, a.w, 1, stl)
-	hint := "PgUp/PgDn scroll · F1 help"
-	if a.mouse && a.w >= 100 {
-		hint = "Shift+drag selects text · " + hint
+	st, fg := a.status, a.th.copy
+	if c.online.Load() && strings.HasPrefix(st, "connected") {
+		st, fg = a.shortStatus(), a.th.muted
 	}
-	hw := 0
-	if a.w >= 70 {
-		hw = cv.textR(a.w-1, statusY, a.w/2, hint, style{fg: a.th.muted, bg: stl.bg, rev: stl.rev})
+	if a.typing != "" {
+		st += " · " + a.typing
+		fg = a.th.copy
 	}
-	cv.text(1, statusY, a.w-hw-3, clip(a.status, a.w-hw-3), style{fg: a.th.copy, bg: stl.bg, rev: stl.rev})
+	cv.text(1, statusY, a.w-2, clip(st, a.w-2), style{fg: fg, bg: stl.bg, rev: stl.rev})
 
 	var cur [2]int
 	if a.findOn {
@@ -230,6 +242,32 @@ func (a *app) drawMain(cv *canvas) [2]int {
 		a.drawSuggestions(cv, inputY)
 	}
 	return cur
+}
+
+// shortStatus is the status line while connected. The title row already shows the
+// account and hub, the message pane the channel and topic, and the info panel the
+// role, so this keeps only what is shown nowhere else.
+func (a *app) shortStatus() string {
+	c := a.c
+	s := "connected"
+	if p := c.pathName(); p != "" {
+		s += " · " + p
+	}
+	if ch := c.active; ch != nil && !c.legacy {
+		if a.infoWidth() == 0 && ch.role != "" && ch.kind != kindDM {
+			s += " · " + ch.role
+		}
+		if ch.isPeers() {
+			s += " · peers"
+		}
+		if ch.expire > 0 {
+			s += " · 🔥 " + fmtExpire(ch.expire)
+		}
+	}
+	if c.clipOn.Load() {
+		s += " · 📋 sync"
+	}
+	return s
 }
 
 func (a *app) activeIndex() int {
@@ -272,12 +310,15 @@ func (a *app) drawSidebar(cv *canvas, x, y, w, h int) {
 			}
 			right -= cv.textR(right, row, 5, " "+n+" ", a.stBadge()) + 1
 		}
+		if ch.isPeers() {
+			right -= cv.textR(right, row, 6, "peers", style{fg: a.th.muted, bg: st.bg, rev: st.rev}) + 1
+		}
 		if ch.e2e {
 			right -= cv.textR(right, row, 4, "e2e", style{fg: a.th.muted, bg: st.bg, rev: st.rev}) + 1
 		}
-		label := "#" + ch.name
+		label := ch.label()
 		if i < 9 {
-			label = strconv.Itoa(i+1) + " #" + ch.name
+			label = strconv.Itoa(i+1) + " " + ch.label()
 		}
 		cv.text(x+2, row, right-x-2, clip(label, right-x-2), st)
 		a.onHit(x, row, w, 1, func() { c.switchTo(ch) })
@@ -323,7 +364,7 @@ func (a *app) drawInfo(cv *canvas, x, y, w, h int) {
 			if c.isMe(n) {
 				st = style{fg: a.th.ink, bg: a.th.bg, bold: true}
 			}
-			cv.text(x+3, row, w-4, clip(n, w-4), st)
+			cv.text(x+3, row, w-4, clip(botName(n, containsFold(ch.botUsers, n)), w-4), st)
 			row++
 		}
 		row++
@@ -339,6 +380,7 @@ func (a *app) drawInfo(cv *canvas, x, y, w, h int) {
 		} else {
 			kv("e2e", "off")
 		}
+		kv("storage", storeMode(ch.store))
 		if ch.expire > 0 {
 			kv("expires", fmtExpire(ch.expire))
 		}
@@ -371,7 +413,7 @@ func (a *app) msgRows(w int) (rows [][]run, lineOf []int) {
 		return nil, nil
 	}
 	for i, l := range ch.lines {
-		for _, r := range wrapRuns(ansiRuns(l.text, a.stBase(), a.pal), w, 6) {
+		for _, r := range wrapRuns(ansiRuns(ch.renderLine(l), a.stBase(), a.pal), w, 6) {
 			rows = append(rows, r)
 			lineOf = append(lineOf, i)
 		}
@@ -390,11 +432,14 @@ func (a *app) drawMessages(cv *canvas, x, y, w, h int) {
 	c := a.c
 	ch := c.active
 	if ch != nil && ch.name != "…" {
-		cv.text(x, y, w, "#"+ch.name, style{fg: a.th.ink, bg: a.th.bg, bold: true})
-		nx := x + strWidth(ch.name) + 1
+		cv.text(x, y, w, ch.label(), style{fg: a.th.ink, bg: a.th.bg, bold: true})
+		nx := x + strWidth(ch.label())
 		var flags []string
 		if ch.e2e {
 			flags = append(flags, "e2e")
+		}
+		if ch.isPeers() {
+			flags = append(flags, "peers")
 		}
 		if ch.expire > 0 {
 			flags = append(flags, "expires "+fmtExpire(ch.expire))
@@ -491,7 +536,7 @@ func (a *app) drawInput(cv *canvas, y int) [2]int {
 	if len(text) == 0 && !a.hidden && a.c != nil {
 		ph := "message"
 		if ch := a.c.active; ch != nil && ch.name != "…" {
-			ph += " #" + ch.name
+			ph += " " + ch.label()
 		}
 		ph += " — / for commands, drag a file in to send it"
 		cv.text(x, y, avail, clip(ph, avail), a.stMuted())
@@ -516,7 +561,7 @@ func (a *app) drawInput(cv *canvas, y int) [2]int {
 // suggestions shows matching commands while the input is "/word" with no space yet.
 func (a *app) suggestions() []cmdInfo {
 	s := a.in.String()
-	if a.hidden || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \n") {
+	if a.hidden || a.hasLiteralDraft() || !strings.HasPrefix(s, "/") || strings.ContainsAny(s, " \n") {
 		return nil
 	}
 	m := matchCommands(s[1:])
@@ -595,6 +640,31 @@ func (a *app) handle(ev event) {
 		return
 	}
 	a.dirty = true
+	if a.recoveryCode != "" {
+		if ev.kind == evKey && (ev.key == keyEnter || ev.key == keyEsc) {
+			a.recoveryCode = ""
+			a.prev = nil
+		}
+		return
+	}
+	if a.c != nil && a.c.pending != nil && a.c.pending.recovery {
+		switch {
+		case ev.kind == evPaste:
+			a.recoveryInput.insert(ev.text)
+		case ev.kind == evKey && ev.key == keyEnter:
+			answer := a.recoveryInput.String()
+			clear(a.recoveryInput.buf)
+			a.recoveryInput.set("")
+			a.c.feedPrompt(answer)
+		case ev.kind == evKey && (ev.key == keyEsc || ev.ctrl && ev.r == 'c'):
+			clear(a.recoveryInput.buf)
+			a.recoveryInput.set("")
+			a.c.feedPrompt("")
+		case ev.kind == evKey:
+			a.recoveryInput.key(ev)
+		}
+		return
+	}
 	if ev.kind == evMouse {
 		if a.mouse {
 			a.handleMouse(ev)
@@ -689,9 +759,11 @@ func (a *app) mainKey(ev event) {
 	c := a.c
 	if ev.kind == evPaste {
 		a.in.insert(strings.ReplaceAll(ev.text, "\r\n", "\n"))
+		a.typedKey()
 		return
 	}
 	sug := a.suggestions()
+	literal := a.hasLiteralDraft()
 	before := a.in.String()
 	if ev.key != keyTab {
 		a.comp = nil
@@ -699,14 +771,13 @@ func (a *app) mainKey(ev event) {
 	switch {
 	case ev.key == keyEnter && ev.alt:
 		a.in.insert("\n")
+		a.typedKey()
 	case ev.key == keyEnter:
 		if len(sug) > 0 && a.sugSel < len(sug) {
 			a.pickSuggestion(sug[a.sugSel], true)
 			return
 		}
-		line := a.in.String()
-		a.in.set("")
-		a.submit(line)
+		a.submitEditor()
 	case ev.key == keyTab:
 		if len(sug) > 0 {
 			a.pickSuggestion(sug[a.sugSel], false)
@@ -752,6 +823,9 @@ func (a *app) mainKey(ev event) {
 		a.scroll, a.unseen = 0, 0
 	case ev.key == keyEsc:
 		switch {
+		case literal:
+			delete(a.literalDrafts, c.active.name)
+			a.in.set("")
 		case len(sug) > 0:
 			a.in.set("")
 		case a.scroll > 0:
@@ -773,9 +847,20 @@ func (a *app) mainKey(ev event) {
 		a.openFind("")
 	default:
 		a.in.key(ev)
+		if a.in.String() != before {
+			a.typedKey()
+		}
 	}
 	if a.in.String() != before {
 		a.sugSel = 0
+	}
+}
+
+// typedKey tells the client that a keystroke or paste changed the input line. This is
+// the only place a typing frame can start from; nothing on a timer sends one.
+func (a *app) typedKey() {
+	if !a.hidden {
+		a.c.typed(a.in.String())
 	}
 }
 
@@ -789,7 +874,7 @@ func (a *app) pickerEntries() []paletteItem {
 			continue
 		}
 		ch := ch
-		label := "#" + ch.name
+		label := ch.label()
 		hint := ""
 		if ch.unread > 0 {
 			hint = fmt.Sprintf("%d unread", ch.unread)
@@ -797,8 +882,11 @@ func (a *app) pickerEntries() []paletteItem {
 		if ch.e2e {
 			hint = strings.TrimSpace(hint + " e2e")
 		}
+		if ch.isPeers() {
+			hint = strings.TrimSpace(hint + " peers")
+		}
 		if i < 9 {
-			label = fmt.Sprintf("%d  #%s", i+1, ch.name)
+			label = fmt.Sprintf("%d  %s", i+1, ch.label())
 		}
 		items = append(items, paletteItem{label: label, hint: hint, run: func() { c.switchTo(ch) }})
 	}
@@ -862,7 +950,11 @@ func (a *app) paletteItems() []paletteItem {
 			continue
 		}
 		ch := ch
-		items = append(items, paletteItem{label: "Go to #" + ch.name, hint: "channel", run: func() { c.switchTo(ch) }})
+		hint := "channel"
+		if ch.kind == kindDM {
+			hint = "direct messages"
+		}
+		items = append(items, paletteItem{label: "Go to " + ch.label(), hint: hint, run: func() { c.switchTo(ch) }})
 	}
 	items = append(items,
 		paletteItem{label: "Manage channels, people, invites, devices", hint: "F2", run: func() { a.openManage(0) }},

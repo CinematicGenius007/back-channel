@@ -20,10 +20,12 @@ import (
 // macOS Terminal/iTerm, Windows Terminal, and Linux without any raw-mode dependency.
 // The one concession is turning echo off for password prompts (term_*.go).
 type tui struct {
+	draft  string
 	mu     sync.Mutex
 	rows   int
 	cols   int
 	status string
+	typing string
 	bar    string
 	prompt string
 	out    *os.File
@@ -132,8 +134,25 @@ func (t *tui) setStatus(s string) {
 	t.drawStatus()
 }
 
+func (t *tui) applyLook(string, bool) {} // the classic TUI has no themes and no mouse input
+
+// setTyping shows a typing indicator after the status text. The classic TUI cannot see
+// keystrokes before Enter, so it never sends one; it only shows what others send.
+func (t *tui) setTyping(s string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s == t.typing {
+		return
+	}
+	t.typing = s
+	t.drawStatus()
+}
+
 func (t *tui) drawStatus() {
 	s := " " + t.status
+	if t.typing != "" {
+		s += " · " + t.typing
+	}
 	if visLen(s) > t.cols {
 		s = truncVis(s, t.cols)
 	}
@@ -169,6 +188,11 @@ func (t *tui) resetInput() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	fmt.Fprintf(t.out, "\x1b[%d;1H\x1b[2K\x1b[%d;1H\x1b[2K%s", t.rows, t.rows-1, t.prompt)
+}
+
+func (t *tui) insertDraft(text string) {
+	t.draft = text
+	t.setPrompt("> " + text)
 }
 
 func (t *tui) bell() { fmt.Fprint(t.out, "\a") }
