@@ -83,8 +83,9 @@ other sessions unless `keep`. `bch://join?c=&fp=&a=` links from `/invite` (`res.
 `public_addr` setting / `-public-addr` flag, `bch join LINK`, links accepted by setup and
 `/join`, addresses raced 250 ms apart. `version` is a var set by ldflags. GoReleaser +
 release workflow + `docs/prompts/`. Not yet done: running DPAPI/`secret-tool` on their
-platforms. **Publishing (tap/bucket repos, tokens, first tag, clean-machine installs) is
-deliberately the last phase, 5.7**: don't tag or publish before the other phases land. PLAN.md §3.2, §4.2 and §15 record what differs from the plan.
+platforms. **Phase 5.7 published `v2.1.0`** (2026-12-12) to the `homebrew-tap` and `scoop-bucket`
+repos; clean-machine installs are still unchecked. Tagging or publishing needs the owner's
+go-ahead each time. PLAN.md §3.2, §4.2 and §15 record what differs from the plan.
 
 **Phase 5.2 (2026-12-04): archive, DMs, typing, your data (Go), built.** Protocol v3 with
 `hello`/`ok` caps (`dm`, `typing`, `prefs`, `me`). DMs are channels of `kind` `dm`,

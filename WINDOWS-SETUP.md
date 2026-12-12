@@ -6,8 +6,8 @@ One-time setup to connect a Windows PC to a `bch` hub (for example the one runni
 
 ## 1. Install
 
-**With Scoop**, once the first release is published (not yet; see ROADMAP.md). No
-administrator rights; updates with `scoop update bch`:
+**With Scoop**, from the 2.1.0 release. No administrator rights; updates with
+`scoop update bch`:
 ```powershell
 scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket
 scoop install bch

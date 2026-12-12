@@ -222,8 +222,7 @@ Override with `BCH_DIR` or `-dir`.
 
 ## Install
 
-Nothing is published yet: releases through Homebrew and Scoop are the last phase of
-[PLAN.md](PLAN.md). Until then, build from source (next section). Once released:
+Version 2.1.0 is published. Install the terminal client and hub with:
 
 ```sh
 # macOS
@@ -232,7 +231,18 @@ brew install CinematicGenius007/tap/bch
 scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket
 scoop install bch
 ```
-Or download an archive from the GitHub releases page and check it against
+The desktop app (macOS and Windows) installs the same way:
+
+```sh
+# macOS
+brew install --cask CinematicGenius007/tap/backchannel
+# Windows (after the bucket is added)
+scoop install backchannel
+```
+These installs have not yet been checked on a clean machine (PLAN.md §15, Phase 5.7). To
+build from source instead, see the next section.
+
+You can also download an archive from the GitHub releases page and check it against
 `checksums.txt`. The builds are not signed. The Homebrew cask removes the quarantine
 attribute from `bch` so macOS runs it; on Windows, Scoop downloads don't usually trigger
 SmartScreen. [docs/prompts/install-macos.md](docs/prompts/install-macos.md) and

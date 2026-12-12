@@ -90,10 +90,10 @@ const roadmap = [
   ['SHIPPED', 'Terminal packs', 'Install themes, aliases, snippets, and device presets from a local directory or pin them to a Git commit.'],
   ['SHIPPED', 'Peer storage and key backup', 'Channels and new DMs where the hub relays messages and files and stores neither. Devices catch up from each other. Optional encrypted key backup works across terminal and desktop.'],
   ['SHIPPED', 'Replies', '/reply #ID TEXT in either terminal interface or Reply on desktop shows the first line of the referenced message, including signed peer replies.'],
+  ['SHIPPED', 'Releases', 'Version 2.1.0: terminal archives for six targets and desktop ZIPs for macOS and Windows, installable with Homebrew and Scoop. Not yet checked on clean machines.'],
   ['SHIPPED', 'Desktop app', 'A Rust and Tauri app for macOS and Windows beside the terminal client, with data packs and local process extensions.'],
   ['SHIPPED', 'Connect from anywhere', 'Automatic port mapping, IPv6, and a relay on the owner\'s own free Cloudflare account that sees only ciphertext. Not yet verified on real networks.'],
-  ['NEXT', 'Verify on real machines and networks', 'The desktop screens, router port mapping, and the Windows and Linux secret stores still need runs by hand.'],
-  ['PLANNED', 'Releases through Homebrew and Scoop', 'Nothing is published yet. Until then, build from source.'],
+  ['NEXT', 'Verify on real machines and networks', 'Installs on clean machines, the desktop screens, router port mapping, and the Windows and Linux secret stores still need runs by hand.'],
   ['CONSIDERED', 'Android', 'Deferred. Tauri 2 can build an APK on a free runner.'],
   ['NOT PLANNED', 'Edits, iOS, Go dependencies, retroactive e2e', 'No message edits. iOS needs a paid Apple account. The hub stays standard library only, and e2e is chosen when a channel is created.'],
 ];
@@ -118,7 +118,7 @@ const keeps = [
 const faq = [
   ['Who is this for?', 'Your own machines first, such as a Mac and a work PC, and then a small group you trust. It is built around one hub you run yourself, not a service for strangers.'],
   ['Can the person running the hub read my messages?', 'In an ordinary channel, yes. They can read content and the files. In a channel created with e2e=on, no: the hub relays ciphertext and never holds the key. In both cases the hub still sees who is in a channel, who is online, and when messages and files move. ENCRYPTION.md lists what e2e does not cover.'],
-  ['Where do I download it?', 'There are no prebuilt downloads yet. Build it from source with Go 1.24 or newer; see Install. Releases through Homebrew and Scoop are the last item on the roadmap.'],
+  ['Where do I download it?', 'Version 2.1.0 is on GitHub releases. On macOS run brew install CinematicGenius007/tap/bch; on Windows run scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket, then scoop install bch. The desktop app is brew install --cask CinematicGenius007/tap/backchannel or scoop install backchannel. You can also build from source; see Install.'],
   ['What does it run on?', 'macOS, Linux, and Windows 10 1809 or newer, on arm64 and amd64. The interface needs a terminal that can enter raw mode. If yours cannot, it falls back to a line-mode interface.'],
   ['Does it work across the internet?', 'Yes. The hub needs to be reachable from both machines. Tailscale or a similar overlay is the simplest for your own devices. For a group, run bch serve -public on a small VPS: TLS 1.3 with a certificate fingerprint that clients pin, like SSH host keys.'],
   ['What happens to my clipboard?', 'Nothing, until you run /clip on on a device. Then it goes only to your other devices, is never stored by the hub, and is never replayed.'],
@@ -284,7 +284,7 @@ connected · ayush@hub · #design (owner)</pre>
         <div class="body">
           <div class="section-head">
             <h2 id="install-title">Install</h2>
-            <p class="label">[04] BUILD FROM SOURCE</p>
+            <p class="label">[04] INSTALL OR BUILD</p>
           </div>
           <ol class="table boundary" aria-label="Install steps">
             <li class="th" aria-hidden="true"><span>STEP</span><span>COMMAND</span><span>NOTE</span></li>
@@ -296,7 +296,7 @@ connected · ayush@hub · #design (owner)</pre>
               </li>
             ))}
           </ol>
-          <p class="notice"><mark>PLANNED</mark> Prebuilt release binaries for macOS, Windows, and Linux. Not available yet and not dated. Details in <a href={blob('ROADMAP.md')}>ROADMAP.md ↗</a></p>
+          <p class="notice"><mark>RELEASED</mark> Prebuilt binaries are on the <a href="https://github.com/CinematicGenius007/back-channel/releases">releases page ↗</a>. Install with <code>brew install CinematicGenius007/tap/bch</code> or <code>scoop bucket add bch https://github.com/CinematicGenius007/scoop-bucket</code> then <code>scoop install bch</code>. Not yet checked on clean machines. Details in <a href={blob('ROADMAP.md')}>ROADMAP.md ↗</a></p>
           <p class="footnote">Step by step for Windows in <a href={blob('WINDOWS-SETUP.md')}>WINDOWS-SETUP.md ↗</a>. Running a hub for other people: <a href={blob('ADMIN-GUIDE.md')}>ADMIN-GUIDE.md ↗</a></p>
         </div>
       </section>

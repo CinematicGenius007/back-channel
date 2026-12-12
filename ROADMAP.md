@@ -33,6 +33,7 @@ array at the top of `site/src/pages/index.astro`.
 | Peer storage | `store=peers` per channel or hub-wide: the hub relays messages and files and writes neither to disk. Devices catch up from each other and verify the hub's signature. New DMs use it by default. A file or a missed message is available only while a device that holds it is online. Go terminal and Rust desktop |
 | E2E key backup | Optional encrypted backup of channel keys. Restore with a recovery code in either the Go terminal or desktop client. |
 | Replies | `/reply #ID TEXT` in either terminal interface or **Reply** on desktop shows the first line of the referenced message, including signed replies in peer-stored channels. |
+| Releases | Version 2.1.0 on GitHub with six terminal archives, desktop ZIPs for macOS and Windows, and `bch` and `backchannel` in the Homebrew tap and Scoop bucket |
 | Desktop app | A Rust core and a Tauri 2 app for macOS and Windows, beside the Go terminal client. Runs data packs and local process extensions |
 | Connect from anywhere | Port mapping (PCP, NAT-PMP, UPnP), IPv6, and a relay the hub owner deploys to their own free Cloudflare account. Pinned TLS runs inside the relay. Not yet verified on real networks (see Next) |
 
@@ -42,6 +43,7 @@ array at the top of `site/src/pages/index.astro`.
 |---|---|
 | Try connecting over real networks | Port mapping has only been run against fake gateways, and peer transfers have not been run over a real relay |
 | Check the desktop app by hand | Its main window, sheets, settings screens and reply controls have tests behind them but have not been checked by eye |
+| Install from Homebrew and Scoop on clean machines | 2.1.0 is published with `bch` and `backchannel` in the tap and bucket, but no clean Mac or Windows PC has installed it yet, and the install prompts in `docs/prompts/` have not been followed once |
 | Run the secret stores on real machines | The Windows DPAPI and Linux `secret-tool` code cross-compiles and the logic is tested with the file store, but neither has run on its platform yet |
 | Check macOS and Linux by hand | The test suite and cross-compilation cover them, but raw mode, focus reports and the `osascript` and `notify-send` notifications have only been run on Windows. The Windows toast was sent without error but has not been seen on screen |
 
@@ -52,7 +54,6 @@ the order of work and what "done" means for each.
 
 | Item | Why it matters |
 |---|---|
-| Releases through Homebrew and Scoop | Last on purpose. The release config and workflow are written and a local dry run builds. Nothing is published yet, so build from source |
 
 ## Considered
 

@@ -1114,8 +1114,9 @@ desktop client. Android is deferred.
   because restored messages get new IDs. See PROTOCOL.md §3, §3c and §6.4.
 
 **Phase 5.7: first release through Homebrew and Scoop.** Last, by the owner's choice
-(2026-12-04): nothing is published until the features above are in.
-Create `CinematicGenius007/homebrew-tap` and `CinematicGenius007/scoop-bucket`, add the
+(2026-12-04). Published 2026-12-12 as `v2.1.0`: nine release assets, with `bch` and
+`backchannel` in both the tap and the bucket. Clean-machine installs below are not yet
+done. Setup was: create `CinematicGenius007/homebrew-tap` and `CinematicGenius007/scoop-bucket`, add the
 `HOMEBREW_TAP_TOKEN` and `SCOOP_BUCKET_TOKEN` repository secrets, set `version` for the
 tag, and push it. The config and workflow already exist (built in 5.0).
 Done when: on a clean Mac and a clean Windows PC, `brew install` / `scoop install` and a
