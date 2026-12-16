@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,13 @@ func TestPickAddrPrefersReachable(t *testing.T) {
 
 // The hub's /invite reply carries a link with public_addr first; pasting that link into
 // setup fills in the hub, switches to "invite" with the code, and sign-up works.
+func TestWrappedLink(t *testing.T) {
+	l, err := parseJoinLink("'bch://join?c=x&fp=AA:B\n        B&a=127.\r\n      0.0.1:7777'")
+	if err != nil || l.FP != "AA:BB" || !slices.Equal(l.Addrs, []string{"127.0.0.1:7777"}) {
+		t.Fatalf("wrapped link: %+v, %v", l, err)
+	}
+}
+
 func TestInviteLinkThroughSetup(t *testing.T) {
 	th := startHub(t)
 	owner := th.dial(t)
