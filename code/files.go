@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,14 +28,6 @@ import (
 	"strings"
 	"time"
 )
-
-func (h *hub) serveHTTP(port int) {
-	ln, err := h.listen(port)
-	if err != nil {
-		log.Fatal(err)
-	}
-	h.acceptHTTP(ln)
-}
 
 func (h *hub) acceptHTTP(ln net.Listener) {
 	for {

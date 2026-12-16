@@ -251,7 +251,7 @@ func httpDo(dial dialFunc, addr, method, target string, headers map[string]strin
 	status, err := readStatus()
 	if err != nil {
 		conn.Close()
-		return 0, nil, nil, nil, err
+		return 0, nil, nil, nil, fmt.Errorf("no reply to %s from the hub: %w", method, err)
 	}
 	if body != nil && status == 100 {
 		if _, err := readHTTPHeaders(br); err != nil {
@@ -262,12 +262,14 @@ func httpDo(dial dialFunc, addr, method, target string, headers map[string]strin
 			conn.Close()
 			if err == io.EOF {
 				err = fmt.Errorf("the file got shorter while it was being sent")
+			} else {
+				err = fmt.Errorf("sending the file to the hub: %w", err)
 			}
 			return 0, nil, nil, nil, err
 		}
 		if status, err = readStatus(); err != nil {
 			conn.Close()
-			return 0, nil, nil, nil, err
+			return 0, nil, nil, nil, fmt.Errorf("file sent, but no reply from the hub: %w", err)
 		}
 	}
 	hdr, err := readHTTPHeaders(br)
