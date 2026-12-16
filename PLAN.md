@@ -652,9 +652,9 @@ Homebrew, checked 2026-12-04:
 - Homebrew 5.0 removed `--no-quarantine`. Since 2026-09-01 casks in Homebrew's own
   repository must pass Gatekeeper, so an unsigned app cannot be there. A project tap
   (`CinematicGenius007/homebrew-tap`) is allowed to carry it.
-- The cask removes the quarantine attribute in a `postflight` block
-  (`xattr -dr com.apple.quarantine`). This is the same thing the user would do by hand,
-  and the cask's caveats say so. Go binaries for darwin/arm64 are ad-hoc signed by the
+- The casks do not remove the quarantine attribute (owner's decision, 2026-12-12): the
+  tap's rule is that casks must not. The user approves each app once in Gatekeeper, and
+  the cask's caveats say how. The 2.1.0 casks still remove it. Go binaries for darwin/arm64 are ad-hoc signed by the
   linker, which arm64 macOS requires to run at all.
 
 Scoop: a bucket repo (`CinematicGenius007/scoop-bucket`) with JSON manifests that use
@@ -916,7 +916,7 @@ Build order (set 2026-12-05):
    prebuilt files into `homebrew_casks` or `scoops` (that is a Pro feature), so
    `client/bch-desktop/scripts/release-manifests.py` writes the `backchannel` cask and
    Scoop manifest from the same ZIPs and the workflow commits them to the tap and bucket.
-   The macOS app is ad hoc signed and the cask removes quarantine in `postflight`; the
+   The macOS app is ad hoc signed and the user approves it once in Gatekeeper; the
    Windows build is an unsigned portable exe. `goreleaser release --snapshot` builds the
    host's desktop ZIP and skips the others. The Intel and Windows jobs and the manifest
    commits run only on a real tag.
@@ -1114,14 +1114,20 @@ desktop client. Android is deferred.
   because restored messages get new IDs. See PROTOCOL.md §3, §3c and §6.4.
 
 **Phase 5.7: first release through Homebrew and Scoop.** Last, by the owner's choice
-(2026-12-04): nothing is published until the features above are in.
-Create `CinematicGenius007/homebrew-tap` and `CinematicGenius007/scoop-bucket`, add the
+(2026-12-04). Published 2026-12-12 as `v2.1.0`: nine release assets, with `bch` and
+`backchannel` in both the tap and the bucket. Clean-machine installs below are not yet
+done. Setup was: create `CinematicGenius007/homebrew-tap` and `CinematicGenius007/scoop-bucket`, add the
 `HOMEBREW_TAP_TOKEN` and `SCOOP_BUCKET_TOKEN` repository secrets, set `version` for the
 tag, and push it. The config and workflow already exist (built in 5.0).
 Done when: on a clean Mac and a clean Windows PC, `brew install` / `scoop install` and a
 pasted invite link get a person chatting with no other step but the Gatekeeper or
 SmartScreen prompt; the desktop app installs the same way; each `docs/prompts/` file has
 been followed once on a clean machine.
+
+**Intermittent upload EOF (2026-12-16), cause unknown.** `cross_client.rs` once failed with
+`send failed: EOF` on a 10-byte upload and did not fail again in 70 single-process runs.
+The client's HTTP errors now say which step failed, and the hub binds its HTTP port
+before printing its banner, so a taken port stops it at once.
 
 ## 16. Open questions
 

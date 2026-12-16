@@ -261,8 +261,13 @@ func runHub(args []string) {
 	if a, ok := ln.Addr().(*net.TCPAddr); ok && a.IP.To4() == nil {
 		h.ipv6Addrs = globalIPv6
 	}
+	// Bound here, not in the goroutine, so a taken port stops the hub before the banner.
+	hln, err := h.listen(*port + 1)
+	if err != nil {
+		log.Fatal(err)
+	}
 	h.pm = newPortMapper(*port, portmapOpts{}, func(s string) { fmt.Println("port mapping: " + s) })
-	go h.serveHTTP(*port + 1)
+	go h.acceptHTTP(hln)
 	go h.serveDiscovery(*port + 2)
 	go h.flusher()
 	go h.janitor()
