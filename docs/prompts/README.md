@@ -11,7 +11,7 @@ steps for you. One that can't will tell you what to type.
 | [run-a-hub.md](run-a-hub.md) | Run a hub on a spare machine, start it at boot, invite people |
 | [join-from-invite.md](join-from-invite.md) | Join a hub from a `bch://join` invite link |
 
-The two install prompts use the 2.1.0 release. Each has been written but not yet followed
+The two install prompts use the latest release. Each has been written but not yet followed
 on a clean machine (PLAN.md §15, Phase 5.7). To build `bch` from source instead, see the
 README.
 

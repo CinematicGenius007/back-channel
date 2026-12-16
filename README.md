@@ -222,7 +222,7 @@ Override with `BCH_DIR` or `-dir`.
 
 ## Install
 
-Version 2.1.0 is published. Install the terminal client and hub with:
+Version 2.1.1 is published. Install the terminal client and hub with:
 
 ```sh
 # macOS
@@ -243,9 +243,10 @@ These installs have not yet been checked on a clean machine (PLAN.md §15, Phase
 build from source instead, see the next section.
 
 You can also download an archive from the GitHub releases page and check it against
-`checksums.txt`. The builds are not signed. The Homebrew cask removes the quarantine
-attribute from `bch` so macOS runs it; on Windows, Scoop downloads don't usually trigger
-SmartScreen. [docs/prompts/install-macos.md](docs/prompts/install-macos.md) and
+`checksums.txt`. The builds are not signed or notarized. On macOS the first run of `bch`
+or the desktop app is blocked: approve it under System Settings → Privacy & Security →
+**Open Anyway**. (The 2.1.0 casks remove the quarantine attribute themselves; later
+releases do not.) On Windows, Scoop downloads don't usually trigger SmartScreen. [docs/prompts/install-macos.md](docs/prompts/install-macos.md) and
 [install-windows.md](docs/prompts/install-windows.md) cover the first-run prompts if
 they appear.
 
