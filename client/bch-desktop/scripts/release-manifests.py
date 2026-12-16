@@ -44,10 +44,10 @@ def stage(version, output):
   homepage "{homepage}"
   depends_on macos: :big_sur
   app "backchannel.app"
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{{appdir}}/backchannel.app"]
-  end
+  caveats <<~EOS
+    backchannel is not notarized, so macOS blocks its first launch. To approve it,
+    open System Settings > Privacy & Security and choose "Open Anyway".
+  EOS
 end
 ''',
             encoding="utf-8",

@@ -15,9 +15,9 @@ Otherwise, tell me what to type and wait for me to paste the output back.
   (MIT): https://github.com/CinematicGenius007/back-channel
 - It is installed from the project's own Homebrew tap as a cask. The cask puts one
   binary, `bch`, on the PATH.
-- bch is **not signed or notarized** by Apple. The cask removes the quarantine attribute
-  from the `bch` binary only, so Gatekeeper does not block it. Nothing else on the system
-  changes.
+- bch is **not signed or notarized** by Apple, so macOS blocks its first run until I
+  approve it. Nothing else on the system changes. (The 2.1.0 cask removes the quarantine
+  attribute itself, so with that version there is nothing to approve.)
 - bch keeps its data in `~/backchannel`. The session token and encryption keys are kept
   in the macOS login keychain (one item named "backchannel"), not in plain files.
 
@@ -29,16 +29,17 @@ Otherwise, tell me what to type and wait for me to paste the output back.
    ```sh
    brew install CinematicGenius007/tap/bch
    ```
-3. Check that the binary runs:
+3. Run the binary:
    ```sh
    bch version
    ```
-4. If macOS still says the app "cannot be opened because the developer cannot be
-   verified", or `bch` is killed straight away, remove the quarantine attribute from
-   this one file and try again:
+4. If macOS says the developer cannot be verified, or `bch` is killed straight away, ask
+   me to approve it: System Settings → Privacy & Security → **Open Anyway**. If that
+   button is not there, and I agree, remove the quarantine attribute from this one file:
    ```sh
    xattr -d com.apple.quarantine "$(command -v bch)"
    ```
+   Then repeat step 3.
 5. Tell me the two ways to continue, and let me choose:
    - I have an invite link (`bch://join?...`): follow `join-from-invite.md`.
    - I want to run my own hub on this Mac: follow `run-a-hub.md`.
@@ -49,7 +50,6 @@ Otherwise, tell me what to type and wait for me to paste the output back.
 |---|---|---|
 | 2 | `brew list --cask bch` | lists the installed `bch` binary |
 | 3 | `bch version` | `backchannel 2.x.y` |
-| 3 | `xattr "$(command -v bch)"` | no `com.apple.quarantine` line |
 | any time | `bch secrets status` | shows where the session and keys are kept; exits 0 |
 
 ## Never
@@ -68,6 +68,6 @@ Otherwise, tell me what to type and wait for me to paste the output back.
 |---|---|
 | `Error: Cask 'bch' is unavailable` | The tap was not added. Run `brew tap CinematicGenius007/tap`, then step 2 again |
 | `zsh: command not found: bch` | Homebrew's `bin` is not on PATH. Run `eval "$(/opt/homebrew/bin/brew shellenv)"` on Apple silicon, or `/usr/local/bin/brew shellenv` on Intel, and add that line to `~/.zprofile` |
-| "Killed: 9" when running `bch` | Quarantine or a damaged download. Run step 4. If it persists, `brew reinstall --cask bch` |
+| "Killed: 9" when running `bch` | Quarantine or a damaged download. Do step 4. If it persists, `brew reinstall --cask bch` |
 | A keychain dialog asks to allow `security` | bch stores its key through `/usr/bin/security`. Choose "Always Allow". It asks only if the keychain is locked or the item was made by another program |
 | `bch secrets status` says "a file: no OS secret store was available" | The login keychain was locked or missing when bch first saved. Unlock it (`security unlock-keychain`) and run `bch secrets migrate` |

@@ -9,8 +9,9 @@
 #   a cask in CinematicGenius007/homebrew-tap   → brew install CinematicGenius007/tap/bch
 #   a manifest in CinematicGenius007/scoop-bucket → scoop install bch
 #
-# Nothing is signed or notarized (the project spends no money). The cask removes the
-# quarantine attribute from the bch binary only; the Scoop manifest needs nothing.
+# Nothing is signed or notarized (the project spends no money). The casks leave the
+# quarantine attribute alone, as the tap requires, so macOS asks the user to approve
+# each app once. The Scoop manifest needs nothing.
 # Try it locally without publishing:  goreleaser release --snapshot --clean
 version: 2
 
@@ -101,16 +102,10 @@ homebrew_casks:
       email: bch-release-bot@users.noreply.github.com
     commit_msg_template: "bch {{ .Tag }}"
     caveats: |
-      bch is not signed or notarized. This cask removes the quarantine attribute from
-      the bch binary it installs (the same as running
-      xattr -d com.apple.quarantine on it yourself), so macOS does not block it.
+      bch is not signed or notarized, so macOS blocks its first run. To approve it,
+      open System Settings > Privacy & Security and choose "Open Anyway", or run
+      xattr -d com.apple.quarantine "$(command -v bch)".
       Start a hub with `bch serve`, or join one with `bch join 'bch://join?...'`.
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/bch"]
-          end
 
 scoops:
   - name: bch
