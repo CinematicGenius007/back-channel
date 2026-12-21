@@ -103,7 +103,9 @@ func isDMLink(s string) bool {
 
 // parseLink parses a bch://join or bch://dm link.
 func parseLink(s string) (joinLink, error) {
-	s = strings.Trim(strings.TrimSpace(s), `'"<>`)
+	// A link has no white space. Both TUIs wrap a long one, so a copy of it can carry
+	// line breaks and indentation.
+	s = strings.Trim(strings.Join(strings.Fields(s), ""), `'"<>`)
 	u, err := url.Parse(s)
 	if err != nil || !strings.EqualFold(u.Scheme, "bch") {
 		return joinLink{}, errors.New("not an invite link (expected bch://join?...)")

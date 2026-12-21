@@ -1124,6 +1124,24 @@ pasted invite link get a person chatting with no other step but the Gatekeeper o
 SmartScreen prompt; the desktop app installs the same way; each `docs/prompts/` file has
 been followed once on a clean machine.
 
+Checked 2026-12-16 with the released `v2.1.1` archives (not an install): all nine match
+`checksums.txt`; a hub from the Linux arm64 binary in Docker and two macOS arm64 clients
+made an invite, joined with `bch join LINK`, chatted both ways and moved a file. It found
+that both TUIs wrap a long invite link and that 2.1.1 rejects a copy carrying the line
+breaks. The fix (white space is ignored inside links) is for the next release. Until then,
+make the invite in a terminal window at least 200 columns wide so the link stays on one line.
+
+Clean-machine checklist. Fill in Result with pass or fail and the date.
+
+| # | Machine | Do | Pass when | Result |
+|---|---|---|---|---|
+| 1 | Mac | Follow `docs/prompts/install-macos.md` | `bch version` prints 2.1.1; the only extra step is the Gatekeeper approval | |
+| 2 | Mac | Follow `docs/prompts/run-a-hub.md`, then `/invite` | the hub starts at login and the reply has a `bch://join` link | |
+| 3 | Windows | Follow `docs/prompts/install-windows.md` | `bch version` prints 2.1.1; the only extra step, if any, is SmartScreen | |
+| 4 | Windows | Follow `docs/prompts/join-from-invite.md` with the link from 2 | a message and a file arrive in both directions | |
+| 5 | Mac | `brew install --cask CinematicGenius007/tap/backchannel`, open it, paste a new invite | the app opens after one Gatekeeper approval and the message arrives | |
+| 6 | Windows | `scoop install backchannel` (bucket from 3), open it, paste a new invite | the app opens and the message arrives | |
+
 **Intermittent upload EOF (2026-12-16), cause unknown.** `cross_client.rs` once failed with
 `send failed: EOF` on a 10-byte upload and did not fail again in 70 single-process runs.
 The client's HTTP errors now say which step failed, and the hub binds its HTTP port

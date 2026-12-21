@@ -40,7 +40,10 @@ pub fn parse_dm(input: &str) -> io::Result<JoinLink> {
 
 fn parse_kind(input: &str, want_dm: bool) -> io::Result<JoinLink> {
     let bad = || invalid("not an invite link (expected bch://join?...)");
-    let input = input.trim().trim_matches(['\'', '"', '<', '>']);
+    // A link has no white space. Both TUIs wrap a long one, so a copy of it can carry
+    // line breaks and indentation.
+    let input: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let input = input.trim_matches(['\'', '"', '<', '>']);
     if input.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(bad());
     }
@@ -125,6 +128,10 @@ mod tests {
         assert_eq!(link.fingerprint, "AA");
         assert_eq!(link.addrs, ["[::1]:7777", "host:7777"]);
         assert_eq!(link.relay, "wss://relay.test/h/0123456789abcdef");
+        let wrapped =
+            parse("bch://join?c=x&fp=AA:B\n        B&a=127.\r\n      0.0.1:7777").unwrap();
+        assert_eq!(wrapped.fingerprint, "AA:BB");
+        assert_eq!(wrapped.addrs, ["127.0.0.1:7777"]);
         for bad in [
             "https://join?c=x&a=host",
             "bch://dm?c=x&a=host",
